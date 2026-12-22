@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "violet-nas-preview-gen"
+version = "0.3.0"
+description = "Causal Nasdaq-100 futures forecasting research"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2,<3",
+    "pandas>=2.2,<4",
+    "scipy>=1.13,<2",
+    "scikit-learn>=1.5,<2",
+    "pyarrow>=17,<27",
+    "websocket-client>=1.8,<2",
+    "joblib>=1.4,<2",
+    "threadpoolctl>=3.5,<4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+violet-nas = "violet_nas_preview_gen.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["violet_nas_preview_gen*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--basetemp=.cache/pytest"

@@ -1,0 +1,879 @@
+"""Live and historical as-of multi-horizon Elliott Wave forecaster (1d, 1w, 1m)."""
+
+from __future__ import annotations
+
+from datetime import date as dt_date, timedelta
+import json
+import math
+from pathlib import Path
+from typing import Any
+import uuid
+
+import numpy as np
+import pandas as pd
+
+from violet_nas_preview_gen.features import matured_labels
+from violet_nas_preview_gen.market import exchange_today, update_market
+from violet_nas_preview_gen.project import Project, digest, now, write_json
+from violet_nas_preview_gen.tradingview import session_calendar
+
+from .backtest import (
+    ARM_LABELS_ZH,
+    CALIBRATION_SESSIONS,
+    HOLDOUT_SESSIONS,
+    HORIZON_LABELS_ZH,
+    TRAINING_SESSIONS,
+    WAVE_HORIZONS,
+    backtest_wave,
+    fit_wave_arm,
+    predict_wave_arm,
+    wave_code_digest,
+)
+from .features import build_wave_features
+from .parser import DegreeAnalysis, WaveCount, analyze_snapshot
+from .render import render_html_chart, render_markdown
+from .swings import run_swings
+
+PHASE_ZH: dict[str, str] = {
+    "in_w2": "第 2 浪（刚开始的第一次回调/反弹）",
+    "in_w3": "第 3 浪（走势最猛的主升/主跌段）",
+    "in_w4": "第 4 浪（中段休整，消化前面涨跌）",
+    "in_w5": "第 5 浪（这轮行情的最后冲刺段）",
+    "w5_done": "五浪刚走完（小心拐头）",
+    "post_ext_a": "涨/跌过头后的第一波回头（A 浪）",
+    "post_ext_b_live": "【高危】假突破再创新高/新低（不规则 B 浪）",
+    "post_ext_c": "假突破后正在加速掉头（C 浪）",
+    "abc_a": "大调整的第 1 段（A 浪）",
+    "abc_b": "大调整中的反抽（B 浪）",
+    "abc_c": "大调整的最后 1 段（C 浪）",
+    "triangle_d_e": "越走越窄的横盘收口（快选方向了）",
+    "combination_range": "来回拉锯的横盘磨人期",
+    "unresolved": "走势比较乱，还没看出标准波浪",
+}
+
+PATTERN_ZH: dict[str, str] = {
+    "impulse": "标准的五浪单边走势",
+    "post_extension": "涨/跌过头后的「假突破→反转」陷阱",
+    "zigzag": "干脆利落的三段调整（锯齿形）",
+    "flat": "横着震荡的三段调整（平台形）",
+    "triangle": "越走越窄的收敛横盘（三角形）",
+    "combination": "时间较长的来回拉锯横盘",
+    "unresolved": "暂时看不清规则形状",
+}
+
+DEGREE_ZH: dict[str, str] = {
+    "daily_minor": "超短期小波段（管未来 1 天）",
+    "daily_intermediate": "短期日线波段（管未来 1 周）",
+    "daily_major": "中大波段（衔接 1 周到 1 个月）",
+    "weekly_primary": "长期周线大趋势（管未来 1 个月）",
+}
+
+EXT_STAGE_ZH: dict[int, str] = {
+    0: "安全：目前没发现「涨过头→假突破→急跌」这种见顶/见底陷阱",
+    1: "留意：最后这波（第 5 浪）拉得特别长，已经有点走过头",
+    2: "警惕：走过头后已经回头走了一波（A 浪），留意后面会不会假拉新高/新低",
+    3: "高危警报！刚出现「回落后又假突破」（不规则 B 浪），严防马上掉头大跌/大涨",
+    4: "已经拐头！假突破结束，正在往第 5 浪起点方向加速掉头",
+}
+
+VOL_STATUS_ZH: dict[str, str] = {
+    "shrinking": "成交量变小但价格创新高/新低（人气跟不上，很像假突破陷阱）",
+    "expanding": "成交量明显放大突破（真金白银进场，更像真突破，不太像假动作）",
+    "neutral": "成交量和平时差不多，没有明显冷热异常",
+    "unavailable": "最新一天的成交量交易所还没同步过来，本次先不看成交量，不会误判成缩量",
+}
+
+
+def _clean_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _future_trading_dates(project: Project, effective_date: str, count: int = 25) -> tuple[list[str], str]:
+    """Resolve future CME trading dates from archived symbol.json calendar, with bdate fallback."""
+    eff = dt_date.fromisoformat(effective_date)
+    try:
+        snapshot = project.latest_snapshot()
+        sym_path = snapshot.parent / "symbol.json"
+        if sym_path.exists():
+            metadata = json.loads(sym_path.read_text(encoding="utf-8"))
+            # Guard delay=None returned by TradingView EOD
+            _ = int(metadata.get("delay") or 0)
+            cal = session_calendar(metadata, eff, eff + timedelta(days=count * 2 + 20))
+            sessions = sorted(day.isoformat() for day, _ in cal.values() if day > eff)
+            if len(sessions) >= count:
+                return sessions[:count], "cme_provider_calendar"
+    except Exception:
+        pass
+    fallback = pd.bdate_range(eff, periods=count + 1)[1:].strftime("%Y-%m-%d").tolist()
+    return fallback, "business_day_fallback"
+
+
+def _signal_label(p_up: float) -> tuple[str, str]:
+    edge = abs(p_up - 0.5)
+    if edge < 0.03:
+        return "五五开，先观望", "neutral"
+    if edge < 0.08:
+        return ("稍微偏涨（把握不大）" if p_up >= 0.5 else "稍微偏跌（把握不大）"), "moderate"
+    return ("偏看涨（把握相对大些）" if p_up >= 0.5 else "偏看跌（把握相对大些）"), "high"
+
+
+def _plain_wave_explanation(count: WaveCount) -> str:
+    if count.phase == "unresolved":
+        return "现在价格还在来回晃悠，还没走出规律的波浪节奏，最好先等它把上下关键价位突破清楚再说。"
+    bull = count.direction > 0
+    dir_txt = "上涨" if bull else "下跌"
+    act_txt = "往上走" if count.active_leg_direction > 0 else ("往下走" if count.active_leg_direction < 0 else "横着走")
+    phase_map = {
+        "in_w2": (
+            "整体在上涨行情里，目前是涨完第一波后的第一次正常回调（第 2 浪）。只要不跌破最开始的起涨点，后面还有机会迎来涨得最猛的第 3 浪。"
+            if bull
+            else "整体在下跌行情里，目前是跌完第一波后的第一次反弹喘息（第 2 浪）。只要不涨破最开始的起跌点，后面还要防跌得最猛的第 3 浪。"
+        ),
+        "in_w3": f"目前正处在这轮{dir_txt}行情劲头最足的主力段（第 3 浪），价格整体还在{act_txt}，顺势惯性通常比较强。",
+        "in_w4": (
+            "整体在上涨行情里，前面猛涨完之后，现在正处于中段歇口气（第 4 浪回调）。只要守住下面支撑区，后面往往还有最后冲刺的一波（第 5 浪）。"
+            if bull
+            else "整体在这段下跌行情里，前面猛跌完之后，现在正处于反弹喘口气（第 4 浪反弹）。只要上方阻力压得住，后面还要防再往下探一次底（第 5 浪）；但如果已经强势冲出了蓝色下降轨道，说明这轮下跌可能提前结束了。"
+        ),
+        "in_w5": (
+            "已经走到这轮上涨的最后一波冲刺（第 5 浪）了！虽然顺势还能再往上冲一冲，但到了后半程要一边看涨、一边留个心眼，防涨过头后突然见顶回头。"
+            if bull
+            else "已经走到这轮下跌的最后一波下探（第 5 浪）了！虽然惯性可能还会往下砸一下，但跌到后半程容易跌不动，要留意随时企稳反弹。"
+        ),
+        "post_ext_a": f"前面最后一波{dir_txt}拉得太猛走过头了，现在正在走第一波回头（A 浪），先看它在前面那波拉升的半山腰能不能停住。",
+        "post_ext_b_live": f"拉警报！前面{dir_txt}走过头、回头走了一波之后，现在又冲破了前高/前低（不规则 B 浪）。按博主讲的最核心见顶/见底规律，这很可能是假突破陷阱，随时可能掉头走出又急又深的反向行情（C 浪）。",
+        "post_ext_c": f"前面「假突破」之后已经正式掉头了，现在正在往这波大拉升/大下跌的起点（第 5 浪起点）方向加速回头（C 浪）。",
+        "abc_b": f"现在属于大震荡调整中间的反弹/回抽段（B 浪，整体{act_txt}），通常只是把前面一段拉回一半左右，小心反抽没劲后接着走最后一段（C 浪）。",
+        "abc_c": f"现在走到了三段大调整的最后一段（C 浪，整体{act_txt}），等幅度走得和第一段差不多时，容易出现转折点。",
+        "triangle_d_e": "现在价格上下幅度越来越窄（像个漏斗/三角形快收口了），这往往说明横盘快结束了，很快要选一个大方向。",
+        "combination_range": "现在属于来回拉锯、磨来磨去的横盘震荡，追涨杀跌都很容易挨打，耐心等它走出箱体再看。",
+    }
+    return phase_map.get(count.phase, f"当前处于{PHASE_ZH.get(count.phase, count.phase)}。")
+
+
+def _serialize_count(
+    count: WaveCount,
+    price_scale: float,
+    current_bar_index: int,
+    future_dates: list[str],
+    *,
+    is_weekly: bool = False,
+) -> dict[str, Any]:
+    pivots_out = [
+        {
+            "label": label,
+            "date": pv.date,
+            "confirmed_date": pv.confirmed_date,
+            "bar_index": int(pv.index),
+            "daily_index": int(pv.daily_index),
+            "kind": pv.kind,
+            "index_price": _clean_float(pv.index_price),
+            "raw_price": _clean_float(pv.index_price * price_scale),
+            "actual_bar_price": _clean_float(pv.raw_price),
+        }
+        for label, pv in zip(count.labels, count.pivots)
+    ]
+
+    ch_out: dict[str, Any] | None = None
+    if count.channel is not None and count.channel.valid:
+        ch = count.channel
+        start_t = float(count.pivots[0].index) if count.pivots else float(current_bar_index)
+        proj_steps = (1, 5) if is_weekly else (1, 5, 21)
+        b0, t0 = ch.eval_index_prices(start_t)
+        bn, tn = ch.eval_index_prices(float(current_bar_index))
+        future_rails = {}
+        for off in proj_steps:
+            bf, tf = ch.eval_index_prices(float(current_bar_index + off))
+            future_rails[str(off)] = {
+                "base_raw": _clean_float(bf * price_scale),
+                "target_raw": _clean_float(tf * price_scale),
+            }
+        ch_out = {
+            "stage": ch.stage,
+            "direction": int(ch.direction),
+            "log_scale": bool(ch.log_scale),
+            "channel_position": _clean_float(ch.channel_position),
+            "throw_over": _clean_float(ch.throw_over),
+            "channel_breakdown": _clean_float(ch.channel_breakdown),
+            "channel_shortfall": _clean_float(ch.channel_shortfall),
+            "start_bar_index": int(round(start_t)),
+            "start_base_raw": _clean_float(b0 * price_scale),
+            "start_target_raw": _clean_float(t0 * price_scale),
+            "now_base_raw": _clean_float(bn * price_scale),
+            "now_target_raw": _clean_float(tn * price_scale),
+            "future": future_rails,
+        }
+
+    ext = count.extension_alert
+    w4_raw = _clean_float(math.exp(ext.w4_origin_coord) * price_scale) if (ext.active and is_weekly and math.isfinite(ext.w4_origin_coord)) else (
+        _clean_float(ext.w4_origin_coord * price_scale) if (ext.active and math.isfinite(ext.w4_origin_coord)) else None
+    )
+    w5_raw = _clean_float(math.exp(ext.w5_extreme_coord) * price_scale) if (ext.active and is_weekly and math.isfinite(ext.w5_extreme_coord)) else (
+        _clean_float(ext.w5_extreme_coord * price_scale) if (ext.active and math.isfinite(ext.w5_extreme_coord)) else None
+    )
+    sub2_raw = _clean_float(math.exp(ext.ext_subwave2_coord) * price_scale) if (ext.active and is_weekly and math.isfinite(ext.ext_subwave2_coord)) else (
+        _clean_float(ext.ext_subwave2_coord * price_scale) if (ext.active and math.isfinite(ext.ext_subwave2_coord)) else None
+    )
+
+    upcoming_dates = []
+    for off, tag in count.upcoming_time_windows:
+        day_off = off * 5 if is_weekly else off
+        if 1 <= day_off <= len(future_dates):
+            unit = "周" if is_weekly else "日"
+            num_str = tag.split("(")[-1].rstrip(")") if "(" in tag else str(off)
+            plain_tag = f"{num_str}{unit}变盘"
+            upcoming_dates.append(
+                {
+                    "offset_bars": int(off),
+                    "offset_trading_days": int(day_off),
+                    "date": future_dates[day_off - 1],
+                    "tag": tag,
+                    "plain_tag": plain_tag,
+                }
+            )
+
+    tz_raw = (
+        [_clean_float(count.target_zone_raw[0]), _clean_float(count.target_zone_raw[1])]
+        if count.target_zone_raw is not None
+        else None
+    )
+    return {
+        "degree": count.degree,
+        "degree_zh": DEGREE_ZH.get(count.degree, count.degree),
+        "pattern": count.pattern,
+        "pattern_zh": PATTERN_ZH.get(count.pattern, count.pattern),
+        "phase": count.phase,
+        "phase_zh": PHASE_ZH.get(count.phase, count.phase),
+        "direction": int(count.direction),
+        "active_leg_direction": int(count.active_leg_direction),
+        "plain_explanation": _plain_wave_explanation(count),
+        "score": _clean_float(count.score),
+        "overlap_ratio": _clean_float(count.overlap_ratio),
+        "alternation_expectation": count.alternation_expectation,
+        "wave_5_terminal": count.wave_5_terminal,
+        "invalidation_raw_price": _clean_float(count.invalidation_raw_price),
+        "invalidation_reason": count.invalidation_reason,
+        "target_zone_raw": tz_raw,
+        "upcoming_time_windows": upcoming_dates,
+        "pivots": pivots_out,
+        "channel": ch_out,
+        "extension_alert": {
+            "active": bool(ext.active),
+            "direction": int(ext.direction),
+            "stage": int(ext.stage),
+            "stage_name": ext.stage_name,
+            "stage_zh": EXT_STAGE_ZH.get(ext.stage, ext.stage_name),
+            "signed_risk": _clean_float(ext.signed_risk),
+            "w4_origin_raw": w4_raw,
+            "w5_extreme_raw": w5_raw,
+            "ext_subwave2_raw": sub2_raw,
+            "subwave2_source": ext.subwave2_source,
+            "subwaves_verified": bool(ext.subwaves_verified),
+            "subwave_count": int(ext.subwave_count),
+            "a_retrace_frac": _clean_float(ext.a_retrace_frac),
+            "volume_ratio": _clean_float(ext.volume_ratio),
+            "volume_status": ext.volume_status,
+            "volume_status_zh": VOL_STATUS_ZH.get(ext.volume_status, ext.volume_status),
+        },
+        "episode_id": count.episode_id,
+    }
+
+
+def _project_wave_path(
+    count: WaveCount,
+    current_raw_close: float,
+    price_scale: float,
+    q10_price: float,
+    q50_price: float,
+    q90_price: float,
+    p_up: float,
+    step_offsets: tuple[int, ...],
+    effective_date: str,
+    future_dates: list[str],
+    *,
+    is_weekly: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+    """Deterministic Primary & Alternate projected wave waypoints inside the calibrated 80% fan."""
+    lo_b, hi_b = min(q10_price, q90_price), max(q10_price, q90_price)
+    if count.target_zone_raw is not None:
+        t_mid = 0.5 * (count.target_zone_raw[0] + count.target_zone_raw[1])
+        agrees = (t_mid >= current_raw_close) == (p_up >= 0.5)
+        primary_end = float(np.clip(t_mid, lo_b, hi_b)) if agrees else float(q50_price)
+    else:
+        primary_end = float(q50_price)
+
+    alt_end = float(lo_b if primary_end >= current_raw_close else hi_b)
+    max_off = max(step_offsets)
+    inv = count.invalidation_raw_price
+
+    # Check if an upcoming Fib/Lucas window or Stage 3/4 extension alert implies a mid-horizon inflection
+    inflect_price: float | None = None
+    ext = count.extension_alert
+    if ext.active and ext.stage in (3, 4) and math.isfinite(ext.ext_subwave2_coord):
+        sub2 = (math.exp(ext.ext_subwave2_coord) if is_weekly else ext.ext_subwave2_coord) * price_scale
+        inflect_price = float(np.clip(sub2, lo_b, hi_b))
+    elif count.upcoming_time_windows:
+        for off, _ in count.upcoming_time_windows:
+            day_off = off * 5 if is_weekly else off
+            if 0 < day_off < max_off:
+                # Mild overshoot/pullback inflection at the Fib/Lucas time window
+                inflect_price = float(
+                    np.clip(
+                        current_raw_close + 0.65 * (primary_end - current_raw_close),
+                        lo_b,
+                        hi_b,
+                    )
+                )
+                break
+
+    primary_pts = [{"offset": 0, "date": effective_date, "price": _clean_float(current_raw_close)}]
+    alt_pts = [{"offset": 0, "date": effective_date, "price": _clean_float(current_raw_close)}]
+    n_steps = len(step_offsets)
+
+    for idx, off in enumerate(step_offsets):
+        frac = off / max_off
+        dt = future_dates[off - 1] if off - 1 < len(future_dates) else effective_date
+        if inflect_price is not None and n_steps >= 2 and idx == n_steps // 2 - 1:
+            p_val = inflect_price
+        else:
+            p_val = current_raw_close + frac * (primary_end - current_raw_close)
+
+        if inv is not None and lo_b <= inv <= hi_b and n_steps >= 2 and idx == n_steps // 2 - 1:
+            a_val = float(inv)
+        else:
+            a_val = current_raw_close + frac * (alt_end - current_raw_close)
+
+        primary_pts.append({"offset": int(off), "date": dt, "price": _clean_float(p_val)})
+        alt_pts.append({"offset": int(off), "date": dt, "price": _clean_float(a_val)})
+
+    return {"primary": primary_pts, "alternate": alt_pts}
+
+
+def _fp(value: float | None) -> str:
+    return f"{value:,.0f}" if value is not None and math.isfinite(value) else "—"
+
+
+def _build_strategy_playbooks(
+    anchor_close: float,
+    horizons_out: dict[str, Any],
+    degrees_out: dict[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Build concise, mathematically consistent IF-THEN wave strategy playbooks and turning-point checklist."""
+    playbooks: dict[str, Any] = {}
+    checklist: list[dict[str, Any]] = []
+    seen_chk: set[tuple[str, str]] = set()
+
+    scope_names = {"1": "超短(1天)", "5": "短期(1周)", "21": "长期(1个月)"}
+    horizon_titles = {"1": "未来 1 天（超短）", "5": "未来 1 周（短期）", "21": "未来 1 个月（大方向）"}
+
+    for h_str in ("1", "5", "21"):
+        item = horizons_out[h_str]
+        deg = degrees_out[item["anchor_degree"]]
+        pri = deg["primary"]
+        phase = pri["phase"]
+        direction = int(pri["direction"])
+        active_dir = int(pri["active_leg_direction"])
+        q10 = float(item["q10_price"])
+        q50 = float(item["q50_price"])
+        q90 = float(item["q90_price"])
+        inv = pri.get("invalidation_raw_price")
+        tz = pri.get("target_zone_raw")
+        ch = pri.get("channel")
+        ext = pri.get("extension_alert") or {}
+        close = float(anchor_close)
+
+        # Pick nearest turning-point window inside this horizon (else target_date)
+        max_days = int(h_str) + (2 if h_str != "21" else 3)
+        wins = [w for w in pri.get("upcoming_time_windows", []) if w["offset_trading_days"] <= max_days]
+        chk_date = wins[0]["date"] if wins else item["target_date"]
+        chk_span = (
+            f"{wins[0]['date']}～{wins[1]['date']}"
+            if len(wins) >= 2 and wins[1]["date"] != wins[0]["date"]
+            else chk_date
+        )
+
+        # Safe directional levels strictly ordered relative to close
+        up_step = max(q50, close * 1.004)
+        up_cap = max(up_step, q90)
+        if ch and ch.get("direction", 0) > 0 and ch.get("now_target_raw") and ch["now_target_raw"] > up_step:
+            up_cap = max(up_step, min(ch["now_target_raw"], q90 * 1.03))
+        down_step = min(q50, close * 0.996)
+        down_cap = min(down_step, q10)
+
+        ch_note = ""
+        if phase in ("post_ext_b_live", "post_ext_c"):
+            w5_ext = ext.get("w5_extreme_raw") or close
+            sub2 = ext.get("ext_subwave2_raw") or (q10 if direction > 0 else q90)
+            w4_ori = ext.get("w4_origin_raw") or (q10 if direction > 0 else q90)
+            if direction > 0:
+                safe_inv = inv if (inv is not None and inv > close) else q90
+                plan_a_title = "剧本 A：假突破见顶，防急跌回头（C 浪）"
+                normal_cond = f"收盘跌回 {_fp(w5_ext)} 下方且反弹无力 → 陷阱坐实，目标先看 {_fp(sub2)}，深则看 {_fp(w4_ori)}"
+                switch_cond = f"放量站稳 {_fp(safe_inv)} 上方不回头 → 见顶警报失效"
+                plan_b_title = "剧本 B：见顶警报解除，原牛市继续冲"
+                plan_b_action = f"放弃看空，顺势上看 {_fp(max(q90, safe_inv * 1.02))}"
+            else:
+                safe_inv = inv if (inv is not None and inv < close) else q10
+                plan_a_title = "剧本 A：假跌破见底，防急拉反转（C 浪）"
+                normal_cond = f"收盘站回 {_fp(w5_ext)} 上方且回踩不破 → 见底坐实，上看 {_fp(sub2)}～{_fp(w4_ori)}"
+                switch_cond = f"放量跌破 {_fp(safe_inv)} 不回头 → 见底警报失效"
+                plan_b_title = "剧本 B：见底警报解除，原跌势继续下探"
+                plan_b_action = f"放弃抄底，继续防守下看 {_fp(min(q10, safe_inv * 0.98))}"
+        elif phase in ("in_w2", "in_w4"):
+            next_w = 3 if phase == "in_w2" else 5
+            if direction > 0:
+                floor_p = inv if (inv is not None and inv < close) else q10
+                tgt_hi = tz[1] if (tz and tz[1] > up_step) else up_cap
+                plan_a_title = f"剧本 A：回调企稳，准备开启上涨第 {next_w} 浪"
+                normal_cond = f"守住 {_fp(q10)}（红线 {_fp(floor_p)}）不创新低，并重新站上 {_fp(up_step)} → 回调结束，上看 {_fp(max(tgt_hi, up_cap))}"
+                switch_cond = f"没企稳反而收盘跌破 {_fp(q10)}（破红线 {_fp(floor_p)} 则上涨浪彻底失效）"
+                plan_b_title = "剧本 B：回调失控，切防守/看跌"
+                plan_b_action = f"不再抄底，按破位转弱处理，下看 {_fp(min(q10, floor_p))} 一带"
+            else:
+                ceil_p = inv if (inv is not None and inv > close) else q90
+                if ch and ch.get("channel_position") is not None and ch["channel_position"] < 0:
+                    ch_note = "（已冲出下降通道上沿，重点盯剧本 B 切换）"
+                plan_a_title = f"剧本 A：反弹遇阻后掉头，走下跌第 {next_w} 浪"
+                normal_cond = f"反弹受阻在 {_fp(q90)} 下方，并跌回 {_fp(q10)} 以下 → 反弹结束确认，按防守/看跌应对"
+                switch_cond = f"跌不下去反而收盘站稳 {_fp(q90)} 以上（冲破红线 {_fp(ceil_p)} 则下跌浪彻底失效）"
+                plan_b_title = "剧本 B：反弹太猛，下跌浪提前结束（切看涨）"
+                plan_b_action = f"停止按反弹看空，切换顺势偏多，上看 {_fp(max(q90, ceil_p))}"
+        elif phase in ("in_w3", "in_w5", "w5_done"):
+            w_num = 3 if phase == "in_w3" else 5
+            tail_hint = "（末段防冲高滞涨）" if w_num == 5 else ""
+            if direction > 0:
+                floor_p = inv if (inv is not None and inv < close) else q10
+                plan_a_title = f"剧本 A：顺势继续往上推（第 {w_num} 浪）"
+                normal_cond = f"收盘守在 {_fp(q10)} 上方，并推向 {_fp(up_step)}～{_fp(up_cap)}{tail_hint} → 走势正常，顺多头拿住/逢高分批止盈"
+                switch_cond = f"冲不过 {_fp(up_step)} 反而收盘跌破 {_fp(q10)}（破红线 {_fp(floor_p)} 则这波上涨彻底失效）"
+                plan_b_title = "剧本 B：上涨熄火，提前转回调"
+                plan_b_action = f"停止追涨、切防守减仓，下方先看红线 {_fp(floor_p)} 支撑"
+            else:
+                ceil_p = inv if (inv is not None and inv > close) else q90
+                plan_a_title = f"剧本 A：惯性继续往下探（下跌第 {w_num} 浪）"
+                normal_cond = f"收盘压在 {_fp(q90)} 下方，并跌向 {_fp(down_step)}～{_fp(down_cap)}{tail_hint} → 跌势延续，保持防守/偏空"
+                switch_cond = f"跌不下去反而收盘站上 {_fp(q90)}（冲破红线 {_fp(ceil_p)} 则这波下跌彻底失效）"
+                plan_b_title = "剧本 B：下跌提前见底，切反弹看涨"
+                plan_b_action = f"停止杀跌，切换反弹思路，上看红线 {_fp(ceil_p)} 方向"
+        elif phase in ("abc_a", "abc_b", "abc_c", "post_ext_a"):
+            if active_dir >= 0:
+                floor_p = inv if (inv is not None and inv < close) else q10
+                plan_a_title = "剧本 A：调整中的反抽（先弹后防遇阻）"
+                normal_cond = f"守住 {_fp(q10)} 并向上测试 {_fp(up_step)}～{_fp(q90)} → 反抽节奏正常"
+                switch_cond = f"冲不动且收盘跌破 {_fp(q10)}（反抽提前结束失效）"
+                plan_b_title = "剧本 B：反抽失败转弱"
+                plan_b_action = f"切回防守/偏空，下看 {_fp(min(q10, floor_p))}"
+            else:
+                ceil_p = inv if (inv is not None and inv > close) else q90
+                plan_a_title = "剧本 A：调整浪继续回落（等待企稳）"
+                normal_cond = f"受压于 {_fp(q90)} 下方并回踩 {_fp(down_step)}～{_fp(q10)} → 正常回落消化"
+                switch_cond = f"提前企稳并收盘站上 {_fp(q90)}（冲破红线 {_fp(ceil_p)} 则调整结束失效）"
+                plan_b_title = "剧本 B：调整提前结束，转强看涨"
+                plan_b_action = f"切换顺势看涨，上看 {_fp(max(q90, ceil_p))}"
+        else:
+            plan_a_title = "剧本 A：横盘向上选方向"
+            normal_cond = f"收盘站稳 {_fp(q90)} 上方 → 向上突破确认，顺势偏多"
+            switch_cond = f"收盘跌破 {_fp(q10)} → 向上不成立（夹在 {_fp(q10)}～{_fp(q90)} 内继续观望）"
+            plan_b_title = "剧本 B：横盘向下选方向"
+            plan_b_action = f"有效跌破 {_fp(q10)} 后切防守/偏空，没破上下沿不动手"
+
+        playbooks[h_str] = {
+            "horizon": int(h_str),
+            "title": horizon_titles[h_str],
+            "scope": scope_names[h_str],
+            "target_date": item["target_date"],
+            "checkpoint_window": chk_span,
+            "current_phase_short": f"{pri['phase_zh']}{ch_note}",
+            "plan_a_title": plan_a_title,
+            "normal_condition": normal_cond,
+            "switch_condition": switch_cond,
+            "plan_b_title": plan_b_title,
+            "plan_b_action": plan_b_action,
+            "invalidation_price": _clean_float(inv),
+            "range_low": _clean_float(q10),
+            "range_high": _clean_float(q90),
+        }
+
+        # One concise merged turning-point row per horizon (no repeated text!)
+        dates_list: list[str] = []
+        tags_list: list[str] = []
+        for w in wins[:2]:
+            if w["date"] not in dates_list:
+                dates_list.append(w["date"])
+                tags_list.append(w.get("plain_tag") or w["tag"])
+        if not dates_list:
+            dates_list.append(item["target_date"])
+            tags_list.append("次日验收" if h_str == "1" else ("1周验收" if h_str == "5" else "1个月验收"))
+        elif len(dates_list) == 1 and h_str in ("5", "21") and item["target_date"] != dates_list[0]:
+            dates_list.append(item["target_date"])
+            tags_list.append("1周验收" if h_str == "5" else "1个月验收")
+
+        if len(dates_list) == 1:
+            date_disp = dates_list[0]
+        else:
+            same_yr = dates_list[0][:4] == dates_list[1][:4]
+            d2 = dates_list[1][5:] if same_yr else dates_list[1]
+            date_disp = f"{dates_list[0]}～{d2}"
+        if len(tags_list) == 2 and tags_list[0].endswith("日变盘") and tags_list[1].endswith("日变盘"):
+            tag_disp = f"{tags_list[0][:-3]}/{tags_list[1]}"
+        elif len(tags_list) == 2 and tags_list[0].endswith("周变盘") and tags_list[1].endswith("周变盘"):
+            tag_disp = f"{tags_list[0][:-3]}/{tags_list[1]}"
+        else:
+            tag_disp = " / ".join(tags_list)
+
+        checklist.append(
+            {
+                "date": date_disp,
+                "sort_date": dates_list[0],
+                "tag": tag_disp,
+                "horizon": int(h_str),
+                "scope": scope_names[h_str],
+                "normal_if": normal_cond,
+                "switch_if": f"{switch_cond} → {plan_b_title}（{plan_b_action}）",
+            }
+        )
+
+    checklist.sort(key=lambda r: (r["horizon"], r["sort_date"]))
+    return playbooks, checklist
+
+
+def _historical_analogs(
+    market: pd.DataFrame,
+    features: pd.DataFrame,
+    phase: str,
+    direction: int,
+    horizon: int,
+) -> dict[str, Any]:
+    """Strictly causal matured historical analog lookup for the active daily_intermediate wave state."""
+    labels = matured_labels(market, horizon).to_numpy(dtype=float)
+    elig = features["eligible"].fillna(False).to_numpy(dtype=bool)
+    # Exclude the current ongoing episode so only previously completed/matured episodes count
+    cur_ep = str(features["meta_di_episode_id"].iloc[-1])
+    mask = (
+        elig
+        & np.isfinite(labels)
+        & (labels != 0.0)
+        & (features["meta_di_phase"].to_numpy() == phase)
+        & (features["meta_di_dir"].to_numpy() == direction)
+        & (features["meta_di_episode_id"].to_numpy() != cur_ep)
+    )
+    idxs = np.flatnonzero(mask)
+    if len(idxs) == 0:
+        return {
+            "n_days": 0,
+            "distinct_episodes": 0,
+            "up_rate": None,
+            "median_return": None,
+            "q10_return": None,
+            "q90_return": None,
+            "low_sample": True,
+        }
+    rets = labels[idxs]
+    eps = int(pd.Series(features["meta_di_episode_id"].iloc[idxs]).nunique())
+    return {
+        "n_days": int(len(idxs)),
+        "distinct_episodes": eps,
+        "up_rate": float((rets > 0.0).mean()),
+        "median_return": float(np.median(rets)),
+        "q10_return": float(np.quantile(rets, 0.10)),
+        "q90_return": float(np.quantile(rets, 0.90)),
+        "low_sample": eps < 10,
+    }
+
+
+def forecast_wave(
+    project: Project,
+    as_of: str = "latest",
+    *,
+    market_override: pd.DataFrame | None = None,
+    sync_first: bool = False,
+    run_backtest: bool = True,
+    training_sessions: int = TRAINING_SESSIONS,
+    calibration_sessions: int = CALIBRATION_SESSIONS,
+    holdout_sessions: int = HOLDOUT_SESSIONS,
+) -> dict[str, Any]:
+    """Generate 1-day, 1-week (5d), and 1-month (21d) Elliott Wave forecasts, report, and HTML/SVG chart."""
+    sync_info: dict[str, Any] | None = None
+    if sync_first and market_override is None:
+        sync_info = update_market(project)
+
+    if market_override is not None:
+        full_market = market_override.reset_index(drop=True)
+        market_sha = None
+    else:
+        from violet_nas_preview_gen.cli import load_market
+
+        market_path = load_market(project)
+        full_market = pd.read_parquet(market_path).reset_index(drop=True)
+        market_sha = digest(market_path)
+
+    today = exchange_today()
+    requested = today if as_of == "latest" else as_of
+    dt_date.fromisoformat(requested)
+    if market_override is None and requested > today:
+        raise ValueError("Requested analysis date has not occurred")
+
+    market = full_market[full_market["date"] <= requested].reset_index(drop=True)
+    if market.empty:
+        raise ValueError("No market bars available at requested date")
+
+    effective_date = str(market["date"].iloc[-1])
+    anchor_close = float(market["close"].iloc[-1])
+    anchor_index_close = float(market["index_close"].iloc[-1])
+    price_scale = anchor_close / anchor_index_close
+
+    # 1. Causal multi-degree swings & wave counts as of effective_date
+    engine, snaps = run_swings(market)
+    analyses: dict[str, DegreeAnalysis] = analyze_snapshot(snaps, ordinary_control=False)
+    features = build_wave_features(market, ordinary_control=False)
+    if not bool(features["eligible"].iloc[-1]):
+        raise ValueError("Latest bar lacks >= 252 continuous verified contract sessions")
+
+    # 2. Future CME target trading dates (+1..+25 sessions)
+    future_dates, calendar_source = _future_trading_dates(project, effective_date, count=25)
+
+    # 3. Cached or fresh 27-year historical accuracy verification
+    backtest_result: dict[str, Any] | None = None
+    if run_backtest:
+        backtest_result = backtest_wave(
+            project,
+            market,
+            market_sha256=market_sha if requested == str(full_market["date"].iloc[-1]) else None,
+            as_of=effective_date,
+            training_sessions=training_sessions,
+            calibration_sessions=calibration_sessions,
+            holdout_sessions=holdout_sessions,
+        )
+
+    # 4. Fit exact same causal models as backtest_wave strictly on matured data up to effective_date
+    degree_for_horizon = {
+        1: ("daily_minor", "daily_intermediate"),
+        5: ("daily_intermediate", "daily_minor"),
+        21: ("weekly_primary", "daily_major"),
+    }
+    step_offsets_map = {
+        1: (1,),
+        5: (1, 3, 5),
+        21: (5, 10, 15, 21),
+    }
+
+    horizons_out: dict[str, Any] = {}
+    last_feat = features.iloc[-1]
+    di_primary = analyses["daily_intermediate"].primary
+
+    for h in WAVE_HORIZONS:
+        chosen_arm = "wave_faithful_logit"
+        bt_h: dict[str, Any] | None = None
+        if backtest_result is not None:
+            bt_h = backtest_result["summary"]["horizons"][str(h)]
+            chosen_arm = bt_h["selected_wave_arm"]
+
+        fitted_wave = fit_wave_arm(
+            market,
+            features,
+            h,
+            chosen_arm,
+            training_sessions=training_sessions,
+            calibration_sessions=calibration_sessions,
+            fit_intervals=True,
+        )
+        fitted_freq = fit_wave_arm(
+            market,
+            features,
+            h,
+            "frequency",
+            training_sessions=training_sessions,
+            calibration_sessions=calibration_sessions,
+            fit_intervals=False,
+        )
+        pred_wave = predict_wave_arm(fitted_wave, last_feat, anchor_close)
+        pred_freq = predict_wave_arm(fitted_freq, last_feat, anchor_close)
+
+        sig_zh, sig_tier = _signal_label(pred_wave["p_up"])
+        primary_deg, secondary_deg = degree_for_horizon[h]
+        active_count = analyses[primary_deg].primary
+        if active_count.phase == "unresolved":
+            active_count = analyses[secondary_deg].primary
+        is_wk = primary_deg == "weekly_primary" and active_count.degree == "weekly_primary"
+
+        path = _project_wave_path(
+            active_count,
+            anchor_close,
+            price_scale,
+            pred_wave["q10_price"],
+            pred_wave["q50_price"],
+            pred_wave["q90_price"],
+            pred_wave["p_up"],
+            step_offsets_map[h],
+            effective_date,
+            future_dates,
+            is_weekly=is_wk,
+        )
+        analogs = _historical_analogs(market, features, di_primary.phase, di_primary.direction, h)
+
+        holdout_verified = bool(bt_h["holdout_verified"]) if bt_h is not None else False
+        honesty_note = (
+            "实话实说：在过去 2 年真题闭卷测试里，这个周期的波浪判断确实比「闭眼一直猜涨」更准、更稳，可以重点参考。"
+            if holdout_verified
+            else "实话实说：如果天天都按它猜涨跌，近 2 年整体成绩还没稳定跑赢「闭眼一直猜涨」；所以别把涨跌概率当必中秘籍，重点看它的「八成波动范围」「看错止损线」，以及把握较大的少数日子。"
+        )
+        bt_compact = None
+        if bt_h is not None:
+            ho_w = bt_h["holdout"][chosen_arm]
+            ho_u = bt_h["holdout"]["always_up"]
+            ho_f = bt_h["holdout"]["frequency"]
+            dev_w = bt_h["development"][chosen_arm]
+            bt_compact = {
+                "selected_arm": chosen_arm,
+                "selected_arm_zh": ARM_LABELS_ZH[chosen_arm],
+                "holdout_verified": holdout_verified,
+                "dev_accuracy": _clean_float(dev_w.get("accuracy")),
+                "dev_down_recall": _clean_float(dev_w.get("down_recall")),
+                "holdout_accuracy": _clean_float(ho_w.get("accuracy")),
+                "holdout_always_up_accuracy": _clean_float(ho_u.get("accuracy")),
+                "holdout_frequency_accuracy": _clean_float(ho_f.get("accuracy")),
+                "holdout_down_recall": _clean_float(ho_w.get("down_recall")),
+                "holdout_brier": _clean_float(ho_w.get("brier")),
+                "holdout_frequency_brier": _clean_float(ho_f.get("brier")),
+                "holdout_interval_coverage_80": _clean_float((ho_w.get("interval") or {}).get("coverage")),
+            }
+
+        target_date = future_dates[h - 1]
+        horizons_out[str(h)] = {
+            "horizon": h,
+            "label": HORIZON_LABELS_ZH[h],
+            "target_date": target_date,
+            "anchor_degree": active_count.degree,
+            "anchor_degree_zh": DEGREE_ZH.get(active_count.degree, active_count.degree),
+            "model_arm": chosen_arm,
+            "model_arm_zh": ARM_LABELS_ZH[chosen_arm],
+            "signal_zh": sig_zh,
+            "signal_tier": sig_tier,
+            "p_up": _clean_float(pred_wave["p_up"]),
+            "p_down": _clean_float(pred_wave["p_down"]),
+            "frequency_p_up": _clean_float(pred_freq["p_up"]),
+            "q10_price": _clean_float(pred_wave["q10_price"]),
+            "q50_price": _clean_float(pred_wave["q50_price"]),
+            "q90_price": _clean_float(pred_wave["q90_price"]),
+            "q10_return": _clean_float(pred_wave["q10_return"]),
+            "q50_return": _clean_float(pred_wave["q50_return"]),
+            "q90_return": _clean_float(pred_wave["q90_return"]),
+            "invalidation_raw_price": _clean_float(active_count.invalidation_raw_price),
+            "invalidation_reason": active_count.invalidation_reason,
+            "target_zone_raw": (
+                [_clean_float(active_count.target_zone_raw[0]), _clean_float(active_count.target_zone_raw[1])]
+                if active_count.target_zone_raw is not None
+                else None
+            ),
+            "projected_path": path,
+            "historical_analogs": analogs,
+            "backtest": bt_compact,
+            "honesty_note": honesty_note,
+            "fit_date": pred_wave["fit_date"],
+            "latest_label_date": pred_wave["latest_label_date"],
+        }
+
+    # 5. Serialize all 4 degrees + highest-severity 5th-wave extension radar
+    degrees_out: dict[str, Any] = {}
+    top_radar: dict[str, Any] | None = None
+    for deg_name in ("daily_minor", "daily_intermediate", "daily_major", "weekly_primary"):
+        ana = analyses[deg_name]
+        is_wk = deg_name == "weekly_primary"
+        cur_idx = snaps[deg_name].bar_index
+        pri = _serialize_count(ana.primary, price_scale, cur_idx, future_dates, is_weekly=is_wk)
+        alt = (
+            _serialize_count(ana.alternate, price_scale, cur_idx, future_dates, is_weekly=is_wk)
+            if ana.alternate is not None
+            else None
+        )
+        degrees_out[deg_name] = {
+            "degree": deg_name,
+            "degree_zh": DEGREE_ZH[deg_name],
+            "timeframe": ana.timeframe,
+            "log_scale": ana.log_scale,
+            "live_direction": int(ana.live.direction),
+            "live_extreme_date": ana.live.extreme_date,
+            "live_extreme_raw_price": _clean_float(ana.live.extreme_index_price * price_scale)
+            if math.isfinite(ana.live.extreme_index_price)
+            else None,
+            "live_pullback_atr": _clean_float(ana.live.pullback_atr),
+            "primary": pri,
+            "alternate": alt,
+        }
+        ext_d = pri["extension_alert"]
+        if top_radar is None or ext_d["stage"] > top_radar["stage"]:
+            top_radar = {**ext_d, "source_degree": deg_name, "source_degree_zh": DEGREE_ZH[deg_name]}
+
+    latest_vol = float(market["volume"].iloc[-1]) if pd.notna(market["volume"].iloc[-1]) else 0.0
+    volume_warning = (
+        "最新这一天的成交量交易所还没同步过来（显示为 0），系统已自动跳过成交量判断，不会误报成缩量。"
+        if latest_vol <= 0.0
+        else None
+    )
+
+    run_id = uuid.uuid4().hex[:16]
+    out_dir = project.artifacts / "wave-forecasts" / run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    payload: dict[str, Any] = {
+        "id": run_id,
+        "created_at": now(),
+        "requested_as_of": as_of,
+        "effective_date": effective_date,
+        "contract": str(market["contract"].iloc[-1]) if "contract" in market.columns else None,
+        "anchor_close": _clean_float(anchor_close),
+        "anchor_index_close": _clean_float(anchor_index_close),
+        "price_scale": _clean_float(price_scale),
+        "latest_volume": _clean_float(latest_vol),
+        "volume_warning": volume_warning,
+        "calendar_source": calendar_source,
+        "wave_code_sha256": wave_code_digest(),
+        "market_sha256": market_sha,
+        "sync_info": sync_info,
+        "horizons": horizons_out,
+        "degrees": degrees_out,
+        "fifth_extension_radar": top_radar,
+        "strategy_playbooks": None,
+        "turning_point_checklist": None,
+        "backtest_summary": backtest_result["summary"] if backtest_result is not None else None,
+        "backtest_event_stats": backtest_result["event_stats"] if backtest_result is not None else None,
+        "backtest_report_path": backtest_result["report_path"] if backtest_result is not None else None,
+    }
+
+    playbooks, checklist = _build_strategy_playbooks(anchor_close, horizons_out, degrees_out)
+    payload["strategy_playbooks"] = playbooks
+    payload["turning_point_checklist"] = checklist
+
+    report_md = render_markdown(payload)
+    weekly_df = engine.weekly.completed_weeks_frame(include_live=True)
+    chart_html = render_html_chart(payload, market, weekly_df)
+
+    report_path = out_dir / "report.md"
+    chart_path = out_dir / "chart.html"
+    json_path = out_dir / "forecast.json"
+
+    report_path.write_text(report_md, encoding="utf-8")
+    chart_path.write_text(chart_html, encoding="utf-8")
+    payload["output_dir"] = str(out_dir)
+    payload["report_path"] = str(report_path)
+    payload["chart_path"] = str(chart_path)
+    payload["json_path"] = str(json_path)
+    write_json(json_path, payload)
+    write_json(
+        out_dir / "seal.json",
+        {
+            "sealed_at": now(),
+            "files": {
+                "forecast.json": digest(json_path),
+                "report.md": digest(report_path),
+                "chart.html": digest(chart_path),
+            },
+        },
+    )
+    return payload

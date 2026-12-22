@@ -1,0 +1,269 @@
+"""Command-line entry points for the complete local research workflow."""
+
+import argparse
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sys
+import uuid
+from zoneinfo import ZoneInfo
+
+import joblib
+import pandas as pd
+
+from .features import build_features
+from .market import download_contracts, prepare_market, sync, update_market, validate_bars
+from .models import ModelConfig
+from .engine import default_start, scheduled_forecast
+from .project import Project, ROOT, code_digest, digest, now, write_json
+from .research import create_study, develop, holdout, report
+from .study import open_study
+from .tradingview import session_calendar
+
+
+def load_market(project):
+    source = project.latest_snapshot()
+    manifest_path = source.parent / "continuous-manifest.json"
+    if not manifest_path.exists():
+        raise ValueError("Run prepare-data after syncing contracts")
+    manifest = json.loads(manifest_path.read_text())
+    path = project.root / manifest["path"] if "path" in manifest else source.parent / "continuous.parquet"
+    if digest(path) != manifest["sha256"]:
+        raise ValueError("Continuous market data checksum mismatch")
+    return path
+
+
+def selected_config(study, horizon, as_of, project=None):
+    if study is None:
+        return ModelConfig(), "predefined_research_configuration"
+    handle = open_study(project or Project(), study, require_selection=True)
+    directory, protocol = handle.directory, handle.protocol
+    if as_of < protocol["holdout_start"]:
+        raise ValueError("Selected configuration used later development data. Choose an as-of date after development.")
+    selection = handle.selection
+    return ModelConfig(**selection["selections"][str(horizon)]["config"]), str(directory.resolve())
+
+
+def predict_or_train(project, as_of, study=None, training_only=False):
+    with project.lock("forecast"):
+        return _predict_or_train(project, as_of, study, training_only)
+
+
+def _predict_or_train(project, as_of, study=None, training_only=False):
+    handle = open_study(project, study, require_selection=True) if study is not None else None
+    today = datetime.now(ZoneInfo("America/Chicago")).date().isoformat()
+    requested = today if as_of == "latest" else as_of
+    datetime.strptime(requested, "%Y-%m-%d")
+    if requested > today:
+        raise ValueError("Requested analysis date has not occurred")
+    path = load_market(project)
+    market = pd.read_parquet(path, filters=[("date", "<=", requested)]).reset_index(drop=True)
+    if market.empty:
+        raise ValueError("No data at the requested time")
+    effective = market.date.iloc[-1]
+    if handle is not None:
+        handle.validate_prediction_market(market)
+    if as_of == "latest":
+        source = project.latest_snapshot()
+        metadata = json.loads((source.parent / "symbol.json").read_text())
+        current = datetime.now(timezone.utc)
+        calendar = session_calendar(metadata, current.date() - timedelta(days=14), current.date() + timedelta(days=1))
+        delay = timedelta(seconds=max(0, int(metadata.get("delay") or 0)))
+        completed = [str(day) for day, close in calendar.values() if close + delay <= current]
+        if completed and effective < max(completed):
+            raise ValueError(f"Data are stale: last stored session {effective}, expected {max(completed)}. Run sync, sync-contracts, prepare-data.")
+    run_id = uuid.uuid4().hex
+    directory = project.artifacts / "predictions" / run_id
+    directory.mkdir(parents=True)
+    results, models = [], []
+    for horizon in (1, 5):
+        config, selection_source = selected_config(study, horizon, effective, project)
+        features = build_features(market, ordinary_control=config.group == "ordinary_control")
+        if not bool(features.eligible.iloc[-1]):
+            raise ValueError("Latest data lack a continuous verified contract history")
+        if handle is None:
+            start = default_start(config)
+        else:
+            matches = market.index[market.date == handle.protocol["holdout_start"]]
+            if not len(matches):
+                raise ValueError("Forecast schedule origin is missing from market history")
+            start = int(matches[0])
+        bundle, prediction, state = scheduled_forecast(project, market, features, config, horizon, start,
+                                                      handle.selection_sha256 if handle else None)
+        model_path = directory / f"h{horizon}.joblib"
+        joblib.dump(bundle, model_path)
+        metadata = {"created_at": now(), "fit_date": bundle.fit_date, "latest_label_date": bundle.latest_label_date,
+                    "config": asdict(config), "code_sha256": code_digest(), "market_sha256": digest(path),
+                    "model_sha256": digest(model_path), "selection_source": selection_source,
+                    "selection_sha256": handle.selection_sha256 if handle else None,
+                    "schedule_start": state["request"]["schedule_start"],
+                    "next_fit_index": state["next_fit_index"], "state_restored": state["restored"]}
+        write_json(directory / f"h{horizon}-manifest.json", metadata)
+        models.append(str(model_path))
+        if not training_only:
+            result = prediction
+            result["geometry"] = {name: float(features.iloc[-1][name]) for name in
+                                  ["s1_impulse_up", "s1_impulse_down", "s1_abc_zigzag", "s1_abc_flat", "s1_unresolved"]}
+            results.append(result)
+    payload = {"id": run_id, "created_at": now(), "requested_as_of": as_of, "effective_date": effective,
+               "data_available_at": market.available_at.iloc[-1], "data_vintage": "retrospective_provider_snapshot",
+               "models": models, "forecasts": results, "market_sha256": digest(path), "code_sha256": code_digest(),
+               "selection_sha256": handle.selection_sha256 if handle else None,
+               "validation_status": "unvalidated_configuration" if handle is None else "frozen_study_configuration"}
+    if handle is not None and handle.protocol.get("research_context", {}).get("kind") == "downside_optimization":
+        payload["validation_status"] = "research_only_no_independent_forward_validation"
+    write_json(directory / "prediction.json", payload)
+    lines = ["# 纳指期货走势概率", "", f"有效数据截止交易日 {effective}。", "",
+             "概率以非零收益为条件，价格区间使用剔除换月价差的连续分析口径。", ""]
+    if payload["validation_status"] == "research_only_no_independent_forward_validation":
+        lines += ["本版本仅完成历史研究，尚未通过新的独立前向验证；未通过开发期门槛时使用频率基线。", ""]
+    for item in results:
+        lines += [f"## 未来{item['horizon']}个交易日", "",
+                  f"上涨概率 {item['p_up']:.1%}，下跌概率 {item['p_down']:.1%}。",
+                  f"80%价格区间 {item['q10_price']:.2f} 至 {item['q90_price']:.2f}，中位数 {item['q50_price']:.2f}。",
+                  f"特征组 `{item['feature_group']}`，模型拟合日期 {item['fit_date']}。", ""]
+    (directory / "report.md").write_text("\n".join(lines))
+    project.register_experiment(run_id, "train" if training_only else "prediction", "completed", {"as_of": as_of}, directory)
+    return {"output": str(directory), **payload}
+
+
+def parser():
+    command = argparse.ArgumentParser(description="纳指100期货因果预测研究")
+    command.add_argument("--root", type=Path, default=ROOT, help="Project-local data/artifact root")
+    sub = command.add_subparsers(dest="command", required=True)
+    download = sub.add_parser("sync", help="Fetch or incrementally update NQ1 daily data")
+    download.add_argument("--start", default="1999-01-01")
+    download.add_argument("--end", default=None)
+    download.add_argument("--full", action="store_true")
+    download.add_argument("--settlement-as-close", action="store_true", help="Request settlement closes instead of last-trade closes")
+    contracts = sub.add_parser("sync-contracts", help="Fetch actual dated contracts for rollover verification")
+    contracts.add_argument("--refresh", action="store_true")
+    contracts.add_argument("--settlement-as-close", action="store_true", help="Request settlement closes instead of last-trade closes")
+    contracts.add_argument("--workers", type=int, default=3, help="Concurrent contract downloads")
+    sub.add_parser("prepare-data", help="Build a contract-verified continuous return chain")
+    sub.add_parser("validate-data", help="Inspect local data quality and contract coverage")
+    update = sub.add_parser("update-data", help="One-shot pipeline: sync NQ1!, update dated contracts, build continuous chain, and validate")
+    update.add_argument("--start", default="1999-01-01")
+    update.add_argument("--end", default=None)
+    update.add_argument("--full", action="store_true", help="Rebuild full history and refresh all dated contracts")
+    update.add_argument("--refresh-contracts", action="store_true", help="Force refresh dated contracts even on incremental sync")
+    update.add_argument("--settlement-as-close", action="store_true", help="Request settlement closes instead of last-trade closes")
+    update.add_argument("--workers", type=int, default=3, help="Concurrent contract downloads")
+    study = sub.add_parser("register-study", help="Freeze candidates, data version, and a 504-origin holdout")
+    study.add_argument("--development-sessions", type=int, default=None)
+    for name in ("backtest", "holdout", "report"):
+        entry = sub.add_parser(name)
+        entry.add_argument("--study", type=Path, required=True)
+    for name in ("train", "predict"):
+        entry = sub.add_parser(name)
+        entry.add_argument("--as-of", default="latest")
+        entry.add_argument("--study", type=Path)
+    wf = sub.add_parser("wave-forecast", help="Run 1-day, 1-week (5d), and 1-month (21d) Elliott Wave forecast and HTML chart")
+    wf.add_argument("--as-of", default="latest", help="Analysis cutoff date YYYY-MM-DD or latest")
+    wf.add_argument("--sync", action="store_true", help="Sync latest TradingView NQ1! data before forecasting")
+    wf.add_argument("--skip-backtest", action="store_true", help="Skip 27-year historical accuracy verification")
+    wf.add_argument("--open", dest="open_chart", action="store_true", help="Open generated interactive chart.html in browser")
+    wf.add_argument("--json", dest="as_json", action="store_true", help="Print JSON payload instead of Chinese summary")
+    wb = sub.add_parser("wave-backtest", help="Run 27-year strictly causal walk-forward accuracy test for 1d, 1w, and 1m")
+    wb.add_argument("--as-of", default="latest", help="Cutoff date YYYY-MM-DD or latest")
+    wb.add_argument("--force", action="store_true", help="Recompute instead of reusing sealed cache")
+    wb.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON summary")
+    return command
+
+
+def main():
+    args = parser().parse_args()
+    project = Project(args.root)
+    try:
+        if args.command == "sync":
+            end = args.end or datetime.now(ZoneInfo("America/Chicago")).date().isoformat()
+            result = sync(project, args.start, end, args.full, settlement_as_close=args.settlement_as_close)
+        elif args.command == "sync-contracts":
+            result = download_contracts(
+                project,
+                pd.read_parquet(project.latest_snapshot()),
+                args.refresh,
+                settlement_as_close=args.settlement_as_close,
+                max_workers=args.workers,
+            )
+        elif args.command == "prepare-data":
+            path, quality = prepare_market(project)
+            result = {"output": str(path), **quality}
+        elif args.command == "validate-data":
+            source = project.latest_snapshot()
+            result = {"bars": validate_bars(pd.read_parquet(source)), "source": json.loads((source.parent / "manifest.json").read_text())}
+            prepared = source.parent / "continuous-manifest.json"
+            if prepared.exists():
+                result["contracts"] = json.loads(prepared.read_text())
+        elif args.command == "update-data":
+            result = update_market(
+                project,
+                start=args.start,
+                end=args.end,
+                full=args.full,
+                refresh_contracts=args.refresh_contracts,
+                settlement_as_close=args.settlement_as_close,
+                max_workers=args.workers,
+            )
+        elif args.command == "register-study":
+            result = {"study": str(create_study(project, load_market(project), args.development_sessions))}
+        elif args.command == "backtest":
+            result = develop(project, args.study)
+        elif args.command == "holdout":
+            result = holdout(project, args.study)
+        elif args.command == "report":
+            handle = open_study(project, args.study, current_code=False)
+            if handle.protocol.get("research_context", {}).get("kind") == "downside_optimization":
+                from .optimization import optimization_report
+                result = {"report": str(optimization_report(project, args.study))}
+            else:
+                result = {"report": str(report(args.study, project))}
+        elif args.command == "wave-forecast":
+            import webbrowser
+            from .wave.forecast import forecast_wave
+            from .wave.render import render_terminal_summary
+
+            result = forecast_wave(
+                project,
+                as_of=args.as_of,
+                sync_first=args.sync,
+                run_backtest=not args.skip_backtest,
+            )
+            if args.open_chart and result.get("chart_path"):
+                webbrowser.open(Path(result["chart_path"]).resolve().as_uri())
+            if args.as_json:
+                print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+            else:
+                print(render_terminal_summary(result))
+            return
+        elif args.command == "wave-backtest":
+            from .market import exchange_today
+            from .wave.backtest import backtest_wave, render_backtest_markdown
+
+            market_path = load_market(project)
+            market_df = pd.read_parquet(market_path).reset_index(drop=True)
+            cutoff = exchange_today() if args.as_of == "latest" else args.as_of
+            result = backtest_wave(
+                project,
+                market_df,
+                market_sha256=digest(market_path) if cutoff >= str(market_df["date"].iloc[-1]) else None,
+                as_of=cutoff,
+                force=args.force,
+            )
+            if args.as_json:
+                print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+            else:
+                print(render_backtest_markdown(result["summary"], result["event_stats"]))
+                print(f"回测报告已保存至：{result['report_path']}")
+            return
+        else:
+            result = predict_or_train(project, args.as_of, args.study, args.command == "train")
+        print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+    except (ValueError, RuntimeError, OSError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(1) from error
+
+
+if __name__ == "__main__":
+    main()
