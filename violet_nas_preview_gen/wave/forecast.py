@@ -12,6 +12,7 @@ import uuid
 import numpy as np
 import pandas as pd
 
+from violet_nas_preview_gen.calibration import matured_label_mask, parse_avail_ns, validate_market_timeline
 from violet_nas_preview_gen.features import matured_labels
 from violet_nas_preview_gen.market import exchange_today, update_market
 from violet_nas_preview_gen.project import Project, digest, now, write_json
@@ -24,12 +25,15 @@ from .backtest import (
     HORIZON_LABELS_ZH,
     TRAINING_SESSIONS,
     WAVE_HORIZONS,
+    _context_fingerprint,
     backtest_wave,
     fit_wave_arm,
     predict_wave_arm,
+    warm_nq_aci_for_live_origin,
     wave_code_digest,
 )
-from .features import build_wave_features
+from .features import build_enriched_wave_features, build_wave_features, resolve_wave_context_dir
+from .nq_arms import NQ_WAVE_ARMS, build_peer_panel_cache
 from .parser import DegreeAnalysis, WaveCount, analyze_snapshot
 from .render import render_html_chart, render_markdown
 from .swings import run_swings
@@ -552,11 +556,14 @@ def _historical_analogs(
 ) -> dict[str, Any]:
     """Strictly causal matured historical analog lookup for the active daily_intermediate wave state."""
     labels = matured_labels(market, horizon).to_numpy(dtype=float)
+    avail_ns = parse_avail_ns(market["available_at"]) if "available_at" in market.columns else None
+    mat_mask = matured_label_mask(len(labels), horizon, len(market) - 1, avail_ns)
     elig = features["eligible"].fillna(False).to_numpy(dtype=bool)
     # Exclude the current ongoing episode so only previously completed/matured episodes count
     cur_ep = str(features["meta_di_episode_id"].iloc[-1])
     mask = (
         elig
+        & mat_mask
         & np.isfinite(labels)
         & (labels != 0.0)
         & (features["meta_di_phase"].to_numpy() == phase)
@@ -593,15 +600,17 @@ def forecast_wave(
     *,
     market_override: pd.DataFrame | None = None,
     sync_first: bool = False,
+    offline_context: bool = False,
     run_backtest: bool = True,
     training_sessions: int = TRAINING_SESSIONS,
     calibration_sessions: int = CALIBRATION_SESSIONS,
     holdout_sessions: int = HOLDOUT_SESSIONS,
+    context_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Generate 1-day, 1-week (5d), and 1-month (21d) Elliott Wave forecasts, report, and HTML/SVG chart."""
     sync_info: dict[str, Any] | None = None
     if sync_first and market_override is None:
-        sync_info = update_market(project)
+        sync_info = update_market(project, sync_context=not offline_context)
 
     if market_override is not None:
         full_market = market_override.reset_index(drop=True)
@@ -622,18 +631,41 @@ def forecast_wave(
     market = full_market[full_market["date"] <= requested].reset_index(drop=True)
     if market.empty:
         raise ValueError("No market bars available at requested date")
+    validate_market_timeline(market, require_monotonic_avail=True, allow_nat_avail=False)
 
     effective_date = str(market["date"].iloc[-1])
     anchor_close = float(market["close"].iloc[-1])
     anchor_index_close = float(market["index_close"].iloc[-1])
     price_scale = anchor_close / anchor_index_close
 
-    # 1. Causal multi-degree swings & wave counts as of effective_date
+    # 1. Context resolution, freshness gate, and causal multi-degree swings & wave counts as of effective_date
+    context_mode = "standard"
+    context_warning: str | None = None
+    if offline_context:
+        resolved_ctx: Path | None = project.artifacts / ".offline-empty-context"
+        context_mode = "offline_pure_nq"
+        context_warning = "离线纯量价降级模式：已显式关闭外部期权/宏观风向标，自动切换至纳指纯量价+波浪模型（nq_pure_wave）。"
+    else:
+        resolved_ctx = resolve_wave_context_dir(project, context_dir)
+        if as_of == "latest" and market_override is None:
+            from ..nq_context import check_context_freshness
+
+            freshness = check_context_freshness(market, resolved_ctx)
+            if not freshness["fresh"]:
+                raise ValueError(
+                    f"External NQ context data missing or stale "
+                    f"(missing={freshness['missing_sources']}, stale={list(freshness['stale_sources'])}). "
+                    f"Run './scripts/sync_nq.sh' (or pass '--sync'), or pass '--offline-context' "
+                    f"to degrade explicitly to pure-NQ mode."
+                )
+
     engine, snaps = run_swings(market)
     analyses: dict[str, DegreeAnalysis] = analyze_snapshot(snaps, ordinary_control=False)
-    features = build_wave_features(market, ordinary_control=False)
+    base_features = build_wave_features(market, ordinary_control=False)
+    features = build_enriched_wave_features(market, context_dir=resolved_ctx, base_wave=base_features)
     if not bool(features["eligible"].iloc[-1]):
         raise ValueError("Latest bar lacks >= 252 continuous verified contract sessions")
+    peer_cache = build_peer_panel_cache(market, horizons=WAVE_HORIZONS, context_dir=resolved_ctx)
 
     # 2. Future CME target trading dates (+1..+25 sessions)
     future_dates, calendar_source = _future_trading_dates(project, effective_date, count=25)
@@ -644,11 +676,16 @@ def forecast_wave(
         backtest_result = backtest_wave(
             project,
             market,
-            market_sha256=market_sha if requested == str(full_market["date"].iloc[-1]) else None,
+            market_sha256=(
+                market_sha
+                if len(market) == len(full_market) and effective_date == str(full_market["date"].iloc[-1])
+                else None
+            ),
             as_of=effective_date,
             training_sessions=training_sessions,
             calibration_sessions=calibration_sessions,
             holdout_sessions=holdout_sessions,
+            context_dir=resolved_ctx,
         )
 
     # 4. Fit exact same causal models as backtest_wave strictly on matured data up to effective_date
@@ -668,11 +705,13 @@ def forecast_wave(
     di_primary = analyses["daily_intermediate"].primary
 
     for h in WAVE_HORIZONS:
-        chosen_arm = "wave_faithful_logit"
+        chosen_arm = "nq_macro_wave"
         bt_h: dict[str, Any] | None = None
         if backtest_result is not None:
             bt_h = backtest_result["summary"]["horizons"][str(h)]
             chosen_arm = bt_h["selected_wave_arm"]
+        if offline_context and chosen_arm == "nq_macro_wave":
+            chosen_arm = "nq_pure_wave"
 
         fitted_wave = fit_wave_arm(
             market,
@@ -682,6 +721,8 @@ def forecast_wave(
             training_sessions=training_sessions,
             calibration_sessions=calibration_sessions,
             fit_intervals=True,
+            _peer_cache=peer_cache,
+            context_dir=resolved_ctx,
         )
         fitted_freq = fit_wave_arm(
             market,
@@ -692,7 +733,21 @@ def forecast_wave(
             calibration_sessions=calibration_sessions,
             fit_intervals=False,
         )
-        pred_wave = predict_wave_arm(fitted_wave, last_feat, anchor_close)
+        live_aci = (
+            warm_nq_aci_for_live_origin(
+                market,
+                features,
+                h,
+                chosen_arm,
+                training_sessions=training_sessions,
+                calibration_sessions=calibration_sessions,
+                peer_cache=peer_cache,
+                context_dir=resolved_ctx,
+            )
+            if chosen_arm in NQ_WAVE_ARMS
+            else None
+        )
+        pred_wave = predict_wave_arm(fitted_wave, last_feat, anchor_close, aci=live_aci)
         pred_freq = predict_wave_arm(fitted_freq, last_feat, anchor_close)
 
         sig_zh, sig_tier = _signal_label(pred_wave["p_up"])
@@ -717,18 +772,26 @@ def forecast_wave(
         )
         analogs = _historical_analogs(market, features, di_primary.phase, di_primary.direction, h)
 
-        holdout_verified = bool(bt_h["holdout_verified"]) if bt_h is not None else False
-        honesty_note = (
-            "实话实说：在过去 2 年真题闭卷测试里，这个周期的波浪判断确实比「闭眼一直猜涨」更准、更稳，可以重点参考。"
-            if holdout_verified
-            else "实话实说：如果天天都按它猜涨跌，近 2 年整体成绩还没稳定跑赢「闭眼一直猜涨」；所以别把涨跌概率当必中秘籍，重点看它的「八成波动范围」「看错止损线」，以及把握较大的少数日子。"
-        )
         bt_compact = None
         if bt_h is not None:
             ho_w = bt_h["holdout"][chosen_arm]
             ho_u = bt_h["holdout"]["always_up"]
             ho_f = bt_h["holdout"]["frequency"]
             dev_w = bt_h["development"][chosen_arm]
+            holdout_verified = bool(
+                ho_w.get("brier") is not None
+                and ho_f.get("brier") is not None
+                and ho_w["brier"] < ho_f["brier"]
+                and ho_w.get("accuracy", 0.0) > ho_u.get("accuracy", 0.0)
+            )
+        else:
+            holdout_verified = False
+        honesty_note = (
+            "实话实说：在过去 2 年真题闭卷测试里，这个周期的波浪判断确实比「闭眼一直猜涨」更准、更稳，可以重点参考。"
+            if holdout_verified
+            else "实话实说：如果天天都按它猜涨跌，近 2 年整体成绩还没稳定跑赢「闭眼一直猜涨」；所以别把涨跌概率当必中秘籍，重点看它的「八成波动范围」「看错止损线」，以及把握较大的少数日子。"
+        )
+        if bt_h is not None:
             bt_compact = {
                 "selected_arm": chosen_arm,
                 "selected_arm_zh": ARM_LABELS_ZH[chosen_arm],
@@ -758,6 +821,12 @@ def forecast_wave(
             "p_up": _clean_float(pred_wave["p_up"]),
             "p_down": _clean_float(pred_wave["p_down"]),
             "frequency_p_up": _clean_float(pred_freq["p_up"]),
+            "meta_confidence": _clean_float(pred_wave.get("meta_confidence")),
+            "confidence_tier": pred_wave.get("confidence_tier"),
+            "selective_action": pred_wave.get("selective_action"),
+            "p_downside_breach": _clean_float(pred_wave.get("p_downside_breach")),
+            "barrier_stop_return": _clean_float(pred_wave.get("barrier_stop_return")),
+            "barrier_stop_price": _clean_float(pred_wave.get("barrier_stop_price")),
             "q10_price": _clean_float(pred_wave["q10_price"]),
             "q50_price": _clean_float(pred_wave["q50_price"]),
             "q90_price": _clean_float(pred_wave["q90_price"]),
@@ -834,6 +903,9 @@ def forecast_wave(
         "volume_warning": volume_warning,
         "calendar_source": calendar_source,
         "wave_code_sha256": wave_code_digest(),
+        "context_fingerprint": _context_fingerprint(resolved_ctx),
+        "context_mode": context_mode,
+        "context_warning": context_warning,
         "market_sha256": market_sha,
         "sync_info": sync_info,
         "horizons": horizons_out,

@@ -1,0 +1,1096 @@
+"""Integration, PIT zero-leakage, monotonic calibration, and delayed-ACI tests for NQ wave arms."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from test_wave_engine import synthetic_ohlcv
+from violet_nas_preview_gen import nq_context
+from violet_nas_preview_gen.calibration import AdaptiveConformalInterval, NAT_NS, parse_avail_ns
+from violet_nas_preview_gen.wave import backtest, nq_arms
+from violet_nas_preview_gen.features import matured_labels
+from violet_nas_preview_gen.project import Project
+from violet_nas_preview_gen.wave.backtest import (
+    ARMS,
+    _score_arm,
+    _walk_forward_arm,
+    fit_wave_arm,
+    predict_wave_arm,
+)
+from violet_nas_preview_gen.wave.features import build_enriched_wave_features
+from violet_nas_preview_gen.wave.forecast import forecast_wave
+from violet_nas_preview_gen.wave.render import render_markdown, render_terminal_summary
+
+
+def _write_synthetic_context(ctx_dir, dates: pd.Series, seed: int = 73142) -> None:
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    n = len(dates)
+    vix = 16.0 + np.cumsum(rng.normal(0.0, 0.4, n))
+    vix = np.clip(vix, 10.0, 45.0)
+    vxn = vix * (1.18 + rng.normal(0.0, 0.03, n))
+    cor = np.clip(30.0 + np.cumsum(rng.normal(0.0, 0.6, n)), 10.0, 80.0)
+
+    pd.DataFrame({"DATE": dates, "CLOSE": vix}).to_csv(ctx_dir / "vix.csv", index=False)
+    pd.DataFrame({"DATE": dates, "CLOSE": vxn}).to_csv(ctx_dir / "vxn_cboe.csv", index=False)
+    pd.DataFrame({"DATE": dates, "CLOSE": vix * 1.05}).to_csv(ctx_dir / "vix3m.csv", index=False)
+    pd.DataFrame({"DATE": dates, "CLOSE": cor}).to_csv(ctx_dir / "cor1m.csv", index=False)
+
+    es_close = 4000.0 * np.exp(np.cumsum(rng.normal(0.0003, 0.010, n)))
+    pd.DataFrame(
+        {
+            "date": dates,
+            "open": es_close * 0.998,
+            "high": es_close * 1.006,
+            "low": es_close * 0.994,
+            "close": es_close,
+            "volume": np.full(n, 500_000.0),
+            "complete": np.ones(n, dtype=bool),
+        }
+    ).to_parquet(ctx_dir / "tv_es.parquet", index=False)
+    pd.DataFrame(
+        {
+            "date": dates,
+            "open": np.full(n, 4.0),
+            "high": np.full(n, 4.1),
+            "low": np.full(n, 3.9),
+            "close": 4.0 + np.cumsum(rng.normal(0.0, 0.02, n)),
+            "volume": np.ones(n),
+            "complete": np.ones(n, dtype=bool),
+        }
+    ).to_parquet(ctx_dir / "tv_us10y.parquet", index=False)
+
+
+def test_nq_wave_arms_registered_and_monotonic_slope_non_negative(tmp_path) -> None:
+    assert "nq_pure_wave" in ARMS
+    assert "nq_macro_wave" in ARMS
+
+    market = synthetic_ohlcv(520, seed=313)
+    ctx_dir = tmp_path / "ctx"
+    _write_synthetic_context(ctx_dir, market["date"])
+    feats = build_enriched_wave_features(market, context_dir=ctx_dir)
+
+    for arm in ("nq_pure_wave", "nq_macro_wave"):
+        for h in (1, 5, 21):
+            fitted = fit_wave_arm(
+                market,
+                feats,
+                h,
+                arm,
+                training_sessions=80,
+                calibration_sessions=30,
+                fit_intervals=True,
+                context_dir=ctx_dir,
+            )
+            assert fitted.calibrator.slope >= 0.0
+            pred = predict_wave_arm(fitted, feats.iloc[-1], float(market["close"].iloc[-1]))
+            assert 0.0 < pred["p_up"] < 1.0
+            assert pred["q10_price"] <= pred["q50_price"] <= pred["q90_price"]
+
+
+def test_nq_macro_wave_strict_future_invariance_market_and_context(tmp_path) -> None:
+    market = synthetic_ohlcv(560, seed=409)
+    cutoff_idx = 490
+    cutoff_date = str(market["date"].iloc[cutoff_idx])
+
+    ctx_clean = tmp_path / "ctx_clean"
+    _write_synthetic_context(ctx_clean, market["date"], seed=17)
+
+    ctx_mut = tmp_path / "ctx_mut"
+    _write_synthetic_context(ctx_mut, market["date"], seed=17)
+    # Mutate CBOE VXN & VIX ON cutoff_date itself (Lag-1 must ignore same-day!) AND all future dates > cutoff_date!
+    for fname in ("vix.csv", "vxn_cboe.csv", "cor1m.csv"):
+        df_c = pd.read_csv(ctx_mut / fname)
+        df_c.loc[cutoff_idx:, "CLOSE"] = df_c.loc[cutoff_idx:, "CLOSE"] * 8.5 + 35.0
+        df_c.to_csv(ctx_mut / fname, index=False)
+    # Mutate ES strictly AFTER cutoff_date (> cutoff_idx)
+    df_es = pd.read_parquet(ctx_mut / "tv_es.parquet")
+    for col in ("open", "high", "low", "close"):
+        df_es.loc[cutoff_idx + 1 :, col] *= 12.0
+    df_es.to_parquet(ctx_mut / "tv_es.parquet", index=False)
+
+    market_mut = market.copy()
+    for col in ("open", "high", "low", "close", "index_open", "index_high", "index_low", "index_close"):
+        market_mut.loc[cutoff_idx + 1 :, col] *= 11.0
+
+    p1 = Project(tmp_path / "p1")
+    p2 = Project(tmp_path / "p2")
+    out_clean = forecast_wave(
+        p1,
+        as_of=cutoff_date,
+        market_override=market.iloc[: cutoff_idx + 1].copy(),
+        run_backtest=False,
+        training_sessions=80,
+        calibration_sessions=30,
+        holdout_sessions=40,
+        context_dir=ctx_clean,
+    )
+    out_mut = forecast_wave(
+        p2,
+        as_of=cutoff_date,
+        market_override=market_mut,
+        run_backtest=False,
+        training_sessions=80,
+        calibration_sessions=30,
+        holdout_sessions=40,
+        context_dir=ctx_mut,
+    )
+
+    for h_str in ("1", "5", "21"):
+        h1 = out_clean["horizons"][h_str]
+        h2 = out_mut["horizons"][h_str]
+        assert h1["model_arm"] == "nq_macro_wave"
+        assert h1["p_up"] == pytest.approx(h2["p_up"], abs=1e-12)
+        assert h1["q10_price"] == pytest.approx(h2["q10_price"], abs=1e-9)
+        assert h1["q50_price"] == pytest.approx(h2["q50_price"], abs=1e-9)
+        assert h1["q90_price"] == pytest.approx(h2["q90_price"], abs=1e-9)
+
+
+def test_delayed_aci_never_peeks_at_unmatured_labels(tmp_path) -> None:
+    market = synthetic_ohlcv(540, seed=521)
+    feats = build_enriched_wave_features(market, context_dir=tmp_path / "empty_ctx")
+    avail_ns = parse_avail_ns(market["available_at"])
+    labels_true = matured_labels(market, 21).to_numpy(dtype=float)
+
+    # Corrupt realized 21d labels for origins >= 490 (which do NOT mature until >= 511!)
+    labels_corrupt_unmatured = labels_true.copy()
+    labels_corrupt_unmatured[490:] = -0.75
+
+    df1 = _walk_forward_arm(
+        market,
+        feats,
+        21,
+        "nq_pure_wave",
+        470,
+        510,
+        training_sessions=80,
+        calibration_sessions=30,
+        retrain_cadence=21,
+        fit_intervals=True,
+        avail_ns=avail_ns,
+        full_labels=labels_true,
+        context_dir=tmp_path / "empty_ctx",
+    )
+    df2 = _walk_forward_arm(
+        market,
+        feats,
+        21,
+        "nq_pure_wave",
+        470,
+        510,
+        training_sessions=80,
+        calibration_sessions=30,
+        retrain_cadence=21,
+        fit_intervals=True,
+        avail_ns=avail_ns,
+        full_labels=labels_corrupt_unmatured,
+        context_dir=tmp_path / "empty_ctx",
+    )
+    # Predictions up through index 510 can only ever observe matured origins <= 510 - 21 = 489!
+    np.testing.assert_allclose(df1["q10_return"].to_numpy(), df2["q10_return"].to_numpy(), rtol=0, atol=1e-12)
+    np.testing.assert_allclose(df1["q90_return"].to_numpy(), df2["q90_return"].to_numpy(), rtol=0, atol=1e-12)
+    np.testing.assert_allclose(df1["p_up"].to_numpy(), df2["p_up"].to_numpy(), rtol=0, atol=1e-12)
+
+
+def test_damped_aci_skips_unknown_cutoffs_and_drains_out_of_order() -> None:
+    aci = AdaptiveConformalInterval.for_horizon(3, alpha=0.20, mode="symmetric")
+    avail = np.array([0, 1, 2, 9, NAT_NS, 5, NAT_NS, 9])
+    for i in range(3):
+        aci.record_prediction(i, -0.1, 0.1)
+    realized = np.array([1.0, 1.0, 0.0])
+    aci.update_matured(5, realized, 3, avail)
+    assert [row[0] for row in aci._pending] == [0, 1]
+    assert aci.alpha_sym > aci.alpha
+    prev = aci.alpha_sym
+    aci.update_matured(6, realized, 3, avail)
+    assert aci.alpha_sym == prev and len(aci._pending) == 2
+    aci.update_matured(7, realized, 3, avail)
+    assert [row[0] for row in aci._pending] == [1]
+    assert aci.alpha_sym < prev
+
+
+def test_fit_origin_rejects_nat_and_skips_unavailable_labels() -> None:
+    market = synthetic_ohlcv(340)
+    eligible = np.arange(len(market)) >= 252
+    labels = np.ones(len(market))
+    avail = np.arange(len(market))
+    # First possible fit is 303 (missing cutoff). With late calibration endpoints 301..302
+    # maturing at 305, 304 lacks enough matured calibration labels and 305 is earliest.
+    avail_cal_late = avail.copy()
+    avail_cal_late[303] = NAT_NS
+    avail_cal_late[301:303] = 305
+    assert backtest._earliest_fit_origin(eligible, labels, 1, 30, 20, 320, avail_cal_late) == 305
+
+    # When timestamps 253..254 are delayed until 305 (>= avail[cal_start]), dual timestamp purge
+    # removes origins 252..253 (late endpoint) AND origin 254 (late origin), advancing earliest origin to 308.
+    avail_tr_late = avail.copy()
+    avail_tr_late[303] = NAT_NS
+    avail_tr_late[253:255] = 305
+    assert backtest._earliest_fit_origin(eligible, labels, 1, 30, 20, 320, avail_tr_late) == 308
+    with pytest.raises(ValueError, match="purge"):
+        backtest._select_matured_indices(
+            market.iloc[:307], eligible[:307], 1, 30, 20, avail_ns=avail_tr_late, labels_prefix=labels[:307]
+        )
+    tr_ok, cal_ok, _ = backtest._select_matured_indices(
+        market.iloc[:309], eligible[:309], 1, 30, 20, avail_ns=avail_tr_late, labels_prefix=labels[:309]
+    )
+    assert len(tr_ok) == 30 and len(cal_ok) == 20
+    with pytest.raises(ValueError, match="available_at"):
+        backtest._select_matured_indices(market.iloc[:304], eligible[:304], 1, 30, 20, avail_ns=avail_tr_late)
+
+
+def _wave_inputs(market, arm="nq_macro_wave"):
+    n = len(market)
+    h = 5
+    columns = backtest.arm_feature_columns(arm)
+    return dict(
+        arm=arm, horizon=h, columns=columns,
+        x_arm=np.random.default_rng(73).normal(size=(n, len(columns))),
+        atr_frac=np.full(n, 0.01), gk_vol_20=np.full(n, 0.012),
+        vol_ratio_5_20=np.ones(n), vxn_daily_vol_l1=None,
+        y=matured_labels(market, h).to_numpy(dtype=float).copy(),
+        eligible=np.ones(n, dtype=bool), training_roll=np.arange(n - 120, n - 40),
+        calibration=np.arange(n - 35, n - 5), fit_intervals=True, seed=17,
+        avail_ns=parse_avail_ns(market["available_at"]).copy(),
+    )
+
+
+@pytest.mark.parametrize("unknown", [NAT_NS, np.iinfo(np.int64).max])
+def test_full_label_mask_precedes_expanded_and_interval_training(monkeypatch, unknown) -> None:
+    market = synthetic_ohlcv(360)
+    args = _wave_inputs(market)
+    # The early label precedes rolling training. The next two fall into the
+    # expanded interval calibration window and directional calibration.
+    origins = np.array([30, 270, 335])
+    args["avail_ns"][origins + 5] = unknown
+    args["y"][origins] = 1000.0
+    tr, cal, masked = backtest._select_matured_indices(
+        market, args["eligible"], 5, 80, 30, avail_ns=args["avail_ns"], labels_prefix=args["y"],
+    )
+    excluded = np.r_[origins, origins + 5]
+    assert np.isnan(masked[excluded]).all()
+    assert not np.intersect1d(np.r_[tr, cal], excluded).size
+    assert np.isfinite(masked[29])
+    assert len(tr) == 80 and len(cal) == 30
+
+    original_weights = nq_arms.compute_afml_sample_weights
+    original_quantile = nq_arms.weighted_quantiles
+    expanded, interval_training = [], []
+
+    def weights(*w_args, **w_kwargs):
+        pos = w_kwargs.get("positions")
+        if pos is not None:
+            expanded.append(np.asarray(pos, dtype=int).copy())
+        return original_weights(*w_args, **w_kwargs)
+
+    def quantile(vals, *q_args, **q_kwargs):
+        interval_training.append(np.asarray(vals, dtype=float).copy())
+        return original_quantile(vals, *q_args, **q_kwargs)
+
+    monkeypatch.setattr(nq_arms, "compute_afml_sample_weights", weights)
+    monkeypatch.setattr(nq_arms, "weighted_quantiles", quantile)
+    # Deliberately supply unmasked labels and unfiltered rolling/calibration indices.
+    _, _, _, iv = nq_arms.fit_nq_wave_components(**args)
+    valid = np.flatnonzero(np.isfinite(masked))
+    np.testing.assert_array_equal(expanded[0], valid[valid + 5 < args["calibration"][0]])
+    for batch in expanded:
+        assert not np.intersect1d(batch, excluded).size
+    cal_iv = valid[-(len(valid) // 3):]
+    tr_iv = valid[valid + 5 < cal_iv[0]]
+    scale = nq_arms.compute_nq_vol_scale(
+        args["atr_frac"], args["gk_vol_20"], args["vol_ratio_5_20"], None, 5, use_implied_vol=True,
+    )
+    np.testing.assert_array_equal(interval_training[0], masked[tr_iv] / scale[tr_iv])
+    z = masked[cal_iv] / scale[cal_iv]
+    np.testing.assert_array_equal(iv.cal_scores_sym, np.maximum(iv.q10_norm - z, z - iv.q90_norm))
+
+
+@pytest.mark.parametrize("peer", ["ES", "YM", "RTY"])
+def test_panel_excludes_late_bars_and_purges_by_peer_timestamp(tmp_path, monkeypatch, peer) -> None:
+    market = synthetic_ohlcv(360)
+    args = _wave_inputs(market)
+    raw = market[["date", "open", "high", "low", "close", "volume", "available_at"]].copy()
+    raw["available_at"] = pd.to_datetime(raw["available_at"], utc=True)
+    raw.loc[100, "available_at"] += pd.Timedelta(hours=1)
+    raw.to_parquet(tmp_path / f"tv_{peer.lower()}.parquet")
+    cache = nq_arms.build_peer_panel_cache(market, horizons=(5,), context_dir=tmp_path)
+    x_peer, times, returns = cache.peers[0]
+    assert times[100] > args["avail_ns"][100]
+    assert np.isnan(returns[5][[95, 100]]).all()
+    # Inject finite cached labels to test the independent pooling guard.
+    times = times.copy()
+    times[150] = args["avail_ns"][args["calibration"][0]]
+    times[160] = NAT_NS
+    times[170] = args["avail_ns"][-1] + 1
+    cache.peers[0] = x_peer, times, returns
+    original = nq_arms.compute_afml_sample_weights
+    batches = []
+
+    def capture(*w_args, **w_kwargs):
+        pos = w_kwargs.get("positions")
+        if pos is not None:
+            batches.append(np.asarray(pos, dtype=int).copy())
+        return original(*w_args, **w_kwargs)
+
+    monkeypatch.setattr(nq_arms, "compute_afml_sample_weights", capture)
+    nq_arms.fit_nq_wave_components(**args, peer_cache=cache)
+    nq_idx, pooled = batches[0], batches[1]
+    assert {94, 95, 100, 145, 155, 160, 165}.issubset(nq_idx)
+    assert {94, 144, 154, 164}.issubset(pooled)
+    assert not {95, 100, 145, 155, 160, 165}.intersection(pooled)
+    for inner_peer in batches[3::2]:
+        assert not {95, 100, 145, 155, 160, 165}.intersection(inner_peer)
+
+
+@pytest.mark.parametrize("arm", nq_arms.NQ_WAVE_ARMS)
+def test_calibration_outcomes_do_not_change_raw_classifier(arm, tmp_path) -> None:
+    market = synthetic_ohlcv(360)
+    args = _wave_inputs(market, arm)
+    features = pd.DataFrame(args["x_arm"], columns=args["columns"])
+    features["eligible"] = True
+    features["atr_frac"] = 0.01
+    labels = args["y"]
+    raw, calibrated = [], []
+    for sign in (1, -1):
+        labels[args["calibration"]] = sign * 0.01
+        fitted = fit_wave_arm(
+            market, features, 5, arm, training_sessions=80, calibration_sessions=30,
+            _labels_prefix=labels, context_dir=tmp_path,
+        )
+        x = features[list(fitted.columns)].tail(10).to_numpy()
+        raw.append(fitted.classifier.predict_proba(x)[:, 1])
+        calibrated.append(fitted.calibrator.predict_proba(raw[-1]))
+        assert fitted.prior_up == fitted.calibrator.prior_prob
+    np.testing.assert_array_equal(raw[0], raw[1])
+    assert np.all(calibrated[0] > calibrated[1])
+
+
+def test_fingerprints_track_resolved_bytes_and_calibration_code(tmp_path, monkeypatch) -> None:
+    primary = tmp_path / "primary"
+    latest = primary / "latest"
+    latest.mkdir(parents=True)
+    monkeypatch.setattr(nq_context, "DEFAULT_CONTEXT_DIR", primary)
+    (primary / "aligned_ctx.parquet").write_bytes(b"ignored")
+    assert backtest._context_fingerprint(None) == "offline"
+    (latest / "vix.csv").write_bytes(b"10")
+    (primary / "hy_oas.csv").write_bytes(b"11")
+    (primary / "tv_es.parquet").write_bytes(b"12")
+    for path in (latest / "vix.csv", primary / "hy_oas.csv", primary / "tv_es.parquet"):
+        before = backtest._context_fingerprint(None)
+        path.write_bytes(b"20")
+        assert backtest._context_fingerprint(None) != before
+    before = backtest._context_fingerprint(None)
+    (primary / "vix.csv").write_bytes(b"shadowed")
+    assert backtest._context_fingerprint(None) == before
+    digest_val = backtest.wave_code_digest()
+    monkeypatch.setattr(backtest, "_PARENT_MODEL_FILES", ("nq_context.py",))
+    assert backtest.wave_code_digest() != digest_val
+
+
+def test_fit_nq_wave_components_always_masks_tail_when_avail_ns_is_none(monkeypatch) -> None:
+    market = synthetic_ohlcv(360, seed=601)
+    args_a = _wave_inputs(market, arm="nq_pure_wave")
+    args_a["avail_ns"] = None
+    # Deliberately include impossible tail indices (> fit_idx - horizon) in calibration & training_roll
+    # and assign finite poisoned returns to those tail rows.
+    n = len(market)
+    h = args_a["horizon"]
+    args_a["y"][n - h :] = 500.0
+    args_a["calibration"] = np.arange(n - 35, n)
+    args_a["training_roll"] = np.r_[np.arange(n - 120, n - 40), np.arange(n - h, n)]
+
+    args_b = {**args_a, "y": args_a["y"].copy()}
+    args_b["y"][n - h :] = -900.0
+
+    seen_indices: list[np.ndarray] = []
+    orig_weights = nq_arms.compute_afml_sample_weights
+
+    def capture_weights(*w_args, **w_kwargs):
+        pos = w_kwargs.get("positions")
+        if pos is not None:
+            seen_indices.append(np.asarray(pos, dtype=int).copy())
+        return orig_weights(*w_args, **w_kwargs)
+
+    monkeypatch.setattr(nq_arms, "compute_afml_sample_weights", capture_weights)
+    clf_a, cal_a, prior_a, iv_a = nq_arms.fit_nq_wave_components(**args_a)
+    clf_b, cal_b, prior_b, iv_b = nq_arms.fit_nq_wave_components(**args_b)
+
+    assert all(int(idx.max()) <= n - 1 - h for idx in seen_indices if len(idx))
+    assert prior_a == prior_b
+    assert cal_a.slope == cal_b.slope and cal_a.intercept == cal_b.intercept
+    np.testing.assert_array_equal(
+        clf_a.predict_proba(args_a["x_arm"][-10:]),
+        clf_b.predict_proba(args_b["x_arm"][-10:]),
+    )
+    assert iv_a is not None and iv_b is not None
+    assert (iv_a.q10_norm, iv_a.q50_norm, iv_a.q90_norm) == (iv_b.q10_norm, iv_b.q50_norm, iv_b.q90_norm)
+    np.testing.assert_array_equal(iv_a.cal_scores_sym, iv_b.cal_scores_sym)
+
+
+def test_dual_timestamp_purge_in_select_earliest_and_nq_wave_components(monkeypatch) -> None:
+    market = synthetic_ohlcv(360, seed=607)
+    args = _wave_inputs(market, arm="nq_pure_wave")
+    h = args["horizon"]
+    cal_start = int(args["calibration"][0])  # 325
+
+    # Delay endpoint of index j = cal_start - h - 1 (which satisfies j + h < cal_start)
+    # so its timestamp equals avail_ns[cal_start] (while remaining <= avail_ns[-1]).
+    j_delayed = cal_start - h - 1  # 319 -> endpoint 324
+    avail = args["avail_ns"].copy()
+    avail[j_delayed + h] = avail[cal_start]
+
+    # 1) _select_matured_indices must purge j_delayed by timestamp.
+    tr, cal, _ = backtest._select_matured_indices(
+        market, args["eligible"], h, 80, 30, avail_ns=avail, labels_prefix=args["y"],
+    )
+    assert int(cal[0]) == cal_start
+    assert j_delayed not in tr
+    assert (avail[tr + h] < avail[cal[0]]).all()
+
+    # 2) _earliest_fit_origin must respect dual timestamp purge.
+    eligible_e = np.arange(len(market)) >= 252
+    labels_e = np.ones(len(market), dtype=float)
+    avail_e = np.arange(len(market), dtype=np.int64)
+    # Without delay, h=1, tr=30, cal=20 -> first valid origin is 303 (tr=252..281, cal=283..302).
+    assert backtest._earliest_fit_origin(eligible_e, labels_e, 1, 30, 20, 320, avail_e) == 303
+    # Delay endpoint of origin 281 (index 282) to equal avail_e[283] -> 281 is purged, so 303 fails!
+    avail_e_delay = avail_e.copy()
+    avail_e_delay[282] = avail_e_delay[283]
+    assert backtest._earliest_fit_origin(eligible_e, labels_e, 1, 30, 20, 320, avail_e_delay) == 304
+
+    # 3) fit_nq_wave_components must dual-purge training_roll, train_exp, AND interval tr_iv!
+    # Also delay endpoint of interval training boundary k_iv (where cal_iv starts at n - 5 - (n-5)//3).
+    valid_all = np.flatnonzero(args["eligible"] & np.isfinite(args["y"]))
+    cal_iv_start = int(valid_all[-(len(valid_all) // 3)])
+    k_iv_delayed = cal_iv_start - h - 1
+    avail[k_iv_delayed + h] = avail[cal_iv_start]
+    args["avail_ns"] = avail
+    args["training_roll"] = np.arange(cal_start - 90, cal_start - h)
+
+    captured_exp: list[np.ndarray] = []
+    captured_iv_vals: list[np.ndarray] = []
+    orig_weights = nq_arms.compute_afml_sample_weights
+    orig_quantile = nq_arms.weighted_quantiles
+
+    def cap_weights(*w_args, **w_kwargs):
+        pos = w_kwargs.get("positions")
+        if pos is not None:
+            captured_exp.append(np.asarray(pos, dtype=int).copy())
+        return orig_weights(*w_args, **w_kwargs)
+
+    def cap_quantile(vals, *q_args, **q_kwargs):
+        captured_iv_vals.append(np.asarray(vals, dtype=float).copy())
+        return orig_quantile(vals, *q_args, **q_kwargs)
+
+    monkeypatch.setattr(nq_arms, "compute_afml_sample_weights", cap_weights)
+    monkeypatch.setattr(nq_arms, "weighted_quantiles", cap_quantile)
+
+    # Also test invariance to mutating y/x at j_delayed (proves training_roll GBDT also purged it)
+    args_mut = {**args, "x_arm": args["x_arm"].copy(), "y": args["y"].copy()}
+    args_mut["x_arm"][j_delayed] = 9999.0
+    args_mut["y"][j_delayed] = -args_mut["y"][j_delayed]
+
+    clf_1, _, _, _ = nq_arms.fit_nq_wave_components(**args)
+    exp_idx = captured_exp[0]
+    iv_vals = captured_iv_vals[0]
+    clf_2, _, _, _ = nq_arms.fit_nq_wave_components(**args_mut)
+
+    assert j_delayed not in exp_idx
+    assert (avail[exp_idx + h] < avail[cal_start]).all()
+    np.testing.assert_array_equal(
+        clf_1.predict_proba(args["x_arm"][-10:]),
+        clf_2.predict_proba(args["x_arm"][-10:]),
+    )
+    # Check interval training excluded k_iv_delayed
+    scale = nq_arms.compute_nq_vol_scale(
+        args["atr_frac"], args["gk_vol_20"], args["vol_ratio_5_20"], None, h, use_implied_vol=False,
+    )
+    expected_tr_iv = valid_all[(valid_all + h < cal_iv_start) & (avail[valid_all + h] < avail[cal_iv_start])]
+    assert k_iv_delayed not in expected_tr_iv
+    np.testing.assert_array_equal(iv_vals, args["y"][expected_tr_iv] / scale[expected_tr_iv])
+
+
+def test_decreasing_or_nat_available_at_rejected_in_walk_forward_warmup_backtest_and_aci(tmp_path) -> None:
+    # 1) Stateful AdaptiveConformalInterval rejects decreasing valid cutoff (even across NAT_NS)
+    aci = AdaptiveConformalInterval.for_horizon(3, alpha=0.20, mode="symmetric")
+    avail_seq = np.array([10, 20, 30, 40, 50, NAT_NS, 45, 60], dtype=np.int64)
+    for i in range(3):
+        aci.record_prediction(i, -0.1, 0.1)
+    realized = np.array([1.0, 0.0, 0.0])
+    aci.update_matured(4, realized, 3, avail_seq)
+    aci.update_matured(5, realized, 3, avail_seq)  # NAT_NS ignored
+    snap_alpha = aci.alpha_sym
+    snap_pending = list(aci._pending)
+    with pytest.raises(ValueError, match="available_at cutoff must be non-decreasing"):
+        aci.update_matured(6, realized, 3, avail_seq)
+    assert aci.alpha_sym == snap_alpha and list(aci._pending) == snap_pending
+
+    # 2) _walk_forward_arm, warm_nq_aci_for_live_origin, and backtest_wave reject NAT_NS and decreasing cutoffs
+    market = synthetic_ohlcv(420, seed=613)
+    feats = build_enriched_wave_features(market, context_dir=tmp_path / "empty_ctx")
+    labels = matured_labels(market, 1).to_numpy(dtype=float)
+
+    for mode in ("nat", "decreasing"):
+        bad_market = market.copy()
+        bad_market["available_at"] = bad_market["available_at"].astype(object)
+        if mode == "nat":
+            bad_market.loc[300, "available_at"] = pd.NaT
+        else:
+            bad_market.loc[300, "available_at"] = bad_market.loc[290, "available_at"]
+        bad_avail_ns = parse_avail_ns(bad_market["available_at"])
+
+        with pytest.raises(ValueError, match="available_at must be valid and non-decreasing"):
+            _walk_forward_arm(
+                bad_market, feats, 1, "nq_pure_wave", 380, 400,
+                training_sessions=60, calibration_sessions=25, retrain_cadence=21,
+                fit_intervals=False, avail_ns=bad_avail_ns, full_labels=labels,
+                context_dir=tmp_path / "empty_ctx",
+            )
+
+        with pytest.raises(ValueError, match="available_at must be valid and non-decreasing"):
+            backtest.warm_nq_aci_for_live_origin(
+                bad_market, feats, 1, "nq_pure_wave",
+                training_sessions=60, calibration_sessions=25,
+                context_dir=tmp_path / "empty_ctx",
+            )
+
+        with pytest.raises(ValueError, match="available_at must be valid and non-decreasing"):
+            backtest.backtest_wave(
+                Project(tmp_path / f"proj_{mode}"),
+                bad_market,
+                training_sessions=50,
+                calibration_sessions=20,
+                holdout_sessions=20,
+                horizons=(1,),
+                context_dir=tmp_path / "empty_ctx",
+            )
+
+
+@pytest.mark.parametrize("arm", nq_arms.NQ_WAVE_ARMS)
+@pytest.mark.parametrize("horizon", [1, 5, 21])
+def test_raw_p_up_invariant_to_flat_zero_calibration_outcomes(arm, horizon, tmp_path) -> None:
+    market = synthetic_ohlcv(380, seed=619)
+    columns = backtest.arm_feature_columns(arm)
+    n = len(market)
+    x_arm = np.random.default_rng(73 + horizon).normal(size=(n, len(columns)))
+    x_arm[:, list(columns).index("p_stress")] = np.linspace(0.1, 0.9, n)
+    y_base = matured_labels(market, horizon).to_numpy(dtype=float).copy()
+    cal = np.arange(n - horizon - 35, n - horizon)
+    # Ensure baseline calibration has no zeros, then flip 10 rows to exact 0.0 (flat) while leaving 25 non-flat.
+    y_base[cal] = np.where(y_base[cal] == 0.0, 0.01, y_base[cal])
+    y_flat = y_base.copy()
+    y_flat[cal[:10]] = 0.0
+
+    peer_cache = None
+    if arm == "nq_macro_wave":
+        _write_synthetic_context(tmp_path, market["date"], seed=619)
+        peer_cache = nq_arms.build_peer_panel_cache(market, horizons=(horizon,), context_dir=tmp_path)
+
+    common = dict(
+        arm=arm,
+        horizon=horizon,
+        columns=columns,
+        x_arm=x_arm,
+        atr_frac=np.full(n, 0.01),
+        gk_vol_20=np.full(n, 0.012),
+        vol_ratio_5_20=np.ones(n),
+        vxn_daily_vol_l1=None,
+        eligible=np.ones(n, dtype=bool),
+        training_roll=np.arange(n - horizon - 120, n - horizon - 40),
+        calibration=cal,
+        fit_intervals=False,
+        seed=17,
+        peer_cache=peer_cache,
+        avail_ns=parse_avail_ns(market["available_at"]),
+    )
+    clf_base, _, _, _ = nq_arms.fit_nq_wave_components(y=y_base, **common)
+    clf_flat, _, _, _ = nq_arms.fit_nq_wave_components(y=y_flat, **common)
+
+    x_eval = x_arm[-12:]
+    x_panel_eval = peer_cache.nq_panel[-12:] if peer_cache is not None else None
+    np.testing.assert_array_equal(
+        clf_base.predict_proba(x_eval, x_panel=x_panel_eval),
+        clf_flat.predict_proba(x_eval, x_panel=x_panel_eval),
+    )
+
+
+def test_backtest_wave_fallback_hash_invalidates_cache_on_available_at_mutation(tmp_path) -> None:
+    from violet_nas_preview_gen.project import frame_digest
+
+    market = synthetic_ohlcv(470, seed=631)
+    project = Project(tmp_path / "proj_hash")
+    ctx = tmp_path / "empty_ctx"
+    ctx.mkdir()
+
+    bt1 = backtest.backtest_wave(
+        project,
+        market,
+        training_sessions=60,
+        calibration_sessions=25,
+        retrain_cadence=21,
+        holdout_sessions=20,
+        context_dir=ctx,
+    )
+    assert bt1["cached"] is False
+    assert bt1["summary"]["market_sha256"] == frame_digest(market.reset_index(drop=True))
+
+    # Mutate available_at (keeping rows, first date, last date, and index_close.sum() identical!)
+    market_mut = market.copy()
+    market_mut["available_at"] = (
+        pd.to_datetime(market_mut["available_at"], utc=True) + pd.Timedelta(minutes=15)
+    ).dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    assert len(market_mut) == len(market)
+    assert market_mut["date"].iloc[0] == market["date"].iloc[0]
+    assert market_mut["date"].iloc[-1] == market["date"].iloc[-1]
+    assert market_mut["index_close"].sum() == market["index_close"].sum()
+
+    bt2 = backtest.backtest_wave(
+        project,
+        market_mut,
+        training_sessions=60,
+        calibration_sessions=25,
+        retrain_cadence=21,
+        holdout_sessions=20,
+        context_dir=ctx,
+    )
+    assert bt2["cached"] is False
+    assert bt2["study_id"] != bt1["study_id"]
+    assert bt2["summary"]["market_sha256"] == frame_digest(market_mut.reset_index(drop=True))
+
+
+def test_tail_validation_single_horizon_markdown_historical_analogs_and_wave_features_guards(tmp_path) -> None:
+    from violet_nas_preview_gen.wave.features import build_wave_features
+    from violet_nas_preview_gen.wave.forecast import _historical_analogs
+
+    market = synthetic_ohlcv(440, seed=641)
+    ctx = tmp_path / "empty_ctx"
+    ctx.mkdir()
+
+    # 1) build_wave_features rejects unsorted dates and available_at < date
+    m_unsorted = market.copy()
+    m_unsorted.loc[[5, 6], "date"] = m_unsorted.loc[[6, 5], "date"].to_numpy()
+    with pytest.raises(ValueError, match="dates must be valid, unique and strictly increasing"):
+        build_wave_features(m_unsorted)
+
+    m_predate = market.copy()
+    m_predate.loc[12, "available_at"] = (
+        pd.Timestamp(m_predate.loc[12, "date"], tz="UTC") - pd.Timedelta(hours=1)
+    ).isoformat()
+    with pytest.raises(ValueError, match="available_at cannot precede session date"):
+        build_wave_features(m_predate)
+
+    # 2) backtest_wave rejects NaT or decreasing available_at in trailing max_h rows, and fit_wave_arm rejects decreasing
+    m_tail_nat = market.copy()
+    m_tail_nat["available_at"] = m_tail_nat["available_at"].astype(object)
+    m_tail_nat.loc[len(m_tail_nat) - 1, "available_at"] = pd.NaT
+    with pytest.raises(ValueError, match="available_at must be valid and non-decreasing"):
+        backtest.backtest_wave(
+            Project(tmp_path / "proj_tail_nat"),
+            m_tail_nat,
+            training_sessions=50,
+            calibration_sessions=20,
+            holdout_sessions=20,
+            horizons=(5,),
+            context_dir=ctx,
+        )
+
+    feats = build_enriched_wave_features(market, context_dir=ctx)
+    m_back = market.copy()
+    m_back.loc[200, "available_at"] = m_back.loc[190, "available_at"]
+    with pytest.raises(ValueError, match="available_at must be valid and non-decreasing"):
+        fit_wave_arm(m_back, feats, 5, "nq_pure_wave", training_sessions=60, calibration_sessions=25, context_dir=ctx)
+
+    # 3) Single-horizon backtest_wave renders markdown cleanly without KeyError
+    bt_single = backtest.backtest_wave(
+        Project(tmp_path / "proj_single_h"),
+        market,
+        training_sessions=50,
+        calibration_sessions=20,
+        retrain_cadence=21,
+        holdout_sessions=20,
+        horizons=(21,),
+        context_dir=ctx,
+    )
+    assert list(bt_single["summary"]["horizons"].keys()) == ["21"]
+
+    # 4) _historical_analogs excludes unmatured / late endpoints according to available_at
+    phase = str(feats["meta_di_phase"].iloc[300])
+    direction = int(feats["meta_di_dir"].iloc[300])
+    m_late_all = market.copy()
+    m_late_all["available_at"] = "2099-01-01T00:00:00+00:00"
+    m_late_all.loc[len(m_late_all) - 1, "available_at"] = market["available_at"].iloc[-1]
+    analogs_late = _historical_analogs(m_late_all, feats, phase, direction, 5)
+    assert analogs_late["n_days"] == 0
+
+    # 5) _fit_rsz_expert handles empty y_tr and single-class y_tr cleanly with zero weights
+    x_dummy = np.ones((10, 3), dtype=float)
+    exp_empty, z_empty = nq_arms._fit_rsz_expert(
+        x_dummy, (0, 1, 2), np.empty(0, dtype=int), np.empty(0, dtype=float), np.empty(0, dtype=float), np.array([8, 9]), 10.0
+    )
+    assert np.all(exp_empty.beta == 0.0) and np.all(z_empty == 0.0)
+    exp_const, z_const = nq_arms._fit_rsz_expert(
+        x_dummy, (0, 1, 2), np.arange(6), np.ones(6, dtype=float), np.ones(6, dtype=float), np.array([8, 9]), 10.0
+    )
+    assert np.all(exp_const.beta == 0.0) and np.all(z_const == 0.0)
+
+    # 6) wave_code_digest tracks parent features.py and forecast_wave payload includes context_fingerprint
+    from violet_nas_preview_gen.wave.forecast import forecast_wave
+
+    assert "features.py" in backtest._PARENT_MODEL_FILES
+    fc = forecast_wave(
+        Project(tmp_path / "proj_fc"),
+        as_of=str(market["date"].iloc[-1]),
+        market_override=market,
+        run_backtest=False,
+        training_sessions=50,
+        calibration_sessions=20,
+        holdout_sessions=20,
+        context_dir=ctx,
+    )
+    assert fc["context_fingerprint"] == "offline"
+
+    # 7) fit_nq_wave_components purges delayed training origins across NQ, peer panel, and interval training
+    args_orig = _wave_inputs(market, arm="nq_macro_wave")
+    _write_synthetic_context(tmp_path / "ctx_orig", market["date"], seed=647)
+    peer_cache = nq_arms.build_peer_panel_cache(market, horizons=(5,), context_dir=tmp_path / "ctx_orig")
+    cal0 = int(args_orig["calibration"][0])
+    avail_o = args_orig["avail_ns"].copy()
+    j_orig_late = cal0 - 10  # endpoint j_orig_late + 5 < cal0, but origin itself delayed to cal0!
+    avail_o[j_orig_late] = avail_o[cal0]
+    xp, pt, pr = peer_cache.peers[0]
+    pt_mod = avail_o.copy() if pt is None else pt.copy()
+    pt_mod[140] = avail_o[cal0]  # delay peer origin 140
+    peer_cache.peers[0] = (xp, pt_mod, pr)
+    args_orig["avail_ns"] = avail_o
+    args_orig_mut = {**args_orig, "x_arm": args_orig["x_arm"].copy(), "y": args_orig["y"].copy()}
+    args_orig_mut["x_arm"][j_orig_late] = -9999.0
+    args_orig_mut["y"][j_orig_late] = -50.0
+    c1, _, _, iv1 = nq_arms.fit_nq_wave_components(**args_orig, peer_cache=peer_cache)
+    c2, _, _, iv2 = nq_arms.fit_nq_wave_components(**args_orig_mut, peer_cache=peer_cache)
+    np.testing.assert_array_equal(
+        c1.predict_proba(args_orig["x_arm"][-5:], x_panel=peer_cache.nq_panel[-5:]),
+        c2.predict_proba(args_orig_mut["x_arm"][-5:], x_panel=peer_cache.nq_panel[-5:]),
+    )
+    assert iv1 is not None and iv2 is not None
+    assert (iv1.q10_norm, iv1.q50_norm, iv1.q90_norm) == (iv2.q10_norm, iv2.q50_norm, iv2.q90_norm)
+
+
+def test_wave_code_digest_tracks_forecast_py(monkeypatch) -> None:
+    assert "forecast.py" in backtest._MODEL_FILES
+    base = backtest.wave_code_digest()
+    without_forecast = tuple(name for name in backtest._MODEL_FILES if name != "forecast.py")
+    monkeypatch.setattr(backtest, "_MODEL_FILES", without_forecast)
+    assert backtest.wave_code_digest() != base
+
+
+def test_forecast_wave_freshness_gate_and_offline_context_degradation(tmp_path, monkeypatch) -> None:
+    from violet_nas_preview_gen import cli
+
+    market = synthetic_ohlcv(480, seed=709)
+    market_path = tmp_path / "continuous.parquet"
+    market.to_parquet(market_path, index=False)
+    monkeypatch.setattr(cli, "load_market", lambda _proj: market_path)
+
+    # Write stale context files lagging by 10 trading days (> 5 session freshness limit)
+    stale_ctx = tmp_path / "stale_ctx"
+    stale_dates = market["date"].iloc[:-10].reset_index(drop=True)
+    _write_synthetic_context(stale_ctx, stale_dates, seed=709)
+    pd.DataFrame({"DATE": stale_dates, "BAMLH0A0HYM2": np.full(len(stale_dates), 3.8)}).to_csv(
+        stale_ctx / "hy_oas.csv", index=False
+    )
+    pd.DataFrame(
+        {
+            "date": stale_dates,
+            "open": np.full(len(stale_dates), 35000.0),
+            "high": np.full(len(stale_dates), 35200.0),
+            "low": np.full(len(stale_dates), 34800.0),
+            "close": np.full(len(stale_dates), 35100.0),
+            "volume": np.full(len(stale_dates), 150_000.0),
+            "complete": np.ones(len(stale_dates), dtype=bool),
+        }
+    ).to_parquet(stale_ctx / "tv_ym.parquet", index=False)
+    pd.DataFrame(
+        {
+            "date": stale_dates,
+            "open": np.full(len(stale_dates), 4.2),
+            "high": np.full(len(stale_dates), 4.3),
+            "low": np.full(len(stale_dates), 4.1),
+            "close": np.full(len(stale_dates), 4.25),
+            "volume": np.ones(len(stale_dates)),
+            "complete": np.ones(len(stale_dates), dtype=bool),
+        }
+    ).to_parquet(stale_ctx / "tv_us02y.parquet", index=False)
+
+    proj = Project(tmp_path / "proj_fresh")
+    with pytest.raises(ValueError, match="External NQ context data missing or stale") as exc_info:
+        forecast_wave(
+            proj,
+            as_of="latest",
+            run_backtest=False,
+            training_sessions=60,
+            calibration_sessions=25,
+            holdout_sessions=20,
+            context_dir=stale_ctx,
+        )
+    assert "--offline-context" in str(exc_info.value)
+
+    # Explicit offline_context=True degrades cleanly to nq_pure_wave with warning banner & metadata
+    out = forecast_wave(
+        proj,
+        as_of="latest",
+        offline_context=True,
+        run_backtest=False,
+        training_sessions=60,
+        calibration_sessions=25,
+        holdout_sessions=20,
+        context_dir=stale_ctx,
+    )
+    assert out["context_mode"] == "offline_pure_nq"
+    assert out["context_warning"] and "离线纯量价降级模式" in out["context_warning"]
+    for h_str in ("1", "5", "21"):
+        item = out["horizons"][h_str]
+        assert item["model_arm"] == "nq_pure_wave"
+        assert item["meta_confidence"] is not None and 0.0 < item["meta_confidence"] < 1.0
+        assert item["selective_action"] in {"act_long", "act_short", "hedge_downside_risk", "abstain"}
+        assert item["p_downside_breach"] is not None and 0.0 < item["p_downside_breach"] < 1.0
+        assert item["barrier_stop_price"] is not None and item["barrier_stop_price"] < out["anchor_close"]
+
+    term = render_terminal_summary(out)
+    md = render_markdown(out)
+    assert "离线降级告警" in term and "今日出手建议" in term and "路径破位警报率" in term
+    assert "离线降级告警" in md and "今日出手建议" in md and "路径破位警报率" in md
+
+
+@pytest.mark.parametrize("horizon", [1, 5, 21])
+def test_barrier_meta_selective_and_downside_barrier_zero_ulp_future_invariance(tmp_path, horizon) -> None:
+    market = synthetic_ohlcv(520, seed=719 + horizon)
+    cutoff_idx = 460
+
+    ctx_clean = tmp_path / f"ctx_clean_h{horizon}"
+    ctx_mut = tmp_path / f"ctx_mut_h{horizon}"
+    _write_synthetic_context(ctx_clean, market["date"], seed=719)
+    _write_synthetic_context(ctx_mut, market["date"], seed=719)
+
+    # Mutate all market bars strictly AFTER cutoff_idx (10x shock)
+    market_mut = market.copy()
+    for col in ("open", "high", "low", "close", "index_open", "index_high", "index_low", "index_close"):
+        market_mut.loc[cutoff_idx + 1 :, col] *= 10.0
+    # Mutate CBOE context ON cutoff_idx and AFTER (Lag-1 must ignore) and ES strictly AFTER cutoff_idx
+    for fname in ("vix.csv", "vxn_cboe.csv", "cor1m.csv"):
+        df_c = pd.read_csv(ctx_mut / fname)
+        df_c.loc[cutoff_idx:, "CLOSE"] = df_c.loc[cutoff_idx:, "CLOSE"] * 6.0 + 25.0
+        df_c.to_csv(ctx_mut / fname, index=False)
+    df_es = pd.read_parquet(ctx_mut / "tv_es.parquet")
+    for col in ("open", "high", "low", "close"):
+        df_es.loc[cutoff_idx + 1 :, col] *= 9.0
+    df_es.to_parquet(ctx_mut / "tv_es.parquet", index=False)
+
+    feats_clean = build_enriched_wave_features(market, context_dir=ctx_clean)
+    feats_mut = build_enriched_wave_features(market_mut, context_dir=ctx_mut)
+    pc_clean = nq_arms.build_peer_panel_cache(market, horizons=(horizon,), context_dir=ctx_clean)
+    pc_mut = nq_arms.build_peer_panel_cache(market_mut, horizons=(horizon,), context_dir=ctx_mut)
+
+    # 1) Point-in-time single-origin fit + predict (barrier + meta + regime prior + DMSPE)
+    fit_a = fit_wave_arm(
+        market.iloc[: cutoff_idx + 1],
+        feats_clean.iloc[: cutoff_idx + 1],
+        horizon,
+        "nq_macro_wave",
+        training_sessions=80,
+        calibration_sessions=30,
+        fit_intervals=True,
+        _peer_cache=pc_clean,
+        context_dir=ctx_clean,
+    )
+    fit_b = fit_wave_arm(
+        market_mut.iloc[: cutoff_idx + 1],
+        feats_mut.iloc[: cutoff_idx + 1],
+        horizon,
+        "nq_macro_wave",
+        training_sessions=80,
+        calibration_sessions=30,
+        fit_intervals=True,
+        _peer_cache=pc_mut,
+        context_dir=ctx_mut,
+    )
+    assert fit_a.classifier.barrier_model is not None
+    assert fit_a.classifier.meta_model is not None
+    if horizon == 21:
+        assert fit_a.classifier.regime_prior is not None
+    pred_a = predict_wave_arm(fit_a, feats_clean.iloc[cutoff_idx], float(market["close"].iloc[cutoff_idx]))
+    pred_b = predict_wave_arm(fit_b, feats_mut.iloc[cutoff_idx], float(market_mut["close"].iloc[cutoff_idx]))
+
+    for key in (
+        "p_up",
+        "raw_p_up",
+        "meta_confidence",
+        "p_downside_breach",
+        "barrier_stop_return",
+        "barrier_stop_price",
+        "q10_return",
+        "q50_return",
+        "q90_return",
+    ):
+        assert pred_a[key] == pred_b[key], f"0.0-ULP mismatch on {key} for h={horizon}"
+    assert pred_a["selective_action"] == pred_b["selective_action"]
+    assert pred_a["confidence_tier"] == pred_b["confidence_tier"]
+
+    # 2) Walk-forward + _score_arm (selective AURC & downside_barrier) 0.0-ULP invariance for origins maturing <= cutoff_idx
+    last_matured_origin = cutoff_idx - horizon
+    first_origin = last_matured_origin - 35
+    avail_a = parse_avail_ns(market["available_at"])
+    avail_b = parse_avail_ns(market_mut["available_at"])
+    labels_a = matured_labels(market, horizon).to_numpy(dtype=float)
+    labels_b = matured_labels(market_mut, horizon).to_numpy(dtype=float)
+
+    wf_a = _walk_forward_arm(
+        market,
+        feats_clean,
+        horizon,
+        "nq_macro_wave",
+        first_origin,
+        last_matured_origin,
+        training_sessions=80,
+        calibration_sessions=30,
+        retrain_cadence=21,
+        fit_intervals=True,
+        avail_ns=avail_a,
+        full_labels=labels_a,
+        peer_cache=pc_clean,
+        context_dir=ctx_clean,
+    )
+    wf_b = _walk_forward_arm(
+        market_mut,
+        feats_mut,
+        horizon,
+        "nq_macro_wave",
+        first_origin,
+        last_matured_origin,
+        training_sessions=80,
+        calibration_sessions=30,
+        retrain_cadence=21,
+        fit_intervals=True,
+        avail_ns=avail_b,
+        full_labels=labels_b,
+        peer_cache=pc_mut,
+        context_dir=ctx_mut,
+    )
+    sum_a, _ = _score_arm(wf_a, market, horizon)
+    sum_b, _ = _score_arm(wf_b, market_mut, horizon)
+
+    assert "selective" in sum_a and sum_a["selective"]["n"] > 0
+    assert sum_a["selective"]["aurc"] == sum_b["selective"]["aurc"]
+    assert sum_a["selective"]["full_risk"] == sum_b["selective"]["full_risk"]
+    assert sum_a["selective"]["e_aurc"] == sum_b["selective"]["e_aurc"]
+    assert sum_a["selective"]["buckets"]["50%"] == sum_b["selective"]["buckets"]["50%"]
+
+    assert "downside_barrier" in sum_a and sum_a["downside_barrier"]["n"] > 0
+    assert sum_a["downside_barrier"] == sum_b["downside_barrier"]
+
+
+def test_peer_panel_segment_boundary_and_rsz_sign_constraints(tmp_path) -> None:
+    market = synthetic_ohlcv(260, seed=733)
+    raw_es = market[["date", "open", "high", "low", "close", "volume", "available_at"]].copy()
+    raw_es["index_open"] = raw_es["open"]
+    raw_es["index_high"] = raw_es["high"]
+    raw_es["index_low"] = raw_es["low"]
+    raw_es["index_close"] = raw_es["close"]
+    raw_es["segment"] = np.where(np.arange(len(raw_es)) < 120, 0, 1)
+    raw_es["valid_contract"] = True
+    raw_es["complete"] = True
+    raw_es.to_parquet(tmp_path / "tv_es.parquet", index=False)
+
+    cache = nq_arms.build_peer_panel_cache(market, horizons=(5,), context_dir=tmp_path)
+    _, _, ret_map = cache.peers[0]
+    # Origins 115..119 cross from segment 0 into segment 1 over h=5 -> must be NaN
+    assert np.isnan(ret_map[5][115:120]).all()
+    assert np.isfinite(ret_map[5][114])
+    assert np.isfinite(ret_map[5][120])
+
+    # Campbell-Thompson sign constraints clamp wrong-sign RSZ betas to 0.0
+    rng = np.random.default_rng(733)
+    x_tr = rng.normal(size=(120, 3))
+    # Construct y positively correlated with col 0 and negatively correlated with col 1
+    y_tr = (x_tr[:, 0] - x_tr[:, 1] > 0.0).astype(float)
+    exp_c, _ = nq_arms._fit_rsz_expert(
+        x_tr,
+        (0, 1, 2),
+        np.arange(100),
+        y_tr[:100],
+        np.ones(100),
+        np.arange(100, 120),
+        shrink_lam=10.0,
+        sign_constraints=(-1, 1, 0),
+    )
+    assert exp_c.beta[0] == 0.0
+    assert exp_c.beta[1] == 0.0
+
+
+def test_rsz_empty_cal_short_peer_cache_and_partial_nan_selective() -> None:
+    from violet_nas_preview_gen.evaluation import selective_classification_diagnostics
+
+    rng = np.random.default_rng(901)
+    x_mat = rng.normal(size=(80, 4))
+    y_bin = (x_mat[:, 0] > 0.0).astype(float)
+    exp_empty, z_empty = nq_arms._fit_rsz_expert(
+        x_mat, (0, 1, 2, 3), np.arange(60), y_bin[:60], np.ones(60), np.empty(0, dtype=int), shrink_lam=10.0
+    )
+    assert z_empty.size == 0
+    pred_z = exp_empty.predict_z(x_mat[60:])
+    assert np.isfinite(pred_z).all()
+
+    # Partial-NaN meta_confidence must fall back per-row rather than silently dropping rows
+    actual = np.array([True, False, True, True, False, True])
+    probs = np.array([0.65, 0.35, 0.58, 0.52, 0.41, 0.70])
+    mc_partial = np.array([0.62, np.nan, 0.55, np.nan, 0.60, np.nan])
+    sel = selective_classification_diagnostics(actual, probs, mc_partial)
+    assert sel["n"] == 6
+    assert sel["aurc"] is not None
+
+
+def test_short_window_meta_fallback_monotonic_actions_and_breakdown_sign() -> None:
+    assert nq_arms._BARRIER_RISK_SIGNS["ch_breakdown_di"] == -1
+
+    market = synthetic_ohlcv(420, seed=917)
+    enriched = build_enriched_wave_features(market, context_dir=None)
+
+    # Short calibration window (20 rows at h=21) forces Stage-2 short-window fallback
+    fitted = fit_wave_arm(
+        market,
+        enriched,
+        21,
+        "nq_pure_wave",
+        training_sessions=60,
+        calibration_sessions=20,
+        fit_intervals=False,
+    )
+    clf = fitted.classifier
+    cal = fitted.calibrator
+    assert clf is not None and cal is not None and clf.meta_model is not None
+    meta_cal = clf.meta_model.calibrator
+    assert meta_cal.slope > 0.0
+    assert "intercept_" not in meta_cal.__dict__
+    assert "slope_" not in meta_cal.__dict__
+
+    cols = fitted.columns
+    x_high = np.zeros((1, len(cols)), dtype=float)
+    x_low = np.zeros((1, len(cols)), dtype=float)
+    p_stress_idx = cols.index("p_stress")
+    x_high[0, p_stress_idx] = 0.05
+    x_low[0, p_stress_idx] = 0.95
+
+    mc_hi, act_hi, _ = clf.meta_model.predict_meta(
+        np.array([0.75]), np.array([0.02]), x_high, p_downside_breach=np.array([0.05])
+    )
+    mc_lo_calm, act_lo_calm, _ = clf.meta_model.predict_meta(
+        np.array([0.501]), np.array([1.20]), x_low, p_downside_breach=np.array([0.05])
+    )
+    mc_lo_breach, act_lo_breach, _ = clf.meta_model.predict_meta(
+        np.array([0.501]), np.array([1.20]), x_low, p_downside_breach=np.array([0.95])
+    )
+    assert float(mc_hi[0]) > float(mc_lo_calm[0])
+    assert act_hi[0] == "act_long"
+    assert act_lo_calm[0] == "abstain"
+    assert act_lo_breach[0] == "hedge_downside_risk"

@@ -7,6 +7,8 @@ import uuid
 import joblib
 import pandas as pd
 
+from .calibration import AdaptiveConformalInterval, parse_avail_ns
+from .features import matured_labels
 from .models import fit_bundle, forecast
 from .project import code_digest, content_digest, digest, frame_digest, now, write_json
 
@@ -16,6 +18,12 @@ class ForecastEngine:
         self.config, self.horizon, self.intervals = config, horizon, intervals
         self.market_rows, self.feature_rows = [], []
         self.bundle, self.next_fit = None, 0
+        self.aci = (
+            AdaptiveConformalInterval.for_horizon(horizon, alpha=0.20, mode="symmetric")
+            if (intervals and config.estimator == "nq_calibrated")
+            else None
+        )
+        self.last_response = None
 
     def warmup(self, market_rows, feature_rows):
         if len(market_rows) != len(feature_rows):
@@ -31,16 +39,29 @@ class ForecastEngine:
         self.feature_rows.append(feature)
         if not feature.get("eligible", False):
             return {"status": "ineligible", "date": bar["date"]}
+        market_df = None
         if self.bundle is None or len(self.market_rows) >= self.next_fit:
+            market_df = pd.DataFrame(self.market_rows)
             try:
-                self.bundle = fit_bundle(pd.DataFrame(self.market_rows), pd.DataFrame(self.feature_rows),
+                self.bundle = fit_bundle(market_df, pd.DataFrame(self.feature_rows),
                                          self.horizon, self.config, self.intervals)
             except ValueError as error:
                 if "Insufficient" not in str(error) and "Too few" not in str(error):
                     raise
                 return {"status": "insufficient_history", "date": bar["date"]}
             self.next_fit = len(self.market_rows) + self.config.retrain_sessions
-        return {"status": "predicted", "prediction": forecast(self.bundle, bar, feature)}
+        if self.aci is not None:
+            if market_df is None:
+                market_df = pd.DataFrame(self.market_rows)
+            cur_idx = len(self.market_rows) - 1
+            avail_ns = parse_avail_ns(market_df["available_at"]) if "available_at" in market_df.columns else None
+            realized = matured_labels(market_df, self.horizon).to_numpy(dtype=float)
+            self.aci.update_matured(cur_idx, realized, self.horizon, avail_ns=avail_ns)
+        prediction = forecast(self.bundle, bar, feature, aci=self.aci)
+        if self.aci is not None and "q10_return" in prediction and "q90_return" in prediction:
+            self.aci.record_prediction(len(self.market_rows) - 1, prediction["q10_return"], prediction["q90_return"])
+        self.last_response = {"status": "predicted", "prediction": prediction}
+        return self.last_response
 
 
 def default_start(config):
@@ -84,8 +105,13 @@ def scheduled_forecast(project, market, features, config, horizon, start, select
     for index in range(len(engine.market_rows), len(market)):
         response = engine.step(market.iloc[index].to_dict(), features.iloc[index].to_dict())
     if response is None and engine.bundle is not None and bool(features.eligible.iloc[-1]):
-        response = {"status": "predicted", "prediction": forecast(engine.bundle, market.iloc[-1].to_dict(),
-                                                                     features.iloc[-1].to_dict())}
+        if getattr(engine, "last_response", None) is not None and len(engine.market_rows) == len(market):
+            response = engine.last_response
+        else:
+            response = {"status": "predicted", "prediction": forecast(
+                engine.bundle, market.iloc[-1].to_dict(), features.iloc[-1].to_dict(),
+                aci=getattr(engine, "aci", None),
+            )}
     if response is None or response["status"] != "predicted":
         raise ValueError("Insufficient eligible history at requested forecast date")
     directory.mkdir(parents=True, exist_ok=True)

@@ -14,15 +14,48 @@ import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
-from violet_nas_preview_gen.evaluation import block_interval, direction_diagnostics, reality_check
+from violet_nas_preview_gen.evaluation import (
+    block_interval,
+    direction_diagnostics,
+    reality_check,
+    selective_classification_diagnostics,
+)
 from violet_nas_preview_gen.features import matured_labels
-from violet_nas_preview_gen.project import Project, content_digest, digest, now, write_json
+from violet_nas_preview_gen.project import Project, content_digest, digest, frame_digest, now, write_json
 
-from .features import ALL_WAVE_FEATURES, BASIC_WAVE, build_wave_features
+from ..calibration import (
+    AdaptiveConformalInterval,
+    MonotonicShrinkageCalibrator,
+    NAT_NS,
+    compute_triple_barrier_labels,
+    matured_label_mask,
+    parse_avail_ns,
+    validate_market_timeline,
+)
+from ..nq_context import PANEL_FEATURES, _CSV_SERIES_SPECS, _TV_SERIES_SPECS, _resolve_file
+from .features import (
+    ALL_WAVE_FEATURES,
+    BASIC_WAVE,
+    WAVE_MACRO_FEATURES,
+    WAVE_PURE_FEATURES,
+    build_enriched_wave_features,
+    build_wave_features,
+    resolve_wave_context_dir,
+)
+from .nq_arms import (
+    NQ_WAVE_ARMS,
+    NqIntervalModel,
+    NqWaveEnsembleClassifier,
+    PeerPanelCache,
+    build_peer_panel_cache,
+    compute_nq_vol_scale,
+    fit_nq_wave_components,
+)
 
 WAVE_HORIZONS: tuple[int, ...] = (1, 5, 21)
 TRAINING_SESSIONS: int = 1260
@@ -38,6 +71,24 @@ ARMS: tuple[str, ...] = (
     "wave_faithful_logit",
     "wave_faithful_boost",
     "wave_ordinary_control",
+    "nq_pure_wave",
+    "nq_macro_wave",
+)
+
+WAVE_CANDIDATE_ARMS: tuple[str, ...] = (
+    "wave_faithful_logit",
+    "wave_faithful_boost",
+    "nq_pure_wave",
+    "nq_macro_wave",
+)
+
+REALITY_CHECK_ARMS: tuple[str, ...] = (
+    "price_basic",
+    "wave_faithful_logit",
+    "wave_faithful_boost",
+    "wave_ordinary_control",
+    "nq_pure_wave",
+    "nq_macro_wave",
 )
 
 ARM_LABELS_ZH: dict[str, str] = {
@@ -47,6 +98,8 @@ ARM_LABELS_ZH: dict[str, str] = {
     "wave_faithful_logit": "波浪打分（简单版）",
     "wave_faithful_boost": "波浪打分（进阶版）",
     "wave_ordinary_control": "随便凑数对照（防自欺欺人）",
+    "nq_pure_wave": "纳指纯量价+波浪校准版",
+    "nq_macro_wave": "纳指期权宏观+波浪融合版",
 }
 
 HORIZON_LABELS_ZH: dict[int, str] = {
@@ -56,18 +109,55 @@ HORIZON_LABELS_ZH: dict[int, str] = {
 }
 
 
-_MODEL_FILES: tuple[str, ...] = ("swings.py", "rules.py", "parser.py", "features.py", "backtest.py")
+_MODEL_FILES: tuple[str, ...] = (
+    "swings.py",
+    "rules.py",
+    "parser.py",
+    "features.py",
+    "nq_arms.py",
+    "backtest.py",
+    "forecast.py",
+)
+_PARENT_MODEL_FILES: tuple[str, ...] = ("calibration.py", "nq_context.py", "features.py", "evaluation.py")
 
 
 def wave_code_digest() -> str:
-    """Fingerprint all model/backtest source files inside violet_nas_preview_gen/wave/."""
+    """Fingerprint all wave and NQ context/arm model source files."""
     directory = Path(__file__).resolve().parent
     hasher = hashlib.sha256()
     for name in _MODEL_FILES:
         path = directory / name
         hasher.update(name.encode("utf-8"))
         hasher.update(path.read_bytes())
+    for name in _PARENT_MODEL_FILES:
+        path = directory.parent / name
+        if path.exists():
+            hasher.update(f"../{name}".encode("utf-8"))
+            hasher.update(path.read_bytes())
     return hasher.hexdigest()
+
+
+def arm_feature_columns(arm: str) -> tuple[str, ...]:
+    if arm == "price_basic":
+        return BASIC_WAVE
+    if arm == "nq_pure_wave":
+        return WAVE_PURE_FEATURES
+    if arm == "nq_macro_wave":
+        return WAVE_MACRO_FEATURES
+    return ALL_WAVE_FEATURES
+
+
+def _context_fingerprint(context_dir: Path | str | None) -> str:
+    from ..nq_context import _AUX_CSV_SERIES_SPECS
+
+    entries: list[str] = []
+    for _, fname, *_ in (*_CSV_SERIES_SPECS, *_AUX_CSV_SERIES_SPECS, *_TV_SERIES_SPECS):
+        path = _resolve_file(fname, context_dir=context_dir)
+        if path is not None:
+            entries.append(f"{fname}:{hashlib.sha256(path.read_bytes()).hexdigest()}")
+    if not entries:
+        return "offline"
+    return hashlib.sha256("|".join(entries).encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass
@@ -86,6 +176,26 @@ class FittedArm:
     latest_label_date: str
     calibration_samples: int
     quantiles: list[Any]
+    nq_interval: NqIntervalModel | None = None
+
+
+def _validate_avail_ns(
+    avail_ns: np.ndarray,
+    last_origin: int,
+    market: pd.DataFrame | None = None,
+) -> None:
+    if last_origin < 0 or last_origin >= len(avail_ns):
+        raise ValueError("available_at must be valid and non-decreasing")
+    prefix = avail_ns[: last_origin + 1]
+    if np.any(prefix == NAT_NS) or (len(prefix) > 1 and np.any(np.diff(prefix) < 0)):
+        raise ValueError("available_at must be valid and non-decreasing")
+    if market is not None and "date" in market.columns:
+        validate_market_timeline(
+            market.iloc[: last_origin + 1],
+            require_monotonic_avail=True,
+            allow_nat_avail=False,
+            avail_ns=prefix,
+        )
 
 
 def _select_matured_indices(
@@ -100,27 +210,36 @@ def _select_matured_indices(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Select strictly purged training and calibration indices with zero future-label leakage."""
     fit_idx = len(market_prefix) - 1
-    if labels_prefix is None:
-        labels = matured_labels(market_prefix, horizon).to_numpy(dtype=float)
-    else:
-        labels = labels_prefix.copy()
-        labels[max(0, fit_idx + 1 - horizon) :] = np.nan
-    eligible_idx = np.flatnonzero(eligible_prefix & np.isfinite(labels))
+    if avail_ns is None:
+        avail_ns = parse_avail_ns(market_prefix["available_at"])
+    if not 0 <= fit_idx < len(avail_ns) or avail_ns[fit_idx] == NAT_NS:
+        raise ValueError("Missing or invalid available_at for fit origin")
+    labels = matured_labels(market_prefix, horizon).to_numpy(dtype=float) if labels_prefix is None else labels_prefix
+    labels = np.where(matured_label_mask(len(labels), horizon, fit_idx, avail_ns), labels, np.nan)
+    avail_prefix = avail_ns[: len(labels)]
+    eligible_idx = np.flatnonzero(eligible_prefix & np.isfinite(labels) & (avail_prefix != NAT_NS))
     if len(eligible_idx) < training_sessions + calibration_sessions + horizon:
         raise ValueError(f"Insufficient mature samples for h={horizon}")
     calibration = eligible_idx[-calibration_sessions:]
-    training = eligible_idx[eligible_idx + horizon < calibration[0]]
+    cal_start = int(calibration[0])
+    cal_min_ts = int(np.min(np.minimum(avail_prefix[calibration], avail_prefix[calibration + horizon])))
+    training = eligible_idx[
+        (eligible_idx + horizon < cal_start)
+        & (avail_prefix[eligible_idx] < cal_min_ts)
+        & (avail_prefix[eligible_idx + horizon] < cal_min_ts)
+    ]
     training = training[-training_sessions:]
     if len(training) < training_sessions:
         raise ValueError(f"Insufficient training samples after {horizon}-day purge")
 
     # Hard leakage invariants asserted on every fit
-    assert int(training[-1]) + horizon < int(calibration[0]), "Training label overlaps calibration origin"
+    assert int(training[-1]) + horizon < cal_start, "Training label overlaps calibration origin"
+    assert (avail_prefix[training] < cal_min_ts).all() and (
+        avail_prefix[training + horizon] < cal_min_ts
+    ).all(), "Training label overlaps calibration timestamp"
     assert int(calibration[-1]) + horizon <= fit_idx, "Calibration label not matured at fit_idx"
-    if avail_ns is None:
-        avail_ns = pd.to_datetime(market_prefix["available_at"], utc=True, format="ISO8601").astype("int64").to_numpy()
     all_used = np.r_[training, calibration]
-    assert (avail_ns[all_used + horizon] <= avail_ns[fit_idx]).all(), "Immature label entered fit"
+    assert (avail_prefix[all_used + horizon] <= avail_prefix[fit_idx]).all(), "Immature label entered fit"
     return training, calibration, labels
 
 
@@ -140,6 +259,15 @@ def fit_wave_arm(
     _atr_frac: np.ndarray | None = None,
     _dates: np.ndarray | None = None,
     _eligible: np.ndarray | None = None,
+    _gk_vol_20: np.ndarray | None = None,
+    _vol_ratio_5_20: np.ndarray | None = None,
+    _vxn_daily_vol_l1: np.ndarray | None = None,
+    _peer_cache: PeerPanelCache | None = None,
+    _market_close: np.ndarray | None = None,
+    _market_high: np.ndarray | None = None,
+    _market_low: np.ndarray | None = None,
+    _market_segments: np.ndarray | None = None,
+    context_dir: Path | str | None = None,
 ) -> FittedArm:
     """Fit one causal arm strictly on matured observations available at market_prefix.iloc[-1]."""
     if horizon not in WAVE_HORIZONS:
@@ -147,13 +275,16 @@ def fit_wave_arm(
     if arm not in ARMS:
         raise ValueError(f"Unknown arm {arm}")
     eligible = _eligible if _eligible is not None else features_prefix["eligible"].fillna(False).to_numpy(dtype=bool)
+    avail_ns = parse_avail_ns(market_prefix["available_at"]) if _avail_ns is None else _avail_ns[:len(market_prefix)]
+    if _avail_ns is None and len(market_prefix) > 0:
+        _validate_avail_ns(avail_ns, len(market_prefix) - 1, market_prefix)
     training, calibration, y = _select_matured_indices(
         market_prefix,
         eligible,
         horizon,
         training_sessions,
         calibration_sessions,
-        avail_ns=_avail_ns,
+        avail_ns=avail_ns,
         labels_prefix=_labels_prefix,
     )
     train_dir = training[y[training] != 0.0]
@@ -162,13 +293,75 @@ def fit_wave_arm(
         raise ValueError(f"Too few non-flat direction labels for h={horizon}")
 
     prior_up = float((np.sum(y[cal_dir] > 0.0) + 1) / (len(cal_dir) + 2))
-    columns: tuple[str, ...] = BASIC_WAVE if arm == "price_basic" else ALL_WAVE_FEATURES
-    classifier = None
-    calibrator = None
+    columns: tuple[str, ...] = arm_feature_columns(arm)
+    classifier: Any = None
+    calibrator: Any = None
     quantiles: list[Any] = []
+    nq_interval: NqIntervalModel | None = None
 
     with threadpool_limits(limits=1):
-        if arm in ("price_basic", "wave_faithful_logit", "wave_faithful_boost", "wave_ordinary_control"):
+        if arm in NQ_WAVE_ARMS:
+            feats_eff = features_prefix
+            if _x_arm is None and any(c not in feats_eff.columns for c in columns):
+                feats_eff = build_enriched_wave_features(
+                    market_prefix, context_dir=context_dir, base_wave=features_prefix
+                )
+            x_nq = _x_arm if _x_arm is not None else feats_eff[list(columns)].to_numpy(dtype=float)
+            atr_arr = _atr_frac if _atr_frac is not None else feats_eff["atr_frac"].to_numpy(dtype=float)
+            gk_arr = _gk_vol_20 if _gk_vol_20 is not None else feats_eff["gk_vol_20"].to_numpy(dtype=float)
+            vr_arr = _vol_ratio_5_20 if _vol_ratio_5_20 is not None else feats_eff["vol_ratio_5_20"].to_numpy(dtype=float)
+            iv_arr = (
+                _vxn_daily_vol_l1
+                if _vxn_daily_vol_l1 is not None
+                else (
+                    feats_eff["vxn_daily_vol_l1"].to_numpy(dtype=float)
+                    if "vxn_daily_vol_l1" in feats_eff.columns
+                    else None
+                )
+            )
+            pcache = _peer_cache
+            if pcache is None and arm == "nq_macro_wave":
+                pcache = build_peer_panel_cache(market_prefix, horizons=(horizon,), context_dir=context_dir)
+            if _market_close is not None and _market_high is not None and _market_low is not None:
+                m_close, m_high, m_low = _market_close, _market_high, _market_low
+            elif {"index_close", "index_high", "index_low"}.issubset(market_prefix.columns):
+                m_close = market_prefix["index_close"].to_numpy(dtype=float)
+                m_high = market_prefix["index_high"].to_numpy(dtype=float)
+                m_low = market_prefix["index_low"].to_numpy(dtype=float)
+            elif {"close", "high", "low"}.issubset(market_prefix.columns):
+                m_close = market_prefix["close"].to_numpy(dtype=float)
+                m_high = market_prefix["high"].to_numpy(dtype=float)
+                m_low = market_prefix["low"].to_numpy(dtype=float)
+            else:
+                m_close = m_high = m_low = None
+            m_seg = (
+                _market_segments
+                if _market_segments is not None
+                else (market_prefix["segment"].to_numpy() if "segment" in market_prefix.columns else None)
+            )
+            classifier, calibrator, prior_up, nq_interval = fit_nq_wave_components(
+                arm=arm,
+                horizon=horizon,
+                columns=columns,
+                x_arm=x_nq,
+                atr_frac=atr_arr,
+                gk_vol_20=gk_arr,
+                vol_ratio_5_20=vr_arr,
+                vxn_daily_vol_l1=iv_arr,
+                y=y,
+                eligible=eligible,
+                training_roll=training,
+                calibration=calibration,
+                fit_intervals=fit_intervals,
+                seed=SEED,
+                peer_cache=pcache,
+                avail_ns=avail_ns,
+                market_close=m_close,
+                market_high=m_high,
+                market_low=m_low,
+                market_segments=m_seg,
+            )
+        elif arm in ("price_basic", "wave_faithful_logit", "wave_faithful_boost", "wave_ordinary_control"):
             x = _x_arm if _x_arm is not None else features_prefix[list(columns)].to_numpy(dtype=float)
             y_train_bin = y[train_dir] > 0.0
             if np.unique(y_train_bin).size == 2:
@@ -200,7 +393,7 @@ def fit_wave_arm(
                     calibrator = LogisticRegression(C=1.0, random_state=SEED)
                     calibrator.fit(logits.reshape(-1, 1), cal_truth)
 
-        if fit_intervals:
+        if fit_intervals and arm not in NQ_WAVE_ARMS:
             x_all = _x_all if _x_all is not None else features_prefix[list(ALL_WAVE_FEATURES)].to_numpy(dtype=float)
             atr_frac = _atr_frac if _atr_frac is not None else features_prefix["atr_frac"].to_numpy(dtype=float)
             scale = np.maximum(np.where(np.isfinite(atr_frac), atr_frac, 0.01), 0.001) * np.sqrt(horizon)
@@ -249,6 +442,7 @@ def fit_wave_arm(
         latest_label_date=lat_d,
         calibration_samples=int(len(cal_dir)),
         quantiles=quantiles,
+        nq_interval=nq_interval,
     )
 
 
@@ -256,15 +450,33 @@ def predict_wave_arm(
     fitted: FittedArm,
     feature_row: pd.Series,
     anchor_close: float,
+    *,
+    aci: AdaptiveConformalInterval | None = None,
 ) -> dict[str, Any]:
-    """Produce calibrated directional probability and optional 80% price interval for one row."""
+    """Produce calibrated directional probability, meta/barrier diagnostics, and optional 80% interval."""
     with threadpool_limits(limits=1):
+        nq_x: np.ndarray | None = None
+        nq_dis: np.ndarray | None = None
         if fitted.arm == "always_up":
             p_up = 1.0
             raw_p_up = 1.0
         elif fitted.arm == "frequency" or fitted.classifier is None:
             p_up = fitted.prior_up
             raw_p_up = fitted.prior_up
+        elif isinstance(fitted.classifier, NqWaveEnsembleClassifier):
+            nq_x = np.array([[float(feature_row.get(c, np.nan)) for c in fitted.columns]], dtype=float)
+            x_panel = (
+                np.array([[float(feature_row.get(c, np.nan)) for c in PANEL_FEATURES]], dtype=float)
+                if fitted.classifier.panel_expert is not None
+                else None
+            )
+            raw_probs, nq_dis = fitted.classifier.predict_proba_and_disagreement(nq_x, x_panel=x_panel)
+            raw_p_up = float(raw_probs[0, 1])
+            if isinstance(fitted.calibrator, MonotonicShrinkageCalibrator):
+                p_base = fitted.calibrator.predict_proba(np.array([raw_p_up], dtype=float))
+            else:
+                p_base = np.array([raw_p_up], dtype=float)
+            p_up = float(fitted.classifier.apply_regime_prior(p_base, nq_x)[0])
         else:
             x = np.array([[float(feature_row[c]) for c in fitted.columns]], dtype=float)
             raw_p_up = float(fitted.classifier.predict_proba(x)[0, 1])
@@ -285,7 +497,68 @@ def predict_wave_arm(
             "latest_label_date": fitted.latest_label_date,
         }
 
-        if fitted.quantiles:
+        nq_sc: float | None = None
+        need_nq_scale = fitted.nq_interval is not None or (
+            isinstance(fitted.classifier, NqWaveEnsembleClassifier)
+            and fitted.classifier.barrier_model is not None
+        )
+        if need_nq_scale:
+            use_iv = (
+                fitted.nq_interval.use_implied_vol
+                if fitted.nq_interval is not None
+                else (fitted.arm == "nq_macro_wave")
+            )
+            atr_v = np.array([float(feature_row.get("atr_frac", np.nan))], dtype=float)
+            gk_v = np.array([float(feature_row.get("gk_vol_20", np.nan))], dtype=float)
+            vr_v = np.array([float(feature_row.get("vol_ratio_5_20", np.nan))], dtype=float)
+            iv_v = np.array([float(feature_row.get("vxn_daily_vol_l1", np.nan))], dtype=float)
+            nq_sc = float(
+                compute_nq_vol_scale(
+                    atr_v, gk_v, vr_v, iv_v, fitted.horizon, use_implied_vol=use_iv
+                )[0]
+            )
+
+        if isinstance(fitted.classifier, NqWaveEnsembleClassifier) and nq_x is not None:
+            p_breach_arr: np.ndarray | None = None
+            if fitted.classifier.barrier_model is not None:
+                bm = fitted.classifier.barrier_model
+                p_breach_arr = bm.predict_proba(nq_x)
+                sc_eff = max(nq_sc if (nq_sc is not None and np.isfinite(nq_sc)) else 0.01 * np.sqrt(fitted.horizon), 0.002)
+                stop_ret = -float(bm.sl_mult) * sc_eff
+                result["p_downside_breach"] = float(p_breach_arr[0])
+                result["barrier_stop_return"] = float(stop_ret)
+                result["barrier_stop_price"] = float(anchor_close) * (1.0 + stop_ret)
+            if fitted.classifier.meta_model is not None and nq_dis is not None:
+                meta_conf, sel_actions, conf_tiers = fitted.classifier.meta_model.predict_meta(
+                    np.array([p_up], dtype=float),
+                    nq_dis,
+                    nq_x,
+                    p_breach_arr,
+                )
+                result["meta_confidence"] = float(meta_conf[0])
+                result["confidence_tier"] = conf_tiers[0]
+                result["selective_action"] = sel_actions[0]
+
+        if fitted.nq_interval is not None and nq_sc is not None:
+            iv_m = fitted.nq_interval
+            aci_eff = (
+                aci
+                if aci is not None
+                else AdaptiveConformalInterval.for_horizon(fitted.horizon, alpha=0.20, mode="symmetric")
+            )
+            preds = aci_eff.adjust(
+                iv_m.q10_norm,
+                iv_m.q50_norm,
+                iv_m.q90_norm,
+                nq_sc,
+                iv_m.cal_scores_sym,
+                iv_m.cal_scores_sym,
+                cal_scores_sym=iv_m.cal_scores_sym,
+            )
+            for name, ret in zip(("q10", "q50", "q90"), preds):
+                result[f"{name}_return"] = ret
+                result[f"{name}_price"] = float(anchor_close) * (1.0 + ret)
+        elif fitted.quantiles:
             x_all = np.array([[float(feature_row[c]) for c in ALL_WAVE_FEATURES]], dtype=float)
             atr_val = float(feature_row["atr_frac"])
             scale = max(atr_val if np.isfinite(atr_val) else 0.01, 0.001) * np.sqrt(fitted.horizon)
@@ -304,14 +577,32 @@ def _predict_batch(
     closes_batch: np.ndarray,
     dates_batch: np.ndarray,
     avail_batch: np.ndarray,
+    *,
+    batch_indices: np.ndarray | None = None,
+    x_panel_batch: np.ndarray | None = None,
+    nq_scale_batch: np.ndarray | None = None,
+    aci: AdaptiveConformalInterval | None = None,
+    full_labels: np.ndarray | None = None,
+    avail_ns: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     n = len(dates_batch)
+    nq_dis: np.ndarray | None = None
     if fitted.arm == "always_up":
         raw_p = np.ones(n, dtype=float)
         p_up = raw_p
     elif fitted.arm == "frequency" or fitted.classifier is None:
         raw_p = np.full(n, fitted.prior_up, dtype=float)
         p_up = raw_p
+    elif isinstance(fitted.classifier, NqWaveEnsembleClassifier):
+        raw_probs, nq_dis = fitted.classifier.predict_proba_and_disagreement(
+            x_arm_batch, x_panel=x_panel_batch
+        )
+        raw_p = raw_probs[:, 1].astype(float)
+        if isinstance(fitted.calibrator, MonotonicShrinkageCalibrator):
+            p_base = fitted.calibrator.predict_proba(raw_p).astype(float)
+        else:
+            p_base = raw_p
+        p_up = fitted.classifier.apply_regime_prior(p_base, x_arm_batch).astype(float)
     else:
         raw_p = fitted.classifier.predict_proba(x_arm_batch)[:, 1].astype(float)
         if fitted.calibrator is not None:
@@ -321,8 +612,59 @@ def _predict_batch(
         else:
             p_up = raw_p
 
+    p_breach_batch: np.ndarray | None = None
+    stop_ret_batch: np.ndarray | None = None
+    meta_conf_batch: np.ndarray | None = None
+    sel_actions_batch: list[str] | None = None
+    conf_tiers_batch: list[str] | None = None
+    if isinstance(fitted.classifier, NqWaveEnsembleClassifier):
+        if fitted.classifier.barrier_model is not None:
+            bm = fitted.classifier.barrier_model
+            p_breach_batch = bm.predict_proba(x_arm_batch).astype(float)
+            if nq_scale_batch is not None:
+                sc_arr = np.maximum(
+                    np.where(np.isfinite(nq_scale_batch), nq_scale_batch, 0.01 * np.sqrt(fitted.horizon)),
+                    0.002,
+                )
+            else:
+                sc_arr = np.maximum(
+                    np.where(np.isfinite(atr_batch), atr_batch, 0.01) * np.sqrt(fitted.horizon),
+                    0.002,
+                )
+            stop_ret_batch = -float(bm.sl_mult) * sc_arr
+        if fitted.classifier.meta_model is not None and nq_dis is not None:
+            meta_conf_batch, sel_actions_batch, conf_tiers_batch = fitted.classifier.meta_model.predict_meta(
+                p_up,
+                nq_dis,
+                x_arm_batch,
+                p_breach_batch,
+            )
+
     q_mat: np.ndarray | None = None
-    if fitted.quantiles:
+    if fitted.nq_interval is not None and nq_scale_batch is not None:
+        iv_m = fitted.nq_interval
+        q_mat = np.empty((n, 3), dtype=float)
+        aci_eff = (
+            aci
+            if aci is not None
+            else AdaptiveConformalInterval.for_horizon(fitted.horizon, alpha=0.20, mode="symmetric")
+        )
+        for k in range(n):
+            if aci is not None and batch_indices is not None and full_labels is not None:
+                aci.update_matured(int(batch_indices[k]), full_labels, fitted.horizon, avail_ns=avail_ns)
+            lo_r, md_r, hi_r = aci_eff.adjust(
+                iv_m.q10_norm,
+                iv_m.q50_norm,
+                iv_m.q90_norm,
+                float(nq_scale_batch[k]),
+                iv_m.cal_scores_sym,
+                iv_m.cal_scores_sym,
+                cal_scores_sym=iv_m.cal_scores_sym,
+            )
+            q_mat[k, 0], q_mat[k, 1], q_mat[k, 2] = lo_r, md_r, hi_r
+            if aci is not None and batch_indices is not None:
+                aci.record_prediction(int(batch_indices[k]), lo_r, hi_r)
+    elif fitted.quantiles:
         scale = np.maximum(np.where(np.isfinite(atr_batch), atr_batch, 0.01), 0.001) * np.sqrt(fitted.horizon)
         raw_q = np.column_stack([reg.predict(x_all_batch) * scale for reg in fitted.quantiles])
         q_mat = np.sort(raw_q, axis=1)
@@ -330,6 +672,7 @@ def _predict_batch(
     out: list[dict[str, Any]] = []
     for k in range(n):
         pv = float(p_up[k])
+        c_val = float(closes_batch[k])
         row: dict[str, Any] = {
             "p_up": pv,
             "p_down": 1.0 - pv,
@@ -342,14 +685,58 @@ def _predict_batch(
             "available_at": str(avail_batch[k]),
             "arm": fitted.arm,
         }
+        if meta_conf_batch is not None and sel_actions_batch is not None and conf_tiers_batch is not None:
+            row["meta_confidence"] = float(meta_conf_batch[k])
+            row["confidence_tier"] = conf_tiers_batch[k]
+            row["selective_action"] = sel_actions_batch[k]
+        if p_breach_batch is not None and stop_ret_batch is not None:
+            sr = float(stop_ret_batch[k])
+            row["p_downside_breach"] = float(p_breach_batch[k])
+            row["barrier_stop_return"] = sr
+            row["barrier_stop_price"] = c_val * (1.0 + sr)
         if q_mat is not None:
-            c_val = float(closes_batch[k])
             for qi, qname in enumerate(("q10", "q50", "q90")):
                 rv = float(q_mat[k, qi])
                 row[f"{qname}_return"] = rv
                 row[f"{qname}_price"] = c_val * (1.0 + rv)
         out.append(row)
     return out
+
+
+def _earliest_fit_origin(
+    eligible: np.ndarray,
+    full_labels: np.ndarray,
+    horizon: int,
+    training_sessions: int,
+    calibration_sessions: int,
+    upper_bound: int,
+    avail_ns: np.ndarray | None = None,
+) -> int:
+    """Locate earliest causal origin `p <= upper_bound` with sufficient purged training/calibration data."""
+    min_needed = 252 + training_sessions + calibration_sessions + 2 * horizon
+    for p in range(max(0, min_needed - 10), upper_bound + 1):
+        if not eligible[p] or (avail_ns is not None and avail_ns[p] == NAT_NS):
+            continue
+        mask = matured_label_mask(p + 1, horizon, p, avail_ns)
+        y_av = np.where(mask, full_labels[: p + 1], np.nan)
+        usable = eligible[: p + 1] & np.isfinite(y_av)
+        if avail_ns is not None:
+            usable &= avail_ns[: p + 1] != NAT_NS
+        elig_idx = np.flatnonzero(usable)
+        if len(elig_idx) < training_sessions + calibration_sessions + horizon:
+            continue
+        cal = elig_idx[-calibration_sessions:]
+        cal_start = int(cal[0])
+        tr_mask = elig_idx + horizon < cal_start
+        if avail_ns is not None:
+            cal_min_ts = int(np.min(np.minimum(avail_ns[cal], avail_ns[cal + horizon])))
+            tr_mask &= (avail_ns[elig_idx] < cal_min_ts) & (avail_ns[elig_idx + horizon] < cal_min_ts)
+        tr = elig_idx[tr_mask][-training_sessions:]
+        if len(tr) < training_sessions:
+            continue
+        if int(np.sum(y_av[tr] != 0.0)) >= 30 and int(np.sum(y_av[cal] != 0.0)) >= 20:
+            return p
+    return upper_bound
 
 
 def _walk_forward_arm(
@@ -366,18 +753,77 @@ def _walk_forward_arm(
     fit_intervals: bool,
     avail_ns: np.ndarray,
     full_labels: np.ndarray,
-) -> pd.DataFrame:
+    peer_cache: PeerPanelCache | None = None,
+    context_dir: Path | str | None = None,
+    aci_warmup_sessions: int = 0,
+    return_aci: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, AdaptiveConformalInterval | None]:
+    _validate_avail_ns(avail_ns, len(market) - 1, market)
     dates = market["date"].to_numpy()
     avail = market["available_at"].to_numpy()
     closes = market["close"].to_numpy(dtype=float)
-    eligible = features["eligible"].fillna(False).to_numpy(dtype=bool)
-    columns = BASIC_WAVE if arm == "price_basic" else ALL_WAVE_FEATURES
+    eligible = features["eligible"].fillna(False).to_numpy(dtype=bool) & (avail_ns != NAT_NS)
+    columns = arm_feature_columns(arm)
     x_arm = features[list(columns)].to_numpy(dtype=float)
     x_all = features[list(ALL_WAVE_FEATURES)].to_numpy(dtype=float)
     atr_frac = features["atr_frac"].to_numpy(dtype=float)
 
+    is_nq_arm = arm in NQ_WAVE_ARMS
+    gk_arr = features["gk_vol_20"].to_numpy(dtype=float) if is_nq_arm else None
+    vr_arr = features["vol_ratio_5_20"].to_numpy(dtype=float) if is_nq_arm else None
+    iv_arr = (
+        features["vxn_daily_vol_l1"].to_numpy(dtype=float)
+        if (is_nq_arm and "vxn_daily_vol_l1" in features.columns)
+        else None
+    )
+    nq_scale_full = (
+        compute_nq_vol_scale(
+            atr_frac,
+            gk_arr,
+            vr_arr,
+            iv_arr,
+            horizon,
+            use_implied_vol=(arm == "nq_macro_wave"),
+        )
+        if (is_nq_arm and gk_arr is not None and vr_arr is not None)
+        else None
+    )
+    if is_nq_arm and {"index_close", "index_high", "index_low"}.issubset(market.columns):
+        mkt_close_full: np.ndarray | None = market["index_close"].to_numpy(dtype=float)
+        mkt_high_full: np.ndarray | None = market["index_high"].to_numpy(dtype=float)
+        mkt_low_full: np.ndarray | None = market["index_low"].to_numpy(dtype=float)
+    elif is_nq_arm and {"close", "high", "low"}.issubset(market.columns):
+        mkt_close_full = market["close"].to_numpy(dtype=float)
+        mkt_high_full = market["high"].to_numpy(dtype=float)
+        mkt_low_full = market["low"].to_numpy(dtype=float)
+    else:
+        mkt_close_full = mkt_high_full = mkt_low_full = None
+    mkt_seg_full = market["segment"].to_numpy() if (is_nq_arm and "segment" in market.columns) else None
+
+    x_panel_full = (
+        peer_cache.nq_panel
+        if (peer_cache is not None and arm == "nq_macro_wave")
+        else (
+            features[list(PANEL_FEATURES)].to_numpy(dtype=float)
+            if (arm == "nq_macro_wave" and all(c in features.columns for c in PANEL_FEATURES))
+            else None
+        )
+    )
+
+    aci_state: AdaptiveConformalInterval | None = (
+        AdaptiveConformalInterval.for_horizon(horizon, alpha=0.20, mode="symmetric")
+        if (is_nq_arm and fit_intervals)
+        else None
+    )
+    walk_start = first_origin
+    if aci_state is not None and aci_warmup_sessions > 0 and first_origin > 0:
+        earliest = _earliest_fit_origin(
+            eligible, full_labels, horizon, training_sessions, calibration_sessions, first_origin, avail_ns=avail_ns
+        )
+        walk_start = max(earliest, first_origin - aci_warmup_sessions)
+
     rows: list[dict[str, Any]] = []
-    pos = first_origin
+    pos = walk_start
     with threadpool_limits(limits=1):
         while pos <= last_origin:
             if not eligible[pos]:
@@ -398,24 +844,94 @@ def _walk_forward_arm(
                 _atr_frac=atr_frac[: pos + 1],
                 _dates=dates[: pos + 1],
                 _eligible=eligible[: pos + 1],
+                _gk_vol_20=gk_arr[: pos + 1] if gk_arr is not None else None,
+                _vol_ratio_5_20=vr_arr[: pos + 1] if vr_arr is not None else None,
+                _vxn_daily_vol_l1=iv_arr[: pos + 1] if iv_arr is not None else None,
+                _peer_cache=peer_cache,
+                _market_close=mkt_close_full[: pos + 1] if mkt_close_full is not None else None,
+                _market_high=mkt_high_full[: pos + 1] if mkt_high_full is not None else None,
+                _market_low=mkt_low_full[: pos + 1] if mkt_low_full is not None else None,
+                _market_segments=mkt_seg_full[: pos + 1] if mkt_seg_full is not None else None,
+                context_dir=context_dir,
             )
-            stop = min(last_origin + 1, pos + retrain_cadence)
+            if pos < first_origin:
+                stop = min(first_origin, pos + retrain_cadence)
+            else:
+                stop = min(last_origin + 1, pos + retrain_cadence)
             batch_idx = np.arange(pos, stop)
             batch_idx = batch_idx[eligible[batch_idx]]
             if len(batch_idx):
-                rows.extend(
-                    _predict_batch(
-                        fitted,
-                        x_arm[batch_idx],
-                        x_all[batch_idx],
-                        atr_frac[batch_idx],
-                        closes[batch_idx],
-                        dates[batch_idx],
-                        avail[batch_idx],
-                    )
+                batch_rows = _predict_batch(
+                    fitted,
+                    x_arm[batch_idx],
+                    x_all[batch_idx],
+                    atr_frac[batch_idx],
+                    closes[batch_idx],
+                    dates[batch_idx],
+                    avail[batch_idx],
+                    batch_indices=batch_idx,
+                    x_panel_batch=x_panel_full[batch_idx] if x_panel_full is not None else None,
+                    nq_scale_batch=nq_scale_full[batch_idx] if nq_scale_full is not None else None,
+                    aci=aci_state,
+                    full_labels=full_labels,
+                    avail_ns=avail_ns,
                 )
+                if pos >= first_origin:
+                    rows.extend(batch_rows)
             pos = stop
-    return pd.DataFrame(rows)
+    df_out = pd.DataFrame(rows)
+    if return_aci:
+        return df_out, aci_state
+    return df_out
+
+
+def warm_nq_aci_for_live_origin(
+    market: pd.DataFrame,
+    features: pd.DataFrame,
+    horizon: int,
+    arm: str,
+    *,
+    training_sessions: int = TRAINING_SESSIONS,
+    calibration_sessions: int = CALIBRATION_SESSIONS,
+    retrain_cadence: int = RETRAIN_CADENCE,
+    peer_cache: PeerPanelCache | None = None,
+    context_dir: Path | str | None = None,
+) -> AdaptiveConformalInterval | None:
+    """Replay strictly matured pre-live origins up to `len(market) - 2` to warm up ACI state."""
+    if arm not in NQ_WAVE_ARMS or len(market) < 2:
+        return None
+    last_idx = len(market) - 1
+    eligible = features["eligible"].fillna(False).to_numpy(dtype=bool)
+    avail_ns = parse_avail_ns(market["available_at"])
+    _validate_avail_ns(avail_ns, last_idx, market)
+    matured_only = matured_labels(market, horizon).to_numpy(dtype=float)
+    earliest = _earliest_fit_origin(
+        eligible, matured_only, horizon, training_sessions, calibration_sessions, last_idx, avail_ns=avail_ns
+    )
+    warm_window = min(max(calibration_sessions, 30), 126)
+    warm_start = max(earliest, last_idx - warm_window)
+    if warm_start >= last_idx:
+        return AdaptiveConformalInterval.for_horizon(horizon, alpha=0.20, mode="symmetric")
+    _, aci_state = _walk_forward_arm(
+        market,
+        features,
+        horizon,
+        arm,
+        warm_start,
+        last_idx - 1,
+        training_sessions=training_sessions,
+        calibration_sessions=calibration_sessions,
+        retrain_cadence=retrain_cadence,
+        fit_intervals=True,
+        avail_ns=avail_ns,
+        full_labels=matured_only,
+        peer_cache=peer_cache,
+        context_dir=context_dir,
+        return_aci=True,
+    )
+    if aci_state is not None:
+        aci_state.update_matured(last_idx, matured_only, horizon, avail_ns=avail_ns)
+    return aci_state
 
 
 def _score_arm(
@@ -490,6 +1006,14 @@ def _score_arm(
         "predicted_down": diag["predicted_down"],
         "roc_auc": diag["roc_auc"],
         "brier": float(brier.mean()),
+        "selective": selective_classification_diagnostics(
+            actual,
+            prob,
+            directional["meta_confidence"].to_numpy(dtype=float)
+            if "meta_confidence" in directional.columns
+            else None,
+            block=block,
+        ),
         "yearly": yearly,
         "regimes": regimes,
     }
@@ -506,6 +1030,70 @@ def _score_arm(
             "mean_width_return": float((hi - lo).mean()),
             "interval_score": float(iv_score.mean()),
         }
+
+    if (
+        "p_downside_breach" in predictions.columns
+        and predictions["p_downside_breach"].notna().any()
+        and (
+            {"index_close", "index_high", "index_low"}.issubset(market.columns)
+            or {"close", "high", "low"}.issubset(market.columns)
+        )
+    ):
+        mkt_reset = market.reset_index(drop=True)
+        if {"index_close", "index_high", "index_low"}.issubset(mkt_reset.columns):
+            c_col, h_col, l_col = "index_close", "index_high", "index_low"
+        else:
+            c_col, h_col, l_col = "close", "high", "low"
+        if "barrier_stop_return" in predictions.columns and predictions["barrier_stop_return"].notna().any():
+            stop_map = pd.Series(
+                -predictions["barrier_stop_return"].to_numpy(dtype=float) / 1.10,
+                index=predictions["date"].to_numpy(),
+            )
+            vol_scale_mkt = mkt_reset["date"].map(stop_map).to_numpy(dtype=float)
+        else:
+            close_s = mkt_reset[c_col].astype(float)
+            high_s = mkt_reset[h_col].astype(float)
+            low_s = mkt_reset[l_col].astype(float)
+            prev_s = close_s.shift(1)
+            tr_s = pd.concat([high_s - low_s, (high_s - prev_s).abs(), (low_s - prev_s).abs()], axis=1).max(axis=1)
+            vol_scale_mkt = (tr_s.rolling(14, min_periods=14).mean() / close_s).to_numpy(dtype=float) * np.sqrt(float(horizon))
+        seg_arr = mkt_reset["segment"].to_numpy() if "segment" in mkt_reset.columns else None
+        avail_ns_mkt = parse_avail_ns(mkt_reset["available_at"]) if "available_at" in mkt_reset.columns else None
+        tb = compute_triple_barrier_labels(
+            mkt_reset[c_col].to_numpy(dtype=float),
+            mkt_reset[h_col].to_numpy(dtype=float),
+            mkt_reset[l_col].to_numpy(dtype=float),
+            vol_scale_mkt,
+            horizon,
+            pt_mult=1.35,
+            sl_mult=1.10,
+            segments=seg_arr,
+            avail_ns=avail_ns_mkt,
+            fit_idx=len(mkt_reset) - 1,
+        )
+        tb_df = pd.DataFrame({"date": mkt_reset["date"], "downside_breach": tb["downside_breach"]})
+        br_merged = predictions[["date", "p_downside_breach"]].merge(tb_df, on="date", validate="one_to_one")
+        br_valid = br_merged[
+            br_merged["p_downside_breach"].notna() & br_merged["downside_breach"].notna()
+        ]
+        if not br_valid.empty:
+            y_b = br_valid["downside_breach"].to_numpy(dtype=float)
+            p_b = br_valid["p_downside_breach"].to_numpy(dtype=float)
+            ev_rate = float(np.mean(y_b))
+            brier_b = float(np.mean((p_b - y_b) ** 2))
+            base_brier = float(np.mean((ev_rate - y_b) ** 2))
+            auc_b = float(roc_auc_score(y_b > 0.5, p_b)) if np.unique(y_b > 0.5).size == 2 else None
+            breach_mask = y_b > 0.5
+            high_risk_thr = float(np.clip(1.15 * ev_rate, 0.20, 0.40))
+            high_risk_recall = float(np.mean(p_b[breach_mask] >= high_risk_thr)) if np.any(breach_mask) else None
+            summary["downside_barrier"] = {
+                "n": int(len(br_valid)),
+                "event_rate": ev_rate,
+                "brier": brier_b,
+                "baseline_brier": base_brier,
+                "roc_auc": auc_b,
+                "high_risk_recall": high_risk_recall,
+            }
     return summary, merged
 
 
@@ -591,6 +1179,8 @@ def _run_horizon_backtest(
     training_sessions: int,
     calibration_sessions: int,
     retrain_cadence: int,
+    peer_cache: PeerPanelCache | None = None,
+    context_dir: Path | str | None = None,
 ) -> tuple[int, dict[str, Any], dict[str, Any], pd.DataFrame]:
     feat_cols = [
         "date",
@@ -607,7 +1197,7 @@ def _run_horizon_backtest(
     ]
     feat_lookup = std_features.assign(date=market["date"])[feat_cols]
 
-    avail_ns = pd.to_datetime(market["available_at"], utc=True, format="ISO8601").astype("int64").to_numpy()
+    avail_ns = parse_avail_ns(market["available_at"])
     full_labels = matured_labels(market, horizon).to_numpy(dtype=float)
 
     dev_metrics: dict[str, Any] = {}
@@ -627,15 +1217,21 @@ def _run_horizon_backtest(
             fit_intervals=False,
             avail_ns=avail_ns,
             full_labels=full_labels,
+            peer_cache=peer_cache,
+            context_dir=context_dir,
         )
         metrics, scored = _score_arm(preds, market, horizon)
         dev_metrics[arm] = metrics
         dev_frames[arm] = scored
 
     # Select best wave arm strictly on development period (never peeking at holdout)
-    wave_arms = ("wave_faithful_logit", "wave_faithful_boost")
+    candidate_arms = (
+        tuple(a for a in WAVE_CANDIDATE_ARMS if a != "nq_macro_wave")
+        if _context_fingerprint(context_dir) == "offline"
+        else WAVE_CANDIDATE_ARMS
+    )
     best_wave_arm = min(
-        wave_arms,
+        candidate_arms,
         key=lambda a: (dev_metrics[a].get("brier", float("inf")), -dev_metrics[a].get("accuracy", 0.0)),
     )
     freq_dev_brier = dev_metrics["frequency"].get("brier", float("inf"))
@@ -649,7 +1245,7 @@ def _run_horizon_backtest(
     base_dev = base_dev[base_dev["realized_return"].notna() & (base_dev["realized_return"] != 0.0)].set_index("date")
     base_loss = (base_dev["p_up"] - (base_dev["realized_return"] > 0.0)) ** 2
     diffs = []
-    for arm in ("price_basic", "wave_faithful_logit", "wave_faithful_boost", "wave_ordinary_control"):
+    for arm in REALITY_CHECK_ARMS:
         f_arm = dev_frames[arm].set_index("date").reindex(base_dev.index)
         diffs.append(base_loss - (f_arm["p_up"] - (f_arm["realized_return"] > 0.0)) ** 2)
     aligned_diffs = pd.concat(diffs, axis=1).dropna()
@@ -659,11 +1255,13 @@ def _run_horizon_backtest(
         else {"bootstrap_p": None}
     )
 
-    # Evaluate ALL 6 arms cleanly on the purged holdout period
+    # Evaluate ALL arms cleanly on the purged holdout period
     holdout_metrics: dict[str, Any] = {}
     holdout_frames: dict[str, pd.DataFrame] = {}
+    interval_arms = {best_wave_arm, "wave_faithful_boost"}
     for arm in ARMS:
         feats = ctrl_features if arm == "wave_ordinary_control" else std_features
+        do_iv = arm in interval_arms
         preds = _walk_forward_arm(
             market,
             feats,
@@ -674,9 +1272,12 @@ def _run_horizon_backtest(
             training_sessions=training_sessions,
             calibration_sessions=calibration_sessions,
             retrain_cadence=retrain_cadence,
-            fit_intervals=(arm == best_wave_arm),
+            fit_intervals=do_iv,
             avail_ns=avail_ns,
             full_labels=full_labels,
+            peer_cache=peer_cache,
+            context_dir=context_dir,
+            aci_warmup_sessions=min(calibration_sessions, 126) if (do_iv and arm in NQ_WAVE_ARMS) else 0,
         )
         metrics, scored = _score_arm(preds, market, horizon)
         holdout_metrics[arm] = metrics
@@ -743,7 +1344,7 @@ def render_backtest_markdown(summary: dict[str, Any], event_stats: dict[str, Any
         "  3. **概率准不准**：打分越低越靠谱（意思是它说 60% 涨，事后真的差不多六成涨，不吹牛）。",
         "",
     ]
-    for h_str in ("1", "5", "21"):
+    for h_str in tuple(summary["horizons"].keys()):
         item = summary["horizons"][h_str]
         best = item["selected_wave_arm"]
         ho = item["holdout"]
@@ -780,6 +1381,25 @@ def render_backtest_markdown(summary: dict[str, Any], event_stats: dict[str, Any
                 "",
                 f"- **八成价格范围准不准**：系统画出来的「八成可能落入的价格范围」，近 2 年实际有 **{iv['coverage']:.1%}** 的时间真的落在了范围里（范围平均宽约 {iv['mean_width_return']:.2%}）。",
             ]
+        sel = ho[best].get("selective")
+        if sel and sel.get("n", 0) > 0:
+            b50 = (sel.get("buckets") or {}).get("50%")
+            if b50:
+                aurc_txt = f"{sel['aurc']:.4f}" if sel.get("aurc") is not None else "—"
+                lines.append(
+                    f"- **高把握出手 vs 观望（精选前 50% 交易日）**：50% 覆盖率猜对率 **{b50['accuracy']:.2%}**，"
+                    f"相对同期「闭眼一直猜涨」（{b50['always_up_accuracy']:.2%}）净胜率 **{b50['gain_vs_always_up']:+.2%}**，"
+                    f"风险-覆盖面积 AURC = `{aurc_txt}`（越低越好）。"
+                )
+        db_stat = ho[best].get("downside_barrier")
+        if db_stat and db_stat.get("n", 0) > 0:
+            auc_txt = f"{db_stat['roc_auc']:.3f}" if db_stat.get("roc_auc") is not None else "—"
+            rec_txt = f"{db_stat['high_risk_recall']:.1%}" if db_stat.get("high_risk_recall") is not None else "—"
+            lines.append(
+                f"- **路径防暴跌破位预警（三重障碍）**：近 2 年路径跌破止损轨频率 {db_stat['event_rate']:.1%}，"
+                f"预警 Brier = **{db_stat['brier']:.4f}**（基准 {db_stat['baseline_brier']:.4f}），"
+                f"区分度 ROC-AUC = `{auc_txt}`，高危预警命中率 {rec_txt}。"
+            )
 
         ev = event_stats[h_str]["development"]
         ev_ho = event_stats[h_str]["holdout"]
@@ -842,6 +1462,7 @@ def backtest_wave(
     retrain_cadence: int = RETRAIN_CADENCE,
     holdout_sessions: int = HOLDOUT_SESSIONS,
     horizons: tuple[int, ...] = WAVE_HORIZONS,
+    context_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run (or verify-and-reuse cached) strictly causal walk-forward backtest for h ∈ (1, 5, 21)."""
     df = market.reset_index(drop=True)
@@ -861,19 +1482,15 @@ def backtest_wave(
             f"Insufficient market length ({len(df)}) for training={training_sessions}, "
             f"calibration={calibration_sessions}, holdout={holdout_sessions}, max_h={max_h}"
         )
+    _validate_avail_ns(parse_avail_ns(df["available_at"]), len(df) - 1, df)
 
-    m_hash = market_sha256 or content_digest(
-        {
-            "rows": len(df),
-            "first": str(df["date"].iloc[0]),
-            "last": str(df["date"].iloc[-1]),
-            "close_sum": round(float(df["index_close"].sum()), 6),
-        }
-    )
+    m_hash = market_sha256 or frame_digest(df)
+    resolved_ctx = resolve_wave_context_dir(project, context_dir)
     code_hash = wave_code_digest()
     request = {
         "market_sha256": m_hash,
         "wave_code_sha256": code_hash,
+        "context_fingerprint": _context_fingerprint(resolved_ctx),
         "data_end": str(df["date"].iloc[-1]),
         "horizons": list(horizons),
         "training_sessions": training_sessions,
@@ -898,8 +1515,10 @@ def backtest_wave(
                 "event_stats": events,
             }
 
-    std_features = build_wave_features(df, ordinary_control=False)
+    base_std_features = build_wave_features(df, ordinary_control=False)
+    std_features = build_enriched_wave_features(df, context_dir=resolved_ctx, base_wave=base_std_features)
     ctrl_features = build_wave_features(df, ordinary_control=True)
+    peer_cache = build_peer_panel_cache(df, horizons=horizons, context_dir=resolved_ctx)
 
     horizon_summaries: dict[str, Any] = {}
     event_stats: dict[str, Any] = {}
@@ -920,6 +1539,8 @@ def backtest_wave(
                 training_sessions=training_sessions,
                 calibration_sessions=calibration_sessions,
                 retrain_cadence=retrain_cadence,
+                peer_cache=peer_cache,
+                context_dir=resolved_ctx,
             ): h
             for h in horizons
         }

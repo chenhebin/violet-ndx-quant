@@ -7,6 +7,18 @@ import math
 import numpy as np
 import pandas as pd
 
+from pathlib import Path
+
+from ..calibration import compute_segmented_stress_prob
+from ..nq_context import (
+    NQ_CONTEXT_FEATURES,
+    PANEL_FEATURES,
+    PURE_NQ_EXTRA_FEATURES,
+    build_nq_context_features,
+    build_panel_feature_matrix,
+    get_lagged_implied_daily_vol,
+)
+from ..project import Project, ROOT
 from .parser import analyze_snapshot
 from .swings import MultiDegreeEngine, sanitize_volume
 
@@ -58,6 +70,45 @@ FAITHFUL_WAVE: tuple[str, ...] = (
 
 ALL_WAVE_FEATURES: tuple[str, ...] = BASIC_WAVE + FAITHFUL_WAVE
 
+WAVE_PURE_EXTRA_NEW: tuple[str, ...] = tuple(
+    c for c in PURE_NQ_EXTRA_FEATURES if c not in ALL_WAVE_FEATURES
+) + ("p_stress",)
+
+WAVE_PURE_FEATURES: tuple[str, ...] = ALL_WAVE_FEATURES + WAVE_PURE_EXTRA_NEW
+WAVE_MACRO_FEATURES: tuple[str, ...] = WAVE_PURE_FEATURES + NQ_CONTEXT_FEATURES
+
+CORE_PURE_WAVE_COLS: tuple[str, ...] = (
+    "gk_vol_20",
+    "vol_ratio_5_20",
+    "vol_ratio_20_60",
+    "zret_252",
+    "ret_1",
+    "ret_5",
+    "ret_20",
+    "upper_wick",
+    "downside_vol_20",
+    "p_stress",
+)
+
+CORE_CTX_WAVE_COLS: tuple[str, ...] = (
+    "vrp_vix_l1",
+    "vrp_vxn_ratio_l1",
+    "vxn_vix_ratio_l1",
+    "vix_term_l1",
+    "vvix_vix_ratio_l1",
+    "cor1m_l1",
+    "us10y_z60_l1",
+    "yc_10_2_chg20_l1",
+    "es_vol20",
+    "nq_es_ret5",
+    "nq_ym_ret20",
+    "vrp_vxn_var_l1",
+    "skew_x_inversion_l1",
+    "short_term_inversion_l1",
+    "hy_oas_z60_l1",
+    "nq_rty_ret20",
+)
+
 META_COLUMNS: tuple[str, ...] = (
     "meta_di_phase",
     "meta_di_pattern",
@@ -95,6 +146,10 @@ def build_wave_features(market: pd.DataFrame, *, ordinary_control: bool = False)
     if df.empty:
         cols = ["eligible", *ALL_WAVE_FEATURES, *META_COLUMNS]
         return pd.DataFrame(columns=cols)
+    if "date" in df.columns:
+        from ..calibration import validate_market_timeline
+
+        validate_market_timeline(df, require_monotonic_avail=True, allow_nat_avail=True)
 
     output = pd.DataFrame(index=df.index)
     for _, section in df.groupby("segment", sort=False):
@@ -289,3 +344,53 @@ def build_wave_features(market: pd.DataFrame, *, ordinary_control: bool = False)
     numeric_names = list(ALL_WAVE_FEATURES)
     output[numeric_names] = output[numeric_names].replace([np.inf, -np.inf], np.nan)
     return output
+
+
+def resolve_wave_context_dir(
+    project: Project | None,
+    context_dir: Path | str | None = None,
+) -> Path | None:
+    """Resolve context directory hermetically so tmp_path test projects stay offline."""
+    if context_dir is not None:
+        return Path(context_dir)
+    if project is not None and project.root.resolve() != ROOT.resolve():
+        return project.root / "data" / "context"
+    return None
+
+
+def build_enriched_wave_features(
+    market: pd.DataFrame,
+    *,
+    context_dir: Path | str | None = None,
+    base_wave: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Attach strictly causal pure-NQ extra, Jump-Regime stress, and Lag-1 NQ context features."""
+    df = market.reset_index(drop=True)
+    wave_df = (
+        base_wave.reset_index(drop=True).copy()
+        if base_wave is not None
+        else build_wave_features(df, ordinary_control=False)
+    )
+    new_panel_cols = [c for c in PANEL_FEATURES if c not in ALL_WAVE_FEATURES]
+    if df.empty:
+        for col in (*new_panel_cols, "p_stress", *NQ_CONTEXT_FEATURES, "vxn_daily_vol_l1"):
+            if col not in wave_df.columns:
+                wave_df[col] = pd.Series(dtype=float)
+        return wave_df
+
+    panel_df = build_panel_feature_matrix(df)
+    p_stress = compute_segmented_stress_prob(df)
+    ctx_df = build_nq_context_features(df, context_dir=context_dir)
+    iv_daily = get_lagged_implied_daily_vol(df, context_dir=context_dir)
+
+    extra_block = pd.concat(
+        [
+            panel_df[new_panel_cols].reset_index(drop=True),
+            pd.DataFrame({"p_stress": p_stress}),
+            ctx_df[list(NQ_CONTEXT_FEATURES)].reset_index(drop=True),
+            pd.DataFrame({"vxn_daily_vol_l1": iv_daily}),
+        ],
+        axis=1,
+    )
+    extra_block = extra_block.replace([np.inf, -np.inf], np.nan)
+    return pd.concat([wave_df, extra_block], axis=1)

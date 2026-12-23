@@ -9,8 +9,6 @@ from typing import Any
 
 import pandas as pd
 
-from .backtest import ARM_LABELS_ZH, ARMS
-
 
 def _fmt_price(value: float | None) -> str:
     return f"{value:,.2f}" if value is not None and math.isfinite(value) else "—"
@@ -30,6 +28,18 @@ def _radar_badge(stage: int) -> str:
     if stage in (1, 2):
         return "🟡 留心观察"
     return "🟢 安全正常"
+
+
+def _selective_action_zh(action: str | None) -> str:
+    mapping = {
+        "act_long": "高把握出手（偏多）",
+        "act_short": "高把握出手（偏空）",
+        "hedge_downside_risk": "建议观望 / 防暴跌对冲",
+        "abstain": "建议观望（把握一般）",
+    }
+    if not action:
+        return "常规参考"
+    return mapping.get(action, action)
 
 
 def _channel_position_plain(pos: float | None, direction: int) -> str:
@@ -67,6 +77,13 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
         "=" * 78,
         f"纳指 100（NQ1!）波浪策略与变盘验收清单 | {eff} 收盘 {close} | 防雷：{_radar_badge(radar['stage'])}",
         "=" * 78,
+    ]
+    if payload.get("context_warning"):
+        lines += [
+            f"⚠️  [离线降级告警] {payload['context_warning']}",
+            "-" * 78,
+        ]
+    lines += [
         "用法：到了变盘窗对照特征 — 符合就按剧本A；没达标立刻切剧本B；夹中间继续观望。",
         "",
     ]
@@ -76,8 +93,19 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
         pb = playbooks.get(h_str, {})
         short_lbl = {"1": "未来1天", "5": "未来1周", "21": "未来1月"}[h_str]
         rng = f"{_fmt_price(item['q10_price'])}～{_fmt_price(item['q90_price'])}"
+        act_zh = _selective_action_zh(item.get("selective_action"))
+        meta_c = item.get("meta_confidence")
+        breach_p = item.get("p_downside_breach")
+        stop_p = item.get("barrier_stop_price")
+        adv_parts: list[str] = [f"今日出手建议：{act_zh}"]
+        if meta_c is not None and math.isfinite(meta_c):
+            adv_parts[-1] += f"（把握度 {_fmt_pct(meta_c)}）"
+        if breach_p is not None and math.isfinite(breach_p):
+            stop_txt = f" / 破位轨 {_fmt_price(stop_p)}" if (stop_p is not None and math.isfinite(stop_p)) else ""
+            adv_parts.append(f"路径破位警报率：{_fmt_pct(breach_p)}{stop_txt}")
         lines += [
             f"【{short_lbl}｜变盘窗 {row['date']}（{row['tag']}）｜八成区间 {rng}】",
+            f"  📌 {' ｜ '.join(adv_parts)}",
             f"  当前：{pb.get('current_phase_short', '')}",
             f"  ✅ 正常（{pb.get('plan_a_title', '剧本A')}）：{row['normal_if']}",
             f"  🔄 切B（不成立切换）：{row['switch_if']}",
@@ -107,6 +135,13 @@ def render_markdown(payload: dict[str, Any]) -> str:
     lines = [
         f"# 纳指 100（NQ1!）波浪策略与变盘验收表（{eff}）",
         "",
+    ]
+    if payload.get("context_warning"):
+        lines += [
+            f"> ⚠️ **离线降级告警**：{payload['context_warning']}",
+            "",
+        ]
+    lines += [
         f"- **基准收盘**：`{close}` ｜ **防见顶陷阱雷达**：**{_radar_badge(radar['stage'])}**（{radar['stage_zh']}）",
         "- **判断铁律**：不赌单边预测。到了变盘时间——**符合正常特征 → 按剧本 A**；**没达标/破线 → 剧本 A 不成立，立刻切剧本 B**；**夹在中间两边都没碰 → 继续观望不动**。",
     ]
@@ -119,8 +154,8 @@ def render_markdown(payload: dict[str, Any]) -> str:
             "",
             "## 一、变盘时间验收表（到了那天直接对照切策略）",
             "",
-            "| 周期 / 变盘时间窗 | 当前浪位与八成区间 | 符合这些特征 = 正常（按剧本 A） | 没达标 / 反着走 = 不成立（立刻切剧本 B） |",
-            "|---|---|---|---|",
+            "| 周期 / 变盘时间窗 | 当前浪位与八成区间 | 今日出手建议与路径破位警报 | 符合这些特征 = 正常（按剧本 A） | 没达标 / 反着走 = 不成立（立刻切剧本 B） |",
+            "|---|---|---|---|---|",
         ]
         for row in checklist:
             h_str = str(row["horizon"])
@@ -128,9 +163,20 @@ def render_markdown(payload: dict[str, Any]) -> str:
             pb = playbooks.get(h_str, {})
             lbl = {"1": "未来 1 天", "5": "未来 1 周", "21": "未来 1 个月"}[h_str]
             rng = f"{_fmt_price(item['q10_price'])}～{_fmt_price(item['q90_price'])}"
+            act_zh = _selective_action_zh(item.get("selective_action"))
+            meta_c = item.get("meta_confidence")
+            breach_p = item.get("p_downside_breach")
+            stop_p = item.get("barrier_stop_price")
+            adv_cell_parts: list[str] = [f"**{act_zh}**"]
+            if meta_c is not None and math.isfinite(meta_c):
+                adv_cell_parts.append(f"把握度：`{_fmt_pct(meta_c)}`")
+            if breach_p is not None and math.isfinite(breach_p):
+                stop_txt = f"（轨 `{_fmt_price(stop_p)}`）" if (stop_p is not None and math.isfinite(stop_p)) else ""
+                adv_cell_parts.append(f"路径破位警报率：`{_fmt_pct(breach_p)}`{stop_txt}")
             lines.append(
                 f"| **{lbl}**<br>`{row['date']}`<br>（{row['tag']}） | "
                 f"{pb.get('current_phase_short', '')}<br>区间：`{rng}` | "
+                f"{'<br>'.join(adv_cell_parts)} | "
                 f"**{pb.get('plan_a_title', '剧本 A')}**：{row['normal_if']} | "
                 f"{row['switch_if']} |"
             )
@@ -536,11 +582,19 @@ def render_html_chart(
         bt = item.get("backtest")
         ho_txt = f"近2年闭卷实测猜对率 {_fmt_pct(bt['holdout_accuracy'])}" if bt and bt.get("holdout_accuracy") is not None else "历史回测未启用"
         accent = "#22c55e" if (item["p_up"] or 0.5) >= 0.53 else ("#ef4444" if (item["p_up"] or 0.5) <= 0.47 else "#f59e0b")
+        act_zh = _selective_action_zh(item.get("selective_action"))
+        breach_p = item.get("p_downside_breach")
+        stop_p = item.get("barrier_stop_price")
+        extra_rows = f'<div class="card-row">今日出手建议：<b>{html.escape(act_zh)}</b></div>'
+        if breach_p is not None and math.isfinite(breach_p):
+            stop_txt = f"（轨 {_fmt_price(stop_p)}）" if (stop_p is not None and math.isfinite(stop_p)) else ""
+            extra_rows += f'<div class="card-row">路径破位警报率：<b>{_fmt_pct(breach_p)}</b>{html.escape(stop_txt)}</div>'
         return (
             f'<div class="card" style="border-top:3px solid {accent}">'
             f'<div class="card-title">{html.escape(title)} · 到 {html.escape(item["target_date"])}</div>'
             f'<div class="card-main" style="color:{accent}">{html.escape(item["signal_zh"])}</div>'
             f'<div class="card-row">涨 <b>{_fmt_pct(item["p_up"])}</b> / 跌 <b>{_fmt_pct(item["p_down"])}</b></div>'
+            f'{extra_rows}'
             f'<div class="card-row">八成落在这个范围：<b>{_fmt_price(item["q10_price"])}</b> ～ <b>{_fmt_price(item["q90_price"])}</b></div>'
             f'<div class="card-row">看错止损线：<b style="color:#f87171">{_fmt_price(item.get("invalidation_raw_price"))}</b></div>'
             f'<div class="card-sub">{html.escape(ho_txt)}</div>'
@@ -632,6 +686,7 @@ def render_html_chart(
     <h1>纳指 100 期货（NQ1!）波浪策略与变盘图</h1>
     <div class="meta">数据截止：{eff} · 最新收盘：{close_txt}（已去掉换合约假跳空）</div>
   </div>
+  {(f'<div class="card" style="border-left:4px solid #f59e0b;margin-bottom:14px;color:#fde68a"><b>⚠️ 离线降级告警：</b>{html.escape(payload["context_warning"])}</div>' if payload.get("context_warning") else "")}
   <div class="grid">{cards_html}</div>
   {checklist_block}
   <div class="legend" style="margin-bottom:14px">

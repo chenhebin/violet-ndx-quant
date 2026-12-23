@@ -2,9 +2,20 @@
 
 from dataclasses import dataclass
 from collections import deque
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from .calibration import compute_segmented_stress_prob
+from .nq_context import (
+    NQ_CONTEXT_FEATURES,
+    PURE_NQ_EXTRA_FEATURES,
+    build_nq_context_features,
+    build_pure_nq_extra_features,
+    get_lagged_implied_daily_vol,
+)
+from .project import ROOT
 
 BASIC = ["return_1", "return_5", "return_20", "volatility_20", "atr_fraction",
          "volume_relative", "sma5_distance", "sma20_distance", "sma5_change",
@@ -25,9 +36,24 @@ SCALES = (1.0, 2.0, 3.0)
 SPECIAL = ((0.236, 0.382, 0.5, 0.618, 0.763), (1.0, 1.382, 1.5, 1.618),
            (1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144), (1, 3, 4, 7, 11, 18, 29, 47, 76))
 ORDINARY = tuple(tuple(np.linspace(min(values), max(values), len(values))) for values in SPECIAL)
+DOWNSIDE_STRUCTURE = BASIC + DOWNSIDE + [f"s1_{name}" for name in WEAK_STRUCTURE]
+CONTEXT = (
+    BASIC
+    + [f"s{index}_{name}" for index in range(3) for name in GEOMETRY]
+    + [f"s{index}_{name}" for index in range(3) for name in WAVE]
+    + [f"s{index}_{name}" for index in range(3) for name in RATIOS]
+    + INTERACTIONS
+)
+NQ_ENHANCED_EXTRA: tuple[str, ...] = tuple(
+    dict.fromkeys(PURE_NQ_EXTRA_FEATURES + ("jm_stress_prob",) + NQ_CONTEXT_FEATURES)
+)
+if any(column.startswith("diag_") for column in NQ_ENHANCED_EXTRA):
+    raise AssertionError("NQ_ENHANCED_EXTRA must not contain diagnostic columns")
 
 
 def feature_columns(group):
+    if group == "nq_enhanced":
+        return list(dict.fromkeys(CONTEXT + DOWNSIDE_STRUCTURE + list(NQ_ENHANCED_EXTRA)))
     result = list(BASIC)
     if group in {"downside", "downside_structure"}:
         return result + DOWNSIDE + ([f"s1_{name}" for name in WEAK_STRUCTURE] if group == "downside_structure" else [])
@@ -215,8 +241,26 @@ def weakening_structure(pivots, index, price, atr):
     return result
 
 
-def build_features(market, ordinary_control=False):
+def build_features(market, ordinary_control=False, *, nq_enhanced=False, context_dir=None):
     """Each output row is invariant to changes in all later market rows."""
+    if not market.empty and "date" in market.columns:
+        from .calibration import validate_market_timeline
+
+        validate_market_timeline(market, require_monotonic_avail=True, allow_nat_avail=True)
+    if nq_enhanced and not all(
+        col in market.columns for col in ("index_close", "index_high", "index_low", "segment", "valid_contract")
+    ):
+        market = market.copy()
+        if "index_close" not in market.columns:
+            market["index_close"] = market["close"]
+        if "index_high" not in market.columns:
+            market["index_high"] = market["high"]
+        if "index_low" not in market.columns:
+            market["index_low"] = market["low"]
+        if "segment" not in market.columns:
+            market["segment"] = 0
+        if "valid_contract" not in market.columns:
+            market["valid_contract"] = True
     market = market.reset_index(drop=True)
     output = pd.DataFrame(index=market.index)
     state_rows = []
@@ -293,7 +337,53 @@ def build_features(market, ordinary_control=False):
     output["extension_volatility"] = output.s1_extension * output.volatility_20
     output["wave_trend"] = (output.s1_impulse_up - output.s1_impulse_down) * output.weekly_trend
     output["channel_volatility"] = output.s1_channel_position * output.volatility_20
+    if not nq_enhanced:
+        return output.replace([np.inf, -np.inf], np.nan)
+    pure_extra = build_pure_nq_extra_features(market)
+    jm_stress = pd.Series(
+        compute_segmented_stress_prob(market),
+        index=market.index,
+        dtype="float64",
+        name="jm_stress_prob",
+    )
+    nq_ctx = build_nq_context_features(market, context_dir=context_dir)
+    lag1_iv = pd.Series(
+        get_lagged_implied_daily_vol(market, context_dir=context_dir),
+        index=market.index,
+        dtype="float64",
+        name="nq_lag1_iv_daily",
+    )
+    extra = pd.concat([pure_extra, jm_stress, nq_ctx, lag1_iv], axis=1)
+    extra_cols = [col for col in extra.columns if col not in output.columns]
+    output = pd.concat([output, extra[extra_cols]], axis=1)
     return output.replace([np.inf, -np.inf], np.nan)
+
+
+def resolve_project_context_dir(project=None, context_dir=None):
+    """Resolve context directory hermetically per Project instance."""
+    if context_dir is not None:
+        return Path(context_dir)
+    if project is not None and Path(project.root).resolve() != ROOT.resolve():
+        return Path(project.data) / "context"
+    return None
+
+
+def build_features_for_config(market, config, *, context_dir=None, cache=None):
+    """Build or reuse cached feature frame matching `config.group`."""
+    is_ctrl = config.group == "ordinary_control"
+    is_enh = config.group == "nq_enhanced"
+    key = (is_ctrl, is_enh)
+    if cache is not None and key in cache:
+        return cache[key]
+    frame = build_features(
+        market,
+        ordinary_control=is_ctrl,
+        nq_enhanced=is_enh,
+        context_dir=context_dir if is_enh else None,
+    )
+    if cache is not None:
+        cache[key] = frame
+    return frame
 
 
 def matured_labels(market, horizon):

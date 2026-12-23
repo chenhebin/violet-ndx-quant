@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 
 from violet_nas_preview_gen.engine import scheduled_forecast
-from violet_nas_preview_gen.features import build_features
+from violet_nas_preview_gen.features import build_features_for_config, resolve_project_context_dir
 from violet_nas_preview_gen.forward.protocol import HORIZONS, load, read
 from violet_nas_preview_gen.models import ModelConfig
 from violet_nas_preview_gen.pit.archive import select_archive, utc_timestamp
@@ -113,11 +113,15 @@ def issue(project, directory):
             return path
         validate_market_history(project, protocol, market)
         index = int(pd.Index(market.date).get_loc(protocol["schedule_anchor"]))
-        features = build_features(market)
+        resolved_ctx = resolve_project_context_dir(project)
+        feat_cache = {}
         forecasts = []
         for horizon in HORIZONS:
             for arm in ("challenger", "frequency"):
                 config = ModelConfig(**protocol["arms"][str(horizon)][arm])
+                features = build_features_for_config(
+                    market, config, context_dir=resolved_ctx, cache=feat_cache
+                )
                 _, forecast, _ = scheduled_forecast(
                     project, market, features, config, horizon, index, checksum
                 )

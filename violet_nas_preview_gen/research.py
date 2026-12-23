@@ -10,8 +10,21 @@ import numpy as np
 import pandas as pd
 
 from .evaluation import reality_check, score
-from .features import build_features
+from .features import build_features_for_config, resolve_project_context_dir
 from .models import ModelConfig
+
+LEARNED_ESTIMATORS = ("logistic", "boosting", "nq_calibrated")
+GROUP_ORDER = (
+    "basic",
+    "downside",
+    "downside_structure",
+    "geometry",
+    "wave",
+    "ratios",
+    "ordinary_control",
+    "context",
+    "nq_enhanced",
+)
 from .project import Project, code_digest, content_digest, digest, frame_digest, now, write_json
 from .replay import replay
 from .study import open_study
@@ -24,6 +37,9 @@ def configs():
         for estimator in ("logistic", "boosting"):
             for window in ("rolling", "expanding"):
                 candidates.append(ModelConfig(group=group, estimator=estimator, window=window))
+    for group in ("basic", "context", "nq_enhanced"):
+        for window in ("rolling", "expanding"):
+            candidates.append(ModelConfig(group=group, estimator="nq_calibrated", window=window))
     return candidates
 
 
@@ -136,10 +152,14 @@ def develop(project, directory):
         if (directory / "holdout-access.json").exists():
             raise ValueError("Holdout has been opened. This study is frozen for further development.")
         market = pd.read_parquet(market_path, filters=[("date", "<", protocol["holdout_start"])]).reset_index(drop=True)
-        standard = build_features(market)
-        control = build_features(market, ordinary_control=True)
+        resolved_ctx = resolve_project_context_dir(project)
+        feat_cache = {}
+        for config_dict in protocol["configs"]:
+            build_features_for_config(market, ModelConfig(**config_dict), context_dir=resolved_ctx, cache=feat_cache)
         first = int(np.flatnonzero(market.date >= protocol["development_start"])[0])
         last = int(np.flatnonzero(market.date <= protocol["development_end"])[-1])
+        learned_set = set(LEARNED_ESTIMATORS)
+        order = {name: i for i, name in enumerate(GROUP_ORDER)}
         selections, summaries = {}, {}
         for horizon in protocol["horizons"]:
             results = []
@@ -147,7 +167,7 @@ def develop(project, directory):
                 pending = {}
                 for config_dict in protocol["configs"]:
                     config = ModelConfig(**config_dict)
-                    feature_frame = control if config.group == "ordinary_control" else standard
+                    feature_frame = build_features_for_config(market, config, context_dir=resolved_ctx, cache=feat_cache)
                     future = executor.submit(run_candidate, project, directory / "development", market,
                                              feature_frame, config, horizon, first, last, False)
                     pending[future] = config
@@ -158,11 +178,18 @@ def develop(project, directory):
                                       "accuracy": metrics.get("accuracy"), "n": metrics.get("n")}), flush=True)
             results.sort(key=lambda item: [ModelConfig(**c).key for c in protocol["configs"]].index(item["key"]))
             baseline = next(item for item in results if item["config"]["estimator"] == "frequency")
-            qualified = [item for item in results if item["config"]["estimator"] in {"logistic", "boosting"}
+            qualified = [item for item in results if item["config"]["estimator"] in learned_set
                          and item.get("brier", float("inf")) < baseline.get("brier", float("inf"))
                          and item.get("coverage") == baseline.get("coverage")]
-            order = {name: i for i, name in enumerate(("basic", "geometry", "wave", "ratios", "ordinary_control", "context"))}
-            selected = min(qualified, key=lambda item: (-item["accuracy"], item["brier"], order[item["config"]["group"]], item["key"])) if qualified else baseline
+            selected = min(
+                qualified,
+                key=lambda item: (
+                    -item["accuracy"],
+                    item["brier"],
+                    order.get(item["config"]["group"], len(GROUP_ORDER)),
+                    item["key"],
+                ),
+            ) if qualified else baseline
             selections[str(horizon)] = {"config": selected["config"], "key": selected["key"], "qualified": bool(qualified)}
             base_path = directory / "development" / baseline["artifact"] / "scored.parquet"
             base_frame = pd.read_parquet(base_path)
@@ -170,7 +197,7 @@ def develop(project, directory):
             base_loss = (base_frame.p_up - (base_frame.realized_return > 0)) ** 2
             differences = []
             for candidate in results:
-                if candidate["config"]["estimator"] not in {"logistic", "boosting"}:
+                if candidate["config"]["estimator"] not in learned_set:
                     continue
                 frame = pd.read_parquet(directory / "development" / candidate["artifact"] / "scored.parquet").set_index("date")
                 frame = frame.reindex(base_frame.index)
@@ -207,15 +234,15 @@ def holdout(project, directory):
         else:
             write_json(access_path, {"opened_at": now(), "selection_sha256": digest(selection_path), "code_sha256": code_digest()})
         market = pd.read_parquet(path)
-        standard, control = build_features(market), None
+        resolved_ctx = resolve_project_context_dir(project)
+        feat_cache = {}
+        standard = build_features_for_config(market, ModelConfig(), context_dir=resolved_ctx, cache=feat_cache)
         first = int(np.flatnonzero(market.date == protocol["holdout_start"])[0])
         last = int(np.flatnonzero(market.date == protocol["holdout_end"])[0])
         summary = {}
         for horizon in protocol["horizons"]:
             config = ModelConfig(**selected["selections"][str(horizon)]["config"])
-            if config.group == "ordinary_control" and control is None:
-                control = build_features(market, ordinary_control=True)
-            features = control if config.group == "ordinary_control" else standard
+            features = build_features_for_config(market, config, context_dir=resolved_ctx, cache=feat_cache)
             chosen = run_candidate(project, directory / "holdout", market, features, config, horizon, first, last, True)
             baselines = {}
             for estimator in ("frequency", "always_up", "momentum"):
