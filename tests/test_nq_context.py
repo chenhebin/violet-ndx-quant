@@ -1385,3 +1385,93 @@ def test_sync_nq_context_rejects_corrupt_html_or_incomplete_bars_and_baa10y_spli
     feats = build_nq_context_features(market, context_dir=splice_dir)
     assert feats["hy_oas_chg20_l1"].iloc[25:80].notna().all()
     assert feats["hy_oas_z60_l1"].iloc[65:].notna().all()
+
+
+def test_sync_nq_context_incremental_tv_fetch_and_snapshot_pruning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+    import violet_nas_preview_gen.market as market_mod
+
+    market = _synthetic_market(n=45, seed=411)
+    avail_ts = (pd.to_datetime(market["date"], utc=True) + pd.Timedelta(hours=22)).dt.strftime(
+        "%Y-%m-%dT%H:%M:%S+00:00"
+    )
+    cboe_dates = pd.to_datetime(market["date"]).dt.strftime("%m/%d/%Y")
+
+    csv_payloads: dict[str, bytes] = {}
+    for _col, fname, pref_cols in (*nq_context_mod._CSV_SERIES_SPECS, *nq_context_mod._AUX_CSV_SERIES_SPECS):
+        is_fred = fname in nq_context_mod.FRED_URLS
+        date_col = "observation_date" if is_fred else "DATE"
+        d_vals = market["date"] if is_fred else cboe_dates
+        df = pd.DataFrame({date_col: d_vals, pref_cols[0]: np.linspace(12.0, 22.0, len(market))})
+        csv_payloads[fname] = df.to_csv(index=False).encode("utf-8")
+
+    url_to_fname = {url: fname for fname, url in {**nq_context_mod.CBOE_URLS, **nq_context_mod.FRED_URLS}.items()}
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    monkeypatch.setattr(
+        nq_context_mod,
+        "urlopen",
+        lambda req, timeout=15.0: _FakeResp(csv_payloads[url_to_fname[req.full_url]]),
+    )
+    empty_legacy = tmp_path / "empty_legacy_inc"
+    empty_legacy.mkdir()
+    monkeypatch.setattr(nq_context_mod, "_LEGACY_CACHE_DIR", empty_legacy)
+
+    tv_calls: list[tuple[str, str, str, int]] = []
+
+    def _fake_fetch_retry(symbol, start, end, directory, initial_bars=8000, settlement_as_close=False):
+        tv_calls.append((symbol, str(start), str(end), int(initial_bars)))
+        sub = market.loc[(market["date"] >= str(start)) & (market["date"] <= str(end))].reset_index(drop=True)
+        px = np.linspace(100.0, 110.0, len(sub))
+        frame = pd.DataFrame(
+            {
+                "date": sub["date"],
+                "symbol": symbol,
+                "open": px,
+                "high": px * 1.005,
+                "low": px * 0.995,
+                "close": px,
+                "volume": 5000.0,
+                "available_at": avail_ts.loc[sub.index].reset_index(drop=True),
+                "complete": True,
+            }
+        )
+        return frame, {"symbol": symbol}, {"request": {"settlement-as-close": settlement_as_close}}
+
+    monkeypatch.setattr(market_mod, "fetch_retry", _fake_fetch_retry)
+
+    class _FakeProject:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+            self.data = root / "data"
+
+    proj = _FakeProject(tmp_path / "proj_inc")
+    end_1 = str(market["date"].iloc[35])
+    end_2 = str(market["date"].iloc[40])
+    end_3 = str(market["date"].iloc[44])
+
+    # Run 1: initial full sync uses initial_bars=8000
+    r1 = sync_nq_context(proj, start="2020-01-01", end=end_1, use_peer_contracts=False, retain_snapshots=2)
+    assert all(ib == 8000 for _s, _st, _en, ib in tv_calls)
+
+    # Run 2: incremental sync uses initial_bars=120 overlap window and preserves full 41-row history
+    tv_calls.clear()
+    r2 = sync_nq_context(proj, start="2020-01-01", end=end_2, use_peer_contracts=False, retain_snapshots=2)
+    assert all(ib == 120 for _s, _st, _en, ib in tv_calls)
+    assert r2["sources"]["tv_vxn.parquet"]["rows"] == 41
+
+    # Run 3: retain_snapshots=2 prunes r1 while keeping r2 and r3 (and latest symlink valid)
+    r3 = sync_nq_context(proj, start="2020-01-01", end=end_3, use_peer_contracts=False, retain_snapshots=2)
+    assert r1["snapshot_id"] in r3["pruned_snapshots"]
+    remaining = sorted(p.name for p in (proj.data / "context" / "snapshots").iterdir() if p.is_dir())
+    assert remaining == sorted([r2["snapshot_id"], r3["snapshot_id"]])
+    assert (proj.data / "context" / "latest").resolve().name == r3["snapshot_id"]

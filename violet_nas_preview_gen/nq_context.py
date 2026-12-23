@@ -1085,6 +1085,121 @@ def _atomic_promote_latest_symlink(base_dir: Path, target_rel: Path) -> None:
                 tmp_link.unlink(missing_ok=True)
 
 
+def prune_context_snapshots(
+    base_dir: Path,
+    keep: int | None = 20,
+    *,
+    protect_ids: set[str] | None = None,
+) -> list[str]:
+    """Prune old immutable snapshots under ``base_dir / 'snapshots'``, keeping the newest ``keep``."""
+    if keep is None or int(keep) <= 0:
+        return []
+    keep_n = max(1, int(keep))
+    snaps_root = base_dir / "snapshots"
+    if not snaps_root.is_dir():
+        return []
+
+    protected: set[str] = set(protect_ids or ())
+    latest_link = base_dir / "latest"
+    if latest_link.exists() or latest_link.is_symlink():
+        try:
+            protected.add(latest_link.resolve().name)
+        except OSError:
+            pass
+    latest_json = base_dir / "latest.json"
+    if latest_json.is_file():
+        try:
+            ptr_id = json.loads(latest_json.read_text(encoding="utf-8")).get("snapshot_id")
+            if isinstance(ptr_id, str) and ptr_id:
+                protected.add(ptr_id)
+        except Exception:
+            pass
+
+    entries: list[tuple[str, int, Path]] = []
+    for child in snaps_root.iterdir():
+        if not child.is_dir() or child.is_symlink():
+            continue
+        synced_at = ""
+        manifest_path = child / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                synced_at = str(json.loads(manifest_path.read_text(encoding="utf-8")).get("synced_at") or "")
+            except Exception:
+                synced_at = ""
+        try:
+            mtime_ns = int(child.stat().st_mtime_ns)
+        except OSError:
+            mtime_ns = 0
+        entries.append((synced_at, mtime_ns, child))
+
+    entries.sort(key=lambda item: (item[0], item[1], item[2].name), reverse=True)
+    kept_dirs = {item[2].name for item in entries[:keep_n]} | protected
+    pruned: list[str] = []
+    for _synced_at, _mtime_ns, snap_path in entries:
+        if snap_path.name in kept_dirs:
+            continue
+        shutil.rmtree(snap_path, ignore_errors=True)
+        pruned.append(snap_path.name)
+    return pruned
+
+
+def _fetch_tv_with_incremental_cache(
+    symbol: str,
+    start: str,
+    end_date: str,
+    raw_dir: Path,
+    *,
+    previous_bars: pd.DataFrame | None = None,
+    full_refresh: bool = False,
+    settlement_as_close: bool = False,
+) -> pd.DataFrame:
+    """Incrementally fetch recent TradingView daily bars and merge onto verified history."""
+    from .market import fetch_retry
+
+    use_incremental = (
+        not full_refresh
+        and previous_bars is not None
+        and not previous_bars.empty
+        and "date" in previous_bars.columns
+        and len(previous_bars) >= 20
+    )
+    query_start = start
+    initial_bars = 8000
+    if use_incremental:
+        assert previous_bars is not None
+        prev_sorted = previous_bars.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
+        overlap_start = max(start, str(prev_sorted["date"].iloc[max(0, len(prev_sorted) - 15)]))
+        if overlap_start <= end_date:
+            query_start = overlap_start
+            initial_bars = 120
+        else:
+            use_incremental = False
+
+    fresh, _metadata, _prov = fetch_retry(
+        symbol,
+        query_start,
+        end_date,
+        raw_dir,
+        initial_bars,
+        settlement_as_close=settlement_as_close,
+    )
+    if fresh.empty:
+        raise ValueError(f"Empty bars returned for {symbol}")
+    if "complete" in fresh.columns:
+        fresh_complete = fresh.loc[fresh["complete"].fillna(False).astype(bool)].copy()
+    else:
+        fresh_complete = fresh.copy()
+    if fresh_complete.empty:
+        raise ValueError(f"No complete valid bars returned for {symbol}")
+
+    if use_incremental:
+        assert previous_bars is not None
+        merged = pd.concat([prev_sorted, fresh_complete], ignore_index=True)
+    else:
+        merged = fresh_complete
+    return merged.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
+
+
 def _apply_unvalidated_gap_protection(
     continuous: pd.DataFrame,
     *,
@@ -1196,20 +1311,54 @@ def _sync_peer_continuous(
 
     settlement_as_close = bool(settlement_as_close)
     main_raw_dir = snap_raw_dir / peer_key.lower()
-    main_bars, _metadata, _prov = fetch_retry(
+    main_cache_base = contract_cache_dir / f"_{peer_key}_main"
+    main_cache_ptr = main_cache_base / "latest.json"
+    prev_main_bars: pd.DataFrame | None = None
+    if main_cache_ptr.is_file() and not refresh_contracts:
+        try:
+            ptr_meta = json.loads(main_cache_ptr.read_text(encoding="utf-8"))
+            cached_main_path = main_cache_base / str(ptr_meta.get("path", ""))
+            if (
+                ptr_meta.get("settlement_as_close") == settlement_as_close
+                and str(ptr_meta.get("first_date", "9999")) <= start
+                and cached_main_path.is_file()
+                and ptr_meta.get("sha256") == digest(cached_main_path)
+            ):
+                prev_main_bars = pd.read_parquet(cached_main_path)
+        except Exception:
+            prev_main_bars = None
+
+    main_bars = _fetch_tv_with_incremental_cache(
         main_symbol,
         start,
         end_date,
         main_raw_dir,
-        8000,
+        previous_bars=prev_main_bars,
+        full_refresh=refresh_contracts,
         settlement_as_close=settlement_as_close,
     )
-    if "complete" in main_bars.columns:
-        main_bars = main_bars.loc[main_bars["complete"].fillna(False).astype(bool)].copy()
-    main_bars = main_bars.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
     quality = validate_bars(main_bars)
     if not quality["valid"]:
         raise ValueError(f"Invalid main bars for {main_symbol}: {quality['errors']}")
+
+    try:
+        main_cache_base.mkdir(parents=True, exist_ok=True)
+        cached_bars_file = main_cache_base / "bars.parquet"
+        _atomic_write_parquet(cached_bars_file, main_bars)
+        write_json(
+            main_cache_ptr,
+            {
+                "symbol": main_symbol,
+                "path": "bars.parquet",
+                "sha256": digest(cached_bars_file),
+                "settlement_as_close": settlement_as_close,
+                "first_date": str(main_bars["date"].iloc[0]),
+                "last_date": str(main_bars["date"].iloc[-1]),
+                "rows": int(len(main_bars)),
+            },
+        )
+    except Exception:
+        pass
 
     begin = date.fromisoformat(str(main_bars["date"].iloc[0]))
     end_dt = date.fromisoformat(str(main_bars["date"].iloc[-1]))
@@ -1319,6 +1468,7 @@ def sync_nq_context(
     refresh_peer_contracts: bool = False,
     settlement_as_close: bool = False,
     use_peer_contracts: bool = True,
+    retain_snapshots: int | None = 20,
 ) -> dict[str, Any]:
     """Versioned, immutable network refresh of CBOE CSVs, FRED HY OAS, and TradingView parquets.
 
@@ -1371,6 +1521,21 @@ def sync_nq_context(
             raw_root = snap_dir / "raw"
             contract_cache_dir = snap_dir / "peer_contracts"
             fallback_dirs = [(snap_dir, "carried_forward")]
+
+        prev_tv_dir: Path | None = None
+        if not refresh_peer_contracts:
+            cand_prev = (base_dir / "latest") if versioned else snap_dir
+            cand_manifest = cand_prev / "manifest.json"
+            if cand_manifest.is_file():
+                try:
+                    prev_meta = json.loads(cand_manifest.read_text(encoding="utf-8"))
+                    if (
+                        prev_meta.get("settlement_as_close") == settlement_as_close
+                        and str(prev_meta.get("start", "9999")) <= start
+                    ):
+                        prev_tv_dir = cand_prev
+                except Exception:
+                    prev_tv_dir = None
 
         results: dict[str, dict[str, Any]] = {}
         carried_forward_sources: list[str] = []
@@ -1439,12 +1604,18 @@ def sync_nq_context(
                         settlement_as_close=settlement_as_close,
                     )
                 else:
-                    bars, _metadata, _prov = fetch_retry(
+                    prev_tv_bars = (
+                        _read_tv_parquet(prev_tv_dir / filename)
+                        if prev_tv_dir is not None and (prev_tv_dir / filename).is_file()
+                        else None
+                    )
+                    bars = _fetch_tv_with_incremental_cache(
                         symbol,
                         start,
                         end_date,
                         raw_root / dest.stem,
-                        8000,
+                        previous_bars=prev_tv_bars,
+                        full_refresh=refresh_peer_contracts,
                         settlement_as_close=settlement_as_close,
                     )
                 if bars.empty:
@@ -1532,6 +1703,9 @@ def sync_nq_context(
 
             if project is not None and hasattr(project, "register_experiment"):
                 project.register_experiment(run_id, "context_sync", "completed", manifest, snap_dir)
+
+            pruned = prune_context_snapshots(base_dir, keep=retain_snapshots, protect_ids={run_id})
+            manifest["pruned_snapshots"] = pruned
 
         manifest["manifest_sha256"] = manifest_sha256
         return manifest
@@ -1648,5 +1822,6 @@ __all__ = [
     "check_context_freshness",
     "get_lagged_implied_daily_vol",
     "load_aligned_nq_context",
+    "prune_context_snapshots",
     "sync_nq_context",
 ]

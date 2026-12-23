@@ -24,6 +24,54 @@ class ForecastEngine:
             else None
         )
         self.last_response = None
+        self._index_closes: list[float] = []
+        self._segments: list[object] = []
+        self._realized_returns: list[float] = []
+        self._avail_ns_list: list[int] | None = None
+
+    def _sync_aci_buffers(self) -> None:
+        """Lazily initialize or catch up O(1) incremental buffers (also supports older pickled engines)."""
+        buf_closes = getattr(self, "_index_closes", None)
+        if buf_closes is None or len(buf_closes) != len(self.market_rows):
+            n = len(self.market_rows)
+            if n == 0:
+                self._index_closes = []
+                self._segments = []
+                self._realized_returns = []
+                self._avail_ns_list = None
+                return
+            mdf = pd.DataFrame(self.market_rows)
+            self._index_closes = mdf["index_close"].astype(float).tolist()
+            self._segments = mdf["segment"].tolist()
+            self._realized_returns = matured_labels(mdf, self.horizon).to_numpy(dtype=float).tolist()
+            self._avail_ns_list = (
+                parse_avail_ns(mdf["available_at"]).tolist() if "available_at" in mdf.columns else None
+            )
+
+    def _append_aci_bar(self, bar: dict) -> None:
+        if getattr(self, "_index_closes", None) is None or len(self._index_closes) != len(self.market_rows) - 1:
+            self._sync_aci_buffers()
+            return
+        cur_close = float(bar["index_close"])
+        cur_seg = bar.get("segment")
+        self._index_closes.append(cur_close)
+        self._segments.append(cur_seg)
+        self._realized_returns.append(float("nan"))
+        cur_idx = len(self._index_closes) - 1
+        if cur_idx >= self.horizon:
+            orig_idx = cur_idx - self.horizon
+            if self._segments[orig_idx] == cur_seg:
+                self._realized_returns[orig_idx] = cur_close / self._index_closes[orig_idx] - 1.0
+        if "available_at" in bar:
+            if self._avail_ns_list is None:
+                if cur_idx == 0:
+                    self._avail_ns_list = []
+                else:
+                    self._sync_aci_buffers()
+                    return
+            self._avail_ns_list.append(int(parse_avail_ns(pd.Series([bar.get("available_at")]))[0]))
+        elif self._avail_ns_list is not None:
+            self._sync_aci_buffers()
 
     def warmup(self, market_rows, feature_rows):
         if len(market_rows) != len(feature_rows):
@@ -31,15 +79,18 @@ class ForecastEngine:
         if self.market_rows or self.bundle is not None:
             raise ValueError("Engine has already started")
         self.market_rows, self.feature_rows = list(market_rows), list(feature_rows)
+        if self.aci is not None and self.market_rows:
+            self._sync_aci_buffers()
 
     def step(self, bar, feature):
         if self.market_rows and bar["date"] <= self.market_rows[-1]["date"]:
             raise ValueError("Engine observations must have strictly increasing dates")
         self.market_rows.append(bar)
         self.feature_rows.append(feature)
+        if self.aci is not None:
+            self._append_aci_bar(bar)
         if not feature.get("eligible", False):
             return {"status": "ineligible", "date": bar["date"]}
-        market_df = None
         if self.bundle is None or len(self.market_rows) >= self.next_fit:
             market_df = pd.DataFrame(self.market_rows)
             try:
@@ -51,12 +102,14 @@ class ForecastEngine:
                 return {"status": "insufficient_history", "date": bar["date"]}
             self.next_fit = len(self.market_rows) + self.config.retrain_sessions
         if self.aci is not None:
-            if market_df is None:
-                market_df = pd.DataFrame(self.market_rows)
+            self._sync_aci_buffers()
             cur_idx = len(self.market_rows) - 1
-            avail_ns = parse_avail_ns(market_df["available_at"]) if "available_at" in market_df.columns else None
-            realized = matured_labels(market_df, self.horizon).to_numpy(dtype=float)
-            self.aci.update_matured(cur_idx, realized, self.horizon, avail_ns=avail_ns)
+            self.aci.update_matured(
+                cur_idx,
+                self._realized_returns,
+                self.horizon,
+                avail_ns=self._avail_ns_list,
+            )
         prediction = forecast(self.bundle, bar, feature, aci=self.aci)
         if self.aci is not None and "q10_return" in prediction and "q90_return" in prediction:
             self.aci.record_prediction(len(self.market_rows) - 1, prediction["q10_return"], prediction["q90_return"])

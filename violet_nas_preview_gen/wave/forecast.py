@@ -14,7 +14,7 @@ import pandas as pd
 
 from violet_nas_preview_gen.calibration import matured_label_mask, parse_avail_ns, validate_market_timeline
 from violet_nas_preview_gen.features import matured_labels
-from violet_nas_preview_gen.market import exchange_today, update_market
+from violet_nas_preview_gen.market import check_market_staleness, exchange_today, update_market
 from violet_nas_preview_gen.project import Project, digest, now, write_json
 from violet_nas_preview_gen.tradingview import session_calendar
 
@@ -634,6 +634,8 @@ def forecast_wave(
     validate_market_timeline(market, require_monotonic_avail=True, allow_nat_avail=False)
 
     effective_date = str(market["date"].iloc[-1])
+    if as_of == "latest" and market_override is None:
+        check_market_staleness(project, effective_date, allow_missing_snapshot=True)
     anchor_close = float(market["close"].iloc[-1])
     anchor_index_close = float(market["index_close"].iloc[-1])
     price_scale = anchor_close / anchor_index_close

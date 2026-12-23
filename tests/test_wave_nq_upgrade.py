@@ -1094,3 +1094,67 @@ def test_short_window_meta_fallback_monotonic_actions_and_breakdown_sign() -> No
     assert act_hi[0] == "act_long"
     assert act_lo_calm[0] == "abstain"
     assert act_lo_breach[0] == "hedge_downside_risk"
+
+
+def test_forecast_wave_rejects_stale_local_market_and_cli_default_uses_nq_calibrated(
+    tmp_path, monkeypatch
+) -> None:
+    import json
+    from violet_nas_preview_gen import cli
+    import violet_nas_preview_gen.wave.forecast as wf_mod
+
+    # 1) CLI default selected_config(None, ...) uses upgraded nq_enhanced / nq_calibrated
+    cfg_h1, src_h1 = cli.selected_config(None, 1, "2026-12-21")
+    cfg_h5, src_h5 = cli.selected_config(None, 5, "2026-12-21")
+    assert cfg_h1.group == "nq_enhanced" and cfg_h1.estimator == "nq_calibrated" and cfg_h1.window == "expanding"
+    assert cfg_h5.group == "nq_enhanced" and cfg_h5.estimator == "nq_calibrated" and cfg_h5.window == "rolling"
+    assert src_h1 == "default_nq_calibrated_configuration" and src_h5 == "default_nq_calibrated_configuration"
+
+    # 2) forecast_wave(as_of="latest") rejects stale local NQ1! bars when CME calendar has newer completed sessions
+    market = synthetic_ohlcv(320, seed=923)
+    # synthetic_ohlcv ends in 2023, which is years behind current completed CME sessions
+    proj = Project(tmp_path / "proj_stale_mkt")
+    snap_dir = proj.data / "snapshots" / "snap001"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    bars_path = snap_dir / "bars.parquet"
+    market.to_parquet(bars_path, index=False)
+    (snap_dir / "symbol.json").write_text(
+        json.dumps(
+            {
+                "timezone": "America/Chicago",
+                "session": "1700-1600",
+                "session_holidays": "",
+                "delay": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with proj.connect() as conn:
+        conn.execute(
+            "INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "snap001",
+                "CME_MINI:NQ1!",
+                "2023-05-01T00:00:00+00:00",
+                str(bars_path.relative_to(proj.root)),
+                wf_mod.digest(bars_path),
+                str(market["date"].iloc[0]),
+                str(market["date"].iloc[-1]),
+                len(market),
+            ),
+        )
+    cont_path = tmp_path / "continuous_stale.parquet"
+    market.to_parquet(cont_path, index=False)
+    monkeypatch.setattr(cli, "load_market", lambda _proj: cont_path)
+
+    with pytest.raises(ValueError, match="Market data are stale") as exc_info:
+        wf_mod.forecast_wave(
+            proj,
+            as_of="latest",
+            offline_context=True,
+            run_backtest=False,
+            training_sessions=60,
+            calibration_sessions=25,
+            holdout_sessions=20,
+        )
+    assert "sync_nq.sh" in str(exc_info.value)

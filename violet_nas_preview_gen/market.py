@@ -1,7 +1,7 @@
 """Immutable market snapshots, incremental updates, and contract-safe returns."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -20,6 +20,56 @@ from .tradingview import fetch, session_calendar
 def exchange_today():
     """Return current CME exchange calendar date (America/Chicago) in ISO format."""
     return datetime.now(ZoneInfo("America/Chicago")).date().isoformat()
+
+
+def check_market_staleness(project, effective_date: str, *, allow_missing_snapshot: bool = False) -> None:
+    """Reject stale local NQ1! bars on live ``as_of='latest'`` runs against the CME session calendar.
+
+    TradingView's anonymous public CME futures feed omits ``delay`` (``delay=None``)
+    and publishes daily EOD bars up to ~24 hours after the 16:00 CT close. When
+    ``delay`` is ``None``, we allow a 24-hour EOD publication window (and a 1-session
+    provider lag if a live sync completed within the last 2 hours) while strictly
+    blocking un-synced multi-day stale snapshots.
+    """
+    try:
+        source = project.latest_snapshot()
+    except ValueError as exc:
+        if allow_missing_snapshot and "No local snapshot" in str(exc):
+            return
+        raise
+    sym_path = source.parent / "symbol.json"
+    if not sym_path.is_file():
+        return
+    metadata = json.loads(sym_path.read_text(encoding="utf-8"))
+    current = datetime.now(timezone.utc)
+    calendar = session_calendar(metadata, current.date() - timedelta(days=14), current.date() + timedelta(days=1))
+    raw_delay = metadata.get("delay")
+    eod_grace = timedelta(hours=24) if raw_delay is None else timedelta(seconds=max(0, int(raw_delay)))
+    completed = sorted(str(day) for day, close in calendar.values() if close + eod_grace <= current)
+    if not completed:
+        return
+    expected = completed[-1]
+    if str(effective_date) >= expected:
+        return
+
+    # If the user just synced within the last 2 hours and provider EOD batch is 1 session behind, allow 1-session lag
+    man_path = source.parent / "manifest.json"
+    if len(completed) >= 2 and str(effective_date) >= completed[-2] and man_path.is_file():
+        try:
+            retrieved_raw = json.loads(man_path.read_text(encoding="utf-8")).get("retrieved_at")
+            if retrieved_raw:
+                retrieved_dt = datetime.fromisoformat(str(retrieved_raw))
+                if retrieved_dt.tzinfo is None:
+                    retrieved_dt = retrieved_dt.replace(tzinfo=timezone.utc)
+                if current - retrieved_dt <= timedelta(hours=2):
+                    return
+        except Exception:
+            pass
+
+    raise ValueError(
+        f"Market data are stale: last stored session {effective_date}, expected {expected}. "
+        f"Run './scripts/sync_nq.sh' (or pass '--sync')."
+    )
 
 
 def _snapshot_settlement_basis(snapshot_path):
@@ -349,6 +399,7 @@ def update_market(
     max_workers=3,
     on_progress=None,
     sync_context: bool = True,
+    retain_context_snapshots: int | None = 20,
 ):
     """Run the full NQ1! data pipeline: sync -> dated contracts -> continuous chain -> validate.
 
@@ -385,6 +436,7 @@ def update_market(
             end=end,
             refresh_peer_contracts=bool(refresh_contracts or full),
             settlement_as_close=settlement_as_close,
+            retain_snapshots=retain_context_snapshots,
         )
     return {
         "mode": "full" if full else "incremental",

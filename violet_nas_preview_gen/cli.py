@@ -13,7 +13,7 @@ import joblib
 import pandas as pd
 
 from .features import build_features_for_config, resolve_project_context_dir
-from .market import download_contracts, prepare_market, sync, update_market, validate_bars
+from .market import check_market_staleness, download_contracts, prepare_market, sync, update_market, validate_bars
 from .models import ModelConfig
 from .engine import default_start, scheduled_forecast
 from .project import Project, ROOT, code_digest, digest, now, write_json
@@ -36,7 +36,11 @@ def load_market(project):
 
 def selected_config(study, horizon, as_of, project=None):
     if study is None:
-        return ModelConfig(), "predefined_research_configuration"
+        window = "expanding" if int(horizon) == 1 else "rolling"
+        return (
+            ModelConfig(group="nq_enhanced", estimator="nq_calibrated", window=window),
+            "default_nq_calibrated_configuration",
+        )
     handle = open_study(project or Project(), study, require_selection=True)
     directory, protocol = handle.directory, handle.protocol
     if as_of < protocol["holdout_start"]:
@@ -75,14 +79,7 @@ def _predict_or_train(project, as_of, study=None, training_only=False, *, offlin
     if handle is not None:
         handle.validate_prediction_market(market)
     if as_of == "latest":
-        source = project.latest_snapshot()
-        metadata = json.loads((source.parent / "symbol.json").read_text())
-        current = datetime.now(timezone.utc)
-        calendar = session_calendar(metadata, current.date() - timedelta(days=14), current.date() + timedelta(days=1))
-        delay = timedelta(seconds=max(0, int(metadata.get("delay") or 0)))
-        completed = [str(day) for day, close in calendar.values() if close + delay <= current]
-        if completed and effective < max(completed):
-            raise ValueError(f"Data are stale: last stored session {effective}, expected {max(completed)}. Run sync, sync-contracts, prepare-data.")
+        check_market_staleness(project, str(effective), allow_missing_snapshot=False)
 
     chosen_configs = {h: selected_config(study, h, effective, project) for h in (1, 5)}
     uses_nq_context = any(cfg.group == "nq_enhanced" for cfg, _ in chosen_configs.values())
@@ -156,8 +153,9 @@ def _predict_or_train(project, as_of, study=None, training_only=False, *, offlin
     if payload["validation_status"] == "research_only_no_independent_forward_validation":
         lines += ["本版本仅完成历史研究，尚未通过新的独立前向验证；未通过开发期门槛时使用频率基线。", ""]
     for item in results:
+        tier = item.get("confidence_tier", "neutral")
         lines += [f"## 未来{item['horizon']}个交易日", "",
-                  f"上涨概率 {item['p_up']:.1%}，下跌概率 {item['p_down']:.1%}。",
+                  f"上涨概率 {item['p_up']:.1%}，下跌概率 {item['p_down']:.1%}（把握分级：`{tier}`）。",
                   f"80%价格区间 {item['q10_price']:.2f} 至 {item['q90_price']:.2f}，中位数 {item['q50_price']:.2f}。",
                   f"特征组 `{item['feature_group']}`，模型拟合日期 {item['fit_date']}。", ""]
     (directory / "report.md").write_text("\n".join(lines))
@@ -188,11 +186,13 @@ def parser():
     update.add_argument("--settlement-as-close", action="store_true", help="Request settlement closes instead of last-trade closes")
     update.add_argument("--workers", type=int, default=3, help="Concurrent contract downloads")
     update.add_argument("--skip-context", action="store_true", help="Skip external NQ option/macro/peer context sync")
+    update.add_argument("--keep-snapshots", type=int, default=20, help="Number of recent context snapshots to retain (0 disables pruning)")
     ctx_cmd = sub.add_parser("sync-context", help="Sync versioned external NQ option, macro, and roll-safe peer futures context snapshot")
     ctx_cmd.add_argument("--start", default="1999-01-01")
     ctx_cmd.add_argument("--end", default=None)
     ctx_cmd.add_argument("--full", action="store_true", help="Refresh dated peer quarterly contracts as well")
     ctx_cmd.add_argument("--settlement-as-close", action="store_true", help="Request settlement closes instead of last-trade closes")
+    ctx_cmd.add_argument("--keep-snapshots", type=int, default=20, help="Number of recent context snapshots to retain (0 disables pruning)")
     study = sub.add_parser("register-study", help="Freeze candidates, data version, and a 504-origin holdout")
     study.add_argument("--development-sessions", type=int, default=None)
     for name in ("backtest", "holdout", "report"):
@@ -252,6 +252,7 @@ def main():
                 settlement_as_close=args.settlement_as_close,
                 max_workers=args.workers,
                 sync_context=not args.skip_context,
+                retain_context_snapshots=args.keep_snapshots,
             )
         elif args.command == "sync-context":
             from .nq_context import sync_nq_context
@@ -262,6 +263,7 @@ def main():
                 end=args.end,
                 refresh_peer_contracts=args.full,
                 settlement_as_close=args.settlement_as_close,
+                retain_snapshots=args.keep_snapshots,
             )
         elif args.command == "register-study":
             result = {"study": str(create_study(project, load_market(project), args.development_sessions))}
