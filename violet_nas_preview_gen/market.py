@@ -348,6 +348,7 @@ def update_market(
     settlement_as_close=False,
     max_workers=3,
     on_progress=None,
+    sync_context: bool = True,
 ):
     """Run the full NQ1! data pipeline: sync -> dated contracts -> continuous chain -> validate.
 
@@ -374,6 +375,17 @@ def update_market(
     )
     continuous_path, continuous = prepare_market(project, snapshot)
     validation = validate_bars(bars)
+    context_sync = None
+    if sync_context:
+        from .nq_context import sync_nq_context
+
+        context_sync = sync_nq_context(
+            project,
+            start=start,
+            end=end,
+            refresh_peer_contracts=bool(refresh_contracts or full),
+            settlement_as_close=settlement_as_close,
+        )
     return {
         "mode": "full" if full else "incremental",
         "price_basis": source["price_basis"],
@@ -393,4 +405,5 @@ def update_market(
         "rolls": continuous["rolls"],
         "valid": validation["valid"],
         "warnings": validation["warnings"],
+        "context_sync": context_sync,
     }

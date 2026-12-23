@@ -37,8 +37,9 @@ def frame_digest(frame):
 
 def code_digest():
     result = hashlib.sha256()
-    for path in sorted((ROOT / "violet_nas_preview_gen").glob("*.py")):
-        result.update(path.name.encode())
+    pkg_root = ROOT / "violet_nas_preview_gen"
+    for path in sorted(pkg_root.rglob("*.py")):
+        result.update(path.relative_to(pkg_root).as_posix().encode("utf-8"))
         result.update(path.read_bytes())
     return result.hexdigest()
 

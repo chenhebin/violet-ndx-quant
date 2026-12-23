@@ -143,6 +143,13 @@ def test_update_market_and_cli_one_shot(tmp_path, monkeypatch, capsys):
         )
 
     monkeypatch.setattr(market, "fetch_retry", fake_fetch)
+    from violet_nas_preview_gen import nq_context as nq_context_mod
+
+    monkeypatch.setattr(
+        nq_context_mod,
+        "sync_nq_context",
+        lambda project=None, **kwargs: {"snapshot_id": "stub-ctx", "ok_count": 15, "failed": []},
+    )
 
     summary = market.update_market(
         project,
