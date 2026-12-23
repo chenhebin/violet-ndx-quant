@@ -16,7 +16,19 @@ import numpy as np
 import pandas as pd
 
 from .project import Project, digest, now, write_json
+from .providers import (
+    ContextDataProvider,
+    InstrumentSpec,
+    MarketDataProvider,
+    ProviderBundle,
+    SessionCalendarPort,
+    resolve_market_provider,
+    resolve_providers,
+    resolve_session_calendar,
+)
 from .tradingview import fetch, session_calendar
+
+CANONICAL_NQ_STORAGE_SLOT = "CME_MINI:NQ1!"
 
 
 def exchange_today():
@@ -24,7 +36,13 @@ def exchange_today():
     return datetime.now(ZoneInfo("America/Chicago")).date().isoformat()
 
 
-def check_market_staleness(project, effective_date: str, *, allow_missing_snapshot: bool = False) -> None:
+def check_market_staleness(
+    project,
+    effective_date: str,
+    *,
+    allow_missing_snapshot: bool = False,
+    calendar: SessionCalendarPort | None = None,
+) -> None:
     """Reject stale local NQ1! bars on live ``as_of='latest'`` runs against the CME session calendar.
 
     TradingView's anonymous public CME futures feed omits ``delay`` (``delay=None``)
@@ -44,10 +62,11 @@ def check_market_staleness(project, effective_date: str, *, allow_missing_snapsh
         return
     metadata = json.loads(sym_path.read_text(encoding="utf-8"))
     current = datetime.now(timezone.utc)
-    calendar = session_calendar(metadata, current.date() - timedelta(days=14), current.date() + timedelta(days=1))
+    cal_port = calendar or resolve_session_calendar(metadata)
+    sessions = cal_port.sessions(current.date() - timedelta(days=14), current.date() + timedelta(days=1))
     raw_delay = metadata.get("delay")
     eod_grace = timedelta(hours=24) if raw_delay is None else timedelta(seconds=max(0, int(raw_delay)))
-    completed = sorted(str(day) for day, close in calendar.values() if close + eod_grace <= current)
+    completed = sorted(str(day) for day, close in sessions.values() if close + eod_grace <= current)
     if not completed:
         return
     expected = completed[-1]
@@ -152,12 +171,26 @@ def merge_bars(previous, fresh):
     return merged.sort_values("date").reset_index(drop=True), revised
 
 
-def sync(project, start="1999-01-01", end=None, full=False, settlement_as_close=False):
+def sync(
+    project,
+    start="1999-01-01",
+    end=None,
+    full=False,
+    settlement_as_close=False,
+    *,
+    provider: str | ProviderBundle | MarketDataProvider | None = None,
+    provider_dir: Path | str | None = None,
+):
     end = end or exchange_today()
     settlement_as_close = bool(settlement_as_close)
+    mkt_provider = resolve_market_provider(provider, provider_dir=provider_dir)
+    nq_spec = InstrumentSpec("NQ")
     with project.lock("sync"):
         with project.connect() as connection:
-            row = connection.execute("SELECT path FROM snapshots WHERE symbol=? ORDER BY created_at DESC LIMIT 1", ("CME_MINI:NQ1!",)).fetchone()
+            row = connection.execute(
+                "SELECT path FROM snapshots WHERE symbol=? ORDER BY created_at DESC LIMIT 1",
+                (CANONICAL_NQ_STORAGE_SLOT,),
+            ).fetchone()
         previous = pd.DataFrame()
         previous_path = None
         if row:
@@ -176,14 +209,16 @@ def sync(project, start="1999-01-01", end=None, full=False, settlement_as_close=
             raise ValueError("Requested end precedes local overlap window. Use --full for a historical import.")
         identity = uuid.uuid4().hex
         directory = project.data / "snapshots" / identity
-        fresh, metadata, provenance = fetch_retry(
-            "CME_MINI:NQ1!",
+        fetched = mkt_provider.fetch_bars(
+            nq_spec,
             query_start,
             end,
             directory / "raw",
-            8000 if full or previous.empty else 100,
+            initial_bars=8000 if full or previous.empty else 100,
             settlement_as_close=settlement_as_close,
         )
+        fresh, metadata, provenance = fetched.bars, dict(fetched.metadata), dict(fetched.provenance)
+        directory.mkdir(parents=True, exist_ok=True)
         fresh.to_parquet(directory / "received.parquet", index=False)
         merged, revised = merge_bars(previous, fresh[fresh.complete].copy())
         removed = []
@@ -198,7 +233,10 @@ def sync(project, start="1999-01-01", end=None, full=False, settlement_as_close=
             raise ValueError(f"Source validation failed: {quality['errors']}")
         if merged.empty:
             raise ValueError("No complete daily bars available")
-        schedule = session_calendar(metadata, date.fromisoformat(merged.date.iloc[0]), date.fromisoformat(merged.date.iloc[-1]))
+        schedule = mkt_provider.calendar(metadata).sessions(
+            date.fromisoformat(merged.date.iloc[0]),
+            date.fromisoformat(merged.date.iloc[-1]),
+        )
         expected = {str(day) for day, _ in schedule.values()}
         provenance["calendar_gaps"] = sorted(expected - set(merged.date))
         path = directory / "bars.parquet"
@@ -207,7 +245,7 @@ def sync(project, start="1999-01-01", end=None, full=False, settlement_as_close=
         write_json(directory / "manifest.json", provenance)
         with project.connect() as connection:
             connection.execute("INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (
-                identity, "CME_MINI:NQ1!", now(), str(path.relative_to(project.root)), digest(path),
+                identity, CANONICAL_NQ_STORAGE_SLOT, now(), str(path.relative_to(project.root)), digest(path),
                 merged.date.iloc[0], merged.date.iloc[-1], len(merged),
             ))
         return provenance
@@ -218,23 +256,55 @@ def expiry_date(year, month):
     return first + timedelta(days=(4 - first.weekday()) % 7 + 14)
 
 
-def download_contracts(project, bars, refresh=False, settlement_as_close=False, max_workers=3, on_progress=None):
+def download_contracts(
+    project,
+    bars,
+    refresh=False,
+    settlement_as_close=False,
+    max_workers=3,
+    on_progress=None,
+    *,
+    provider: str | ProviderBundle | MarketDataProvider | None = None,
+    provider_dir: Path | str | None = None,
+):
     """Fetch dated contracts around their active quarters, retaining failures."""
     settlement_as_close = bool(settlement_as_close)
+    mkt_provider = resolve_market_provider(provider, provider_dir=provider_dir)
+    if not mkt_provider.supports_dated_contracts:
+        with project.lock("contracts"):
+            report = {
+                "created_at": now(),
+                "mode": "provider_continuous_direct",
+                "provider": mkt_provider.name,
+                "settlement_as_close": settlement_as_close,
+                "paths": [],
+                "failures": [],
+            }
+            write_json(project.data / "contracts" / "download-report.json", report)
+        return report
+
     max_workers = max(1, int(max_workers))
     begin, end = date.fromisoformat(bars.date.iloc[0]), date.fromisoformat(bars.date.iloc[-1])
-    tasks = []
+    tasks: list[tuple[InstrumentSpec, str, date, date]] = []
     for year in range(begin.year, end.year + 2):
         for month, code in [(3, "H"), (6, "M"), (9, "U"), (12, "Z")]:
             expiry = expiry_date(year, month)
             active_start = expiry - timedelta(days=200)
             if expiry >= begin and active_start <= end:
-                tasks.append((f"CME_MINI:NQ{code}{year}", max(begin - timedelta(days=7), active_start), min(end, expiry)))
+                spec = InstrumentSpec("NQ", contract_month=code, contract_year=year)
+                tasks.append(
+                    (
+                        spec,
+                        mkt_provider.resolve_symbol(spec),
+                        max(begin - timedelta(days=7), active_start),
+                        min(end, expiry),
+                    )
+                )
     failures, available = [], []
 
-    def download(task):
-        symbol, first, last = task
-        base = project.data / "contracts" / symbol.split(":")[1]
+    def download(task: tuple[InstrumentSpec, str, date, date]):
+        spec, symbol, first, last = task
+        base = project.data / "contracts" / spec.canonical_symbol
         pointer = base / "latest.json"
         if pointer.exists():
             cached = json.loads(pointer.read_text())
@@ -245,19 +315,21 @@ def download_contracts(project, bars, refresh=False, settlement_as_close=False, 
             if not refresh and cached["requested_end"] >= str(last) and cached_basis == settlement_as_close:
                 return path
         run = base / uuid.uuid4().hex
-        frame, metadata, provenance = fetch_retry(
-            symbol,
+        fetched = mkt_provider.fetch_bars(
+            spec,
             str(first),
             str(last),
             run / "raw",
-            500,
+            initial_bars=500,
             settlement_as_close=settlement_as_close,
         )
+        frame, metadata, provenance = fetched.bars, dict(fetched.metadata), dict(fetched.provenance)
         frame = frame[frame.complete].reset_index(drop=True)
         quality = validate_bars(frame)
         if not quality["valid"]:
             raise ValueError(str(quality["errors"]))
         path = run / "bars.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
         frame.to_parquet(path, index=False)
         write_json(run / "symbol.json", metadata)
         provenance.update({"path": str(path.relative_to(project.root)), "sha256": digest(path), "quality": quality})
@@ -267,7 +339,7 @@ def download_contracts(project, bars, refresh=False, settlement_as_close=False, 
 
     with project.lock("contracts"):
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            pending = {pool.submit(download, task): task[0] for task in tasks}
+            pending = {pool.submit(download, task): task[1] for task in tasks}
             for future in as_completed(pending):
                 symbol = pending[future]
                 try:
@@ -281,6 +353,8 @@ def download_contracts(project, bars, refresh=False, settlement_as_close=False, 
                     on_progress(progress)
         report = {
             "created_at": now(),
+            "mode": "dated_contracts",
+            "provider": mkt_provider.name,
             "settlement_as_close": settlement_as_close,
             "paths": [str(p.relative_to(project.root)) for p in sorted(available)],
             "failures": failures,
@@ -335,6 +409,95 @@ def continuous_from_contracts(bars, contracts):
     return pd.DataFrame(rows)
 
 
+def continuous_from_direct_bars(bars: pd.DataFrame, *, gap_threshold: float = 0.12) -> pd.DataFrame:
+    """Build canonical ``continuous.parquet`` from a provider supplying pre-stitched continuous bars.
+
+    Preserves explicit ``index_*`` / ``segment`` / ``contract`` columns when supplied by the
+    adapter's format converter; otherwise compounds daily close-to-close returns into a
+    research index rebased at ``100.0`` and starts a new ``segment`` across explicit
+    ``segment`` breaks or unvalidated price discontinuities exceeding ``gap_threshold``.
+    """
+    if bars.empty:
+        return bars.copy()
+    has_index_cols = all(c in bars.columns for c in ("index_open", "index_high", "index_low", "index_close"))
+    has_src_seg = "segment" in bars.columns
+    has_contract = "contract" in bars.columns
+
+    rows: list[dict] = []
+    level = 100.0
+    segment = 0
+    prev_close: float | None = None
+    prev_src_seg: object = None
+    prev_contract: object = None
+
+    for idx, bar in enumerate(bars.itertuples(index=False)):
+        item = bar._asdict()
+        cur_close = float(bar.close)
+        cur_contract = getattr(bar, "contract", None) if has_contract else str(getattr(bar, "symbol", "NQ"))
+        cur_src_seg = getattr(bar, "segment", 0) if has_src_seg else 0
+        is_roll = bool(
+            getattr(bar, "roll", False)
+            if "roll" in bars.columns
+            else (prev_contract is not None and cur_contract != prev_contract)
+        )
+        valid = bool(getattr(bar, "valid_contract", True)) if "valid_contract" in bars.columns else True
+
+        if idx == 0:
+            change = np.nan
+            level = float(getattr(bar, "index_close")) if has_index_cols else 100.0
+        elif not valid or (has_src_seg and cur_src_seg != prev_src_seg):
+            segment += 1
+            change = np.nan
+            level = float(getattr(bar, "index_close")) if has_index_cols else 100.0
+        else:
+            assert prev_close is not None
+            if has_index_cols:
+                prev_idx_c = float(rows[-1]["index_close"])
+                cur_idx_c = float(getattr(bar, "index_close"))
+                change = (cur_idx_c / prev_idx_c - 1.0) if prev_idx_c > 0 else np.nan
+                level = cur_idx_c
+            else:
+                raw_ret = cur_close / prev_close - 1.0
+                if not has_src_seg and abs(raw_ret) > gap_threshold and is_roll:
+                    segment += 1
+                    change = np.nan
+                    level = 100.0
+                else:
+                    change = raw_ret
+                    level *= 1.0 + change
+
+        if has_index_cols:
+            idx_o = float(getattr(bar, "index_open"))
+            idx_h = float(getattr(bar, "index_high"))
+            idx_l = float(getattr(bar, "index_low"))
+            idx_c = float(getattr(bar, "index_close"))
+        else:
+            scale = level / cur_close
+            idx_c = level
+            idx_o = float(bar.open) * scale
+            idx_h = float(bar.high) * scale
+            idx_l = float(bar.low) * scale
+
+        item.update(
+            {
+                "contract": cur_contract,
+                "roll": is_roll,
+                "segment": segment,
+                "valid_contract": valid,
+                "return": change,
+                "index_close": idx_c,
+                "index_open": idx_o,
+                "index_high": idx_h,
+                "index_low": idx_l,
+            }
+        )
+        rows.append(item)
+        prev_close = cur_close
+        prev_src_seg = cur_src_seg
+        prev_contract = cur_contract
+    return pd.DataFrame(rows)
+
+
 def prepare_market(project, snapshot=None):
     with project.lock("prepare"):
         return _prepare_market(project, snapshot)
@@ -347,6 +510,7 @@ def _prepare_market(project, snapshot=None):
     if not report_path.exists():
         raise ValueError("Dated contract data required. Run sync-contracts first.")
     report = json.loads(report_path.read_text())
+    direct_mode = report.get("mode") == "provider_continuous_direct"
     paths = [project.root / item for item in report["paths"]]
     contracts = []
     for contract_path in paths:
@@ -354,8 +518,13 @@ def _prepare_market(project, snapshot=None):
         if digest(contract_path) != manifest["sha256"]:
             raise ValueError("Contract snapshot checksum mismatch")
         contracts.append(pd.read_parquet(contract_path))
-    inputs = {"snapshot_sha256": digest(path), "builder_sha256": digest(Path(__file__)),
-              "contracts": [{"path": str(p.relative_to(project.root)), "sha256": digest(p)} for p in paths]}
+    inputs = {
+        "snapshot_sha256": digest(path),
+        "builder_sha256": digest(Path(__file__)),
+        "contracts": [{"path": str(p.relative_to(project.root)), "sha256": digest(p)} for p in paths],
+    }
+    if direct_mode:
+        inputs["mode"] = "provider_continuous_direct"
     version = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     directory = project.data / "derived" / version
     output = directory / "continuous.parquet"
@@ -366,7 +535,7 @@ def _prepare_market(project, snapshot=None):
         write_json(path.parent / "continuous-manifest.json", quality)
         return output, quality
     directory.mkdir(parents=True, exist_ok=True)
-    continuous = continuous_from_contracts(bars, contracts)
+    continuous = continuous_from_direct_bars(bars) if direct_mode else continuous_from_contracts(bars, contracts)
     temporary = output.with_suffix(".tmp.parquet")
     continuous.to_parquet(temporary, index=False)
     os.replace(temporary, output)
@@ -542,6 +711,9 @@ def update_market(
     sync_context: bool = True,
     retain_context_snapshots: int | None = 20,
     retain_market_snapshots: int | None = 90,
+    provider: str | ProviderBundle | MarketDataProvider | None = None,
+    context_provider: ContextDataProvider | None = None,
+    provider_dir: Path | str | None = None,
 ):
     """Run the full NQ1! data pipeline: sync -> dated contracts -> continuous chain -> validate.
 
@@ -555,7 +727,19 @@ def update_market(
         project = Project(project)
     end = end or exchange_today()
     settlement_as_close = bool(settlement_as_close)
-    source = sync(project, start=start, end=end, full=full, settlement_as_close=settlement_as_close)
+    bundle = resolve_providers(
+        provider,
+        context_provider=context_provider,
+        provider_dir=provider_dir,
+    )
+    source = sync(
+        project,
+        start=start,
+        end=end,
+        full=full,
+        settlement_as_close=settlement_as_close,
+        provider=bundle.market,
+    )
     snapshot = project.data / "snapshots" / source["id"] / "bars.parquet"
     bars = pd.read_parquet(snapshot)
     contracts = download_contracts(
@@ -565,6 +749,7 @@ def update_market(
         settlement_as_close=settlement_as_close,
         max_workers=max_workers,
         on_progress=on_progress,
+        provider=bundle.market,
     )
     continuous_path, continuous = prepare_market(project, snapshot)
     validation = validate_bars(bars)
@@ -579,6 +764,8 @@ def update_market(
             refresh_peer_contracts=bool(refresh_contracts or full),
             settlement_as_close=settlement_as_close,
             retain_snapshots=retain_context_snapshots,
+            provider=bundle.context,
+            market_provider=bundle.market,
         )
     return {
         "mode": "full" if full else "incremental",

@@ -17,7 +17,12 @@ from violet_nas_preview_gen.calibration import matured_label_mask, parse_avail_n
 from violet_nas_preview_gen.features import matured_labels
 from violet_nas_preview_gen.market import check_market_staleness, exchange_today, update_market
 from violet_nas_preview_gen.project import Project, digest, now, write_json
-from violet_nas_preview_gen.tradingview import session_calendar
+from violet_nas_preview_gen.providers import (
+    ContextDataProvider,
+    MarketDataProvider,
+    ProviderBundle,
+    resolve_session_calendar,
+)
 
 from .backtest import (
     ARM_LABELS_ZH,
@@ -102,19 +107,25 @@ def _clean_float(value: Any) -> float | None:
 
 
 def _future_trading_dates(project: Project, effective_date: str, count: int = 25) -> tuple[list[str], str]:
-    """Resolve future CME trading dates from archived symbol.json calendar, with bdate fallback."""
+    """Resolve future CME trading dates via ``SessionCalendarPort`` (metadata or CME rule calendar)."""
     eff = dt_date.fromisoformat(effective_date)
+    metadata: dict[str, Any] | None = None
+    source_tag = "cme_rule_calendar"
     try:
         snapshot = project.latest_snapshot()
         sym_path = snapshot.parent / "symbol.json"
         if sym_path.exists():
             metadata = json.loads(sym_path.read_text(encoding="utf-8"))
-            # Guard delay=None returned by TradingView EOD
-            _ = int(metadata.get("delay") or 0)
-            cal = session_calendar(metadata, eff, eff + timedelta(days=count * 2 + 20))
-            sessions = sorted(day.isoformat() for day, _ in cal.values() if day > eff)
-            if len(sessions) >= count:
-                return sessions[:count], "cme_provider_calendar"
+            if isinstance(metadata, dict) and metadata.get("timezone") and metadata.get("session"):
+                source_tag = "cme_provider_calendar"
+    except Exception:
+        metadata = None
+    try:
+        cal_port = resolve_session_calendar(metadata)
+        cal = cal_port.sessions(eff, eff + timedelta(days=count * 2 + 20))
+        sessions = sorted(day.isoformat() for day, _ in cal.values() if day > eff)
+        if len(sessions) >= count:
+            return sessions[:count], source_tag
     except Exception:
         pass
     fallback = pd.bdate_range(eff, periods=count + 1)[1:].strftime("%Y-%m-%d").tolist()
@@ -695,11 +706,20 @@ def forecast_wave(
     holdout_sessions: int = HOLDOUT_SESSIONS,
     context_dir: Path | str | None = None,
     retain_forecasts: int | None = 60,
+    provider: str | ProviderBundle | MarketDataProvider | None = None,
+    context_provider: ContextDataProvider | None = None,
+    provider_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Generate 1-day, 1-week (5d), and 1-month (21d) Elliott Wave forecasts, report, and HTML/SVG chart."""
     sync_info: dict[str, Any] | None = None
     if sync_first and market_override is None:
-        sync_info = update_market(project, sync_context=not offline_context)
+        sync_info = update_market(
+            project,
+            sync_context=not offline_context,
+            provider=provider,
+            context_provider=context_provider,
+            provider_dir=provider_dir,
+        )
 
     if market_override is not None:
         full_market = market_override.reset_index(drop=True)

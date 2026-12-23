@@ -41,6 +41,18 @@ import pandas as pd
 
 from .calibration import NAT_NS, parse_avail_ns, parse_session_dates_ns, validate_market_timeline
 from .project import ROOT, digest, now, write_json
+from .providers import (
+    CONTEXT_SPECS_BY_STORAGE_FILE,
+    DOMAIN_CONTEXT_SPECS,
+    BarFrameConverter,
+    ContextDataProvider,
+    InstrumentSpec,
+    MarketDataProvider,
+    ProviderBundle,
+    TradingViewMarketAdapter,
+    resolve_context_provider,
+    resolve_market_provider,
+)
 
 DEFAULT_CONTEXT_DIR: Path = ROOT / "data" / "context"
 _LEGACY_CACHE_DIR: Path = ROOT / ".cache" / "nq_research_context"
@@ -217,10 +229,14 @@ def _candidate_dirs(context_dir: Path | str | None) -> list[Path]:
 
 
 def _resolve_file(filename: str, context_dir: Path | str | None = None) -> Path | None:
+    """Resolve a context series file, honoring both legacy filenames and vendor-neutral domain aliases."""
+    spec = CONTEXT_SPECS_BY_STORAGE_FILE.get(filename)
+    names = spec.candidate_filenames if spec is not None else (filename,)
     for directory in _candidate_dirs(context_dir):
-        candidate = directory / filename
-        if candidate.is_file():
-            return candidate
+        for cand_name in names:
+            candidate = directory / cand_name
+            if candidate.is_file():
+                return candidate
     return None
 
 
@@ -244,9 +260,9 @@ def _validate_market_dates(
 
 
 def _read_csv_series(path: Path, preferred_value_cols: tuple[str, ...]) -> pd.DataFrame | None:
-    """Read a causal (``_dt``, ``_val``[, ``_avail_ns``]) DataFrame from a CBOE or FRED CSV."""
+    """Read a causal (``_dt``, ``_val``[, ``_avail_ns``]) DataFrame from a CSV or Parquet series file."""
     try:
-        raw = pd.read_csv(path)
+        raw = pd.read_parquet(path) if path.suffix.lower() == ".parquet" else pd.read_csv(path)
     except Exception:
         return None
     if raw.empty or len(raw.columns) < 2:
@@ -297,14 +313,25 @@ def _read_csv_series(path: Path, preferred_value_cols: tuple[str, ...]) -> pd.Da
     return frame
 
 
+_DEFAULT_BAR_CONVERTER = BarFrameConverter()
+
+
 def _read_tv_parquet(path: Path) -> pd.DataFrame | None:
-    """Read a TradingView daily parquet, excluding incomplete intraday bars."""
+    """Read a daily OHLCV/close Parquet or CSV table, normalizing vendor CSVs via ``BarFrameConverter``."""
     try:
-        raw = pd.read_parquet(path)
+        if path.suffix.lower() == ".parquet":
+            raw = pd.read_parquet(path)
+        else:
+            raw = _DEFAULT_BAR_CONVERTER.convert(path, symbol=path.stem.upper())
     except Exception:
         return None
-    if raw.empty or "date" not in raw.columns or ("index_close" not in raw.columns and "close" not in raw.columns):
+    if raw.empty:
         return None
+    if "date" not in raw.columns or ("index_close" not in raw.columns and "close" not in raw.columns):
+        try:
+            raw = _DEFAULT_BAR_CONVERTER.convert(raw, symbol=path.stem.upper())
+        except Exception:
+            return None
     if "complete" in raw.columns:
         raw = raw.loc[raw["complete"].fillna(False).astype(bool)]
     if raw.empty:
@@ -1143,8 +1170,9 @@ def prune_context_snapshots(
     return pruned
 
 
-def _fetch_tv_with_incremental_cache(
-    symbol: str,
+def _fetch_market_with_incremental_cache(
+    market_provider: MarketDataProvider,
+    spec: InstrumentSpec,
     start: str,
     end_date: str,
     raw_dir: Path,
@@ -1153,9 +1181,8 @@ def _fetch_tv_with_incremental_cache(
     full_refresh: bool = False,
     settlement_as_close: bool = False,
 ) -> pd.DataFrame:
-    """Incrementally fetch recent TradingView daily bars and merge onto verified history."""
-    from .market import fetch_retry
-
+    """Incrementally fetch recent daily bars through an injected ``MarketDataProvider`` and merge."""
+    symbol = market_provider.resolve_symbol(spec)
     use_incremental = (
         not full_refresh
         and previous_bars is not None
@@ -1175,14 +1202,15 @@ def _fetch_tv_with_incremental_cache(
         else:
             use_incremental = False
 
-    fresh, _metadata, _prov = fetch_retry(
-        symbol,
+    fetched = market_provider.fetch_bars(
+        spec,
         query_start,
         end_date,
         raw_dir,
-        initial_bars,
+        initial_bars=initial_bars,
         settlement_as_close=settlement_as_close,
     )
+    fresh = fetched.bars
     if fresh.empty:
         raise ValueError(f"Empty bars returned for {symbol}")
     if "complete" in fresh.columns:
@@ -1198,6 +1226,29 @@ def _fetch_tv_with_incremental_cache(
     else:
         merged = fresh_complete
     return merged.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
+
+
+def _fetch_tv_with_incremental_cache(
+    symbol: str,
+    start: str,
+    end_date: str,
+    raw_dir: Path,
+    *,
+    previous_bars: pd.DataFrame | None = None,
+    full_refresh: bool = False,
+    settlement_as_close: bool = False,
+) -> pd.DataFrame:
+    """Backward-compatible wrapper delegating to ``TradingViewMarketAdapter``."""
+    return _fetch_market_with_incremental_cache(
+        TradingViewMarketAdapter(),
+        InstrumentSpec(symbol),
+        start,
+        end_date,
+        raw_dir,
+        previous_bars=previous_bars,
+        full_refresh=full_refresh,
+        settlement_as_close=settlement_as_close,
+    )
 
 
 def _apply_unvalidated_gap_protection(
@@ -1305,10 +1356,14 @@ def _sync_peer_continuous(
     *,
     refresh_contracts: bool = False,
     settlement_as_close: bool = False,
+    market_provider: MarketDataProvider | None = None,
 ) -> pd.DataFrame:
     """Build a roll-safe continuous price chain for a peer index future (ES/YM/RTY)."""
-    from .market import continuous_from_contracts, expiry_date, fetch_retry, validate_bars
+    from .market import continuous_from_contracts, expiry_date, validate_bars
 
+    mkt_provider = market_provider or TradingViewMarketAdapter()
+    main_spec = InstrumentSpec(peer_key if not main_symbol or ":" not in main_symbol else peer_key)
+    resolved_main = main_symbol or mkt_provider.resolve_symbol(main_spec)
     settlement_as_close = bool(settlement_as_close)
     main_raw_dir = snap_raw_dir / peer_key.lower()
     main_cache_base = contract_cache_dir / f"_{peer_key}_main"
@@ -1328,8 +1383,9 @@ def _sync_peer_continuous(
         except Exception:
             prev_main_bars = None
 
-    main_bars = _fetch_tv_with_incremental_cache(
-        main_symbol,
+    main_bars = _fetch_market_with_incremental_cache(
+        mkt_provider,
+        InstrumentSpec(peer_key) if peer_key in ("ES", "YM", "RTY") else InstrumentSpec(resolved_main),
         start,
         end_date,
         main_raw_dir,
@@ -1339,7 +1395,7 @@ def _sync_peer_continuous(
     )
     quality = validate_bars(main_bars)
     if not quality["valid"]:
-        raise ValueError(f"Invalid main bars for {main_symbol}: {quality['errors']}")
+        raise ValueError(f"Invalid main bars for {resolved_main}: {quality['errors']}")
 
     try:
         main_cache_base.mkdir(parents=True, exist_ok=True)
@@ -1362,20 +1418,21 @@ def _sync_peer_continuous(
 
     begin = date.fromisoformat(str(main_bars["date"].iloc[0]))
     end_dt = date.fromisoformat(str(main_bars["date"].iloc[-1]))
-    tasks: list[tuple[str, str, date, date]] = []
+    tasks: list[tuple[str, InstrumentSpec, str, date, date]] = []
     for year in range(begin.year, end_dt.year + 2):
         for month, code in ((3, "H"), (6, "M"), (9, "U"), (12, "Z")):
             expiry = expiry_date(year, month)
             active_start = expiry - timedelta(days=200)
             if expiry >= begin and active_start <= end_dt:
                 contract_id = f"{peer_key}{code}{year}"
-                symbol = f"{contract_prefix}{code}{year}"
+                c_spec = InstrumentSpec(peer_key, contract_month=code, contract_year=year)
+                symbol = f"{contract_prefix}{code}{year}" if contract_prefix else mkt_provider.resolve_symbol(c_spec)
                 first = max(begin - timedelta(days=7), active_start)
                 last = min(end_dt, expiry)
-                tasks.append((contract_id, symbol, first, last))
+                tasks.append((contract_id, c_spec, symbol, first, last))
 
-    def _fetch_or_load_contract(task: tuple[str, str, date, date]) -> tuple[str, pd.DataFrame]:
-        contract_id, symbol, first, last = task
+    def _fetch_or_load_contract(task: tuple[str, InstrumentSpec, str, date, date]) -> tuple[str, pd.DataFrame]:
+        contract_id, c_spec, symbol, first, last = task
         base = contract_cache_dir / contract_id
         pointer = base / "latest.json"
         if pointer.exists() and not refresh_contracts:
@@ -1398,14 +1455,27 @@ def _sync_peer_continuous(
                 pass
 
         run_dir = base / uuid.uuid4().hex
-        frame, metadata, provenance = fetch_retry(
-            symbol,
-            str(first),
-            str(last),
-            run_dir / "raw",
-            500,
-            settlement_as_close=settlement_as_close,
-        )
+        if contract_prefix and market_provider is None:
+            from .market import fetch_retry
+
+            frame, metadata, provenance = fetch_retry(
+                symbol,
+                str(first),
+                str(last),
+                run_dir / "raw",
+                500,
+                settlement_as_close=settlement_as_close,
+            )
+        else:
+            fetched = mkt_provider.fetch_bars(
+                c_spec,
+                str(first),
+                str(last),
+                run_dir / "raw",
+                initial_bars=500,
+                settlement_as_close=settlement_as_close,
+            )
+            frame, metadata, provenance = fetched.bars, fetched.metadata, fetched.provenance
         if "complete" in frame.columns:
             frame = frame.loc[frame["complete"].fillna(False).astype(bool)].copy()
         frame = frame.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
@@ -1469,6 +1539,9 @@ def sync_nq_context(
     settlement_as_close: bool = False,
     use_peer_contracts: bool = True,
     retain_snapshots: int | None = 20,
+    provider: str | ProviderBundle | ContextDataProvider | None = None,
+    market_provider: MarketDataProvider | None = None,
+    provider_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Versioned, immutable network refresh of CBOE CSVs, FRED HY OAS, and TradingView parquets.
 
@@ -1478,12 +1551,20 @@ def sync_nq_context(
     Single-source download failures carry forward previously valid files (and
     seed from legacy ``.cache`` on first migration) without corrupting ``latest``.
     """
-    from .market import exchange_today, fetch_retry
+    from .market import exchange_today
 
     end_date = end or exchange_today()
     run_id = uuid.uuid4().hex
     synced_at = now()
     settlement_as_close = bool(settlement_as_close)
+    mkt_prov = market_provider or (
+        resolve_market_provider(provider if isinstance(provider, (str, ProviderBundle)) else None, provider_dir=provider_dir)
+    )
+    ctx_provider = resolve_context_provider(
+        provider,
+        market_provider=mkt_prov,
+        provider_dir=provider_dir,
+    )
 
     versioned = context_dir is None
     lock_cm = (
@@ -1540,7 +1621,6 @@ def sync_nq_context(
         results: dict[str, dict[str, Any]] = {}
         carried_forward_sources: list[str] = []
         seeded_from_legacy_cache: list[str] = []
-        headers = {"User-Agent": "violet-nas-preview-gen/1.0"}
 
         def _try_carry_forward(filename: str, dest: Path) -> str | None:
             for src_dir, kind in fallback_dirs:
@@ -1556,97 +1636,82 @@ def sync_nq_context(
                 return kind
             return None
 
-        for filename, url in {**CBOE_URLS, **FRED_URLS}.items():
+        for spec in DOMAIN_CONTEXT_SPECS:
+            filename = spec.storage_filename
             dest = snap_dir / filename
-            tmp_probe = snap_dir / f".{filename}.{uuid.uuid4().hex}.probe"
+            is_parquet = filename.endswith(".parquet")
+            tmp_suffix = ".probe.parquet" if is_parquet else ".probe"
+            tmp_probe = snap_dir / f".{filename}.{uuid.uuid4().hex}{tmp_suffix}"
             try:
-                req = Request(url, headers=headers)
-                with urlopen(req, timeout=timeout) as resp:
-                    data = resp.read()
-                if not data:
-                    raise ValueError(f"Empty response from {url}")
-                _atomic_write_bytes(tmp_probe, data)
-                if not _is_valid_context_file(filename, tmp_probe):
-                    raise ValueError(f"Invalid or unparseable CSV payload from {url}")
-                os.replace(tmp_probe, dest)
-                results[filename] = {
-                    "ok": True,
-                    "path": str(dest),
-                    "bytes": len(data),
-                    "sha256": digest(dest),
-                }
-            except Exception as exc:
-                if tmp_probe.exists():
-                    tmp_probe.unlink(missing_ok=True)
-                fallback_kind = _try_carry_forward(filename, dest)
-                entry: dict[str, Any] = {"ok": False, "url": url, "error": str(exc)}
-                if fallback_kind is not None:
-                    entry["fallback"] = fallback_kind
-                    entry["path"] = str(dest)
-                    entry["sha256"] = digest(dest)
-                results[filename] = entry
-
-        for filename, symbol in TV_SYMBOLS.items():
-            dest = snap_dir / filename
-            tmp_probe = snap_dir / f".{filename}.{uuid.uuid4().hex}.probe.parquet"
-            try:
-                if use_peer_contracts and filename in _PEER_CONTINUOUS_SPECS:
-                    peer_key, main_sym, contract_prefix = _PEER_CONTINUOUS_SPECS[filename]
-                    bars = _sync_peer_continuous(
-                        peer_key,
-                        main_sym,
-                        contract_prefix,
-                        start,
-                        end_date,
-                        raw_root,
-                        contract_cache_dir,
-                        refresh_contracts=refresh_peer_contracts,
-                        settlement_as_close=settlement_as_close,
-                    )
+                prev_bars = (
+                    _read_tv_parquet(prev_tv_dir / filename)
+                    if (is_parquet and prev_tv_dir is not None and (prev_tv_dir / filename).is_file())
+                    else None
+                )
+                fetched = ctx_provider.fetch_series(
+                    spec,
+                    start,
+                    end_date,
+                    raw_root,
+                    previous_bars=prev_bars,
+                    full_refresh=refresh_peer_contracts,
+                    use_peer_contracts=use_peer_contracts,
+                    contract_cache_dir=contract_cache_dir,
+                    settlement_as_close=settlement_as_close,
+                    timeout=timeout,
+                )
+                if not is_parquet:
+                    data = fetched.raw_bytes
+                    if not data:
+                        raise ValueError(f"Empty CSV payload for {spec.key}")
+                    _atomic_write_bytes(tmp_probe, data)
+                    if not _is_valid_context_file(filename, tmp_probe):
+                        raise ValueError(f"Invalid or unparseable CSV payload for {spec.key}")
+                    os.replace(tmp_probe, dest)
+                    results[filename] = {
+                        "ok": True,
+                        "provider": ctx_provider.name,
+                        "path": str(dest),
+                        "bytes": len(data),
+                        "sha256": digest(dest),
+                        **fetched.provenance,
+                    }
                 else:
-                    prev_tv_bars = (
-                        _read_tv_parquet(prev_tv_dir / filename)
-                        if prev_tv_dir is not None and (prev_tv_dir / filename).is_file()
-                        else None
-                    )
-                    bars = _fetch_tv_with_incremental_cache(
-                        symbol,
-                        start,
-                        end_date,
-                        raw_root / dest.stem,
-                        previous_bars=prev_tv_bars,
-                        full_refresh=refresh_peer_contracts,
-                        settlement_as_close=settlement_as_close,
-                    )
-                if bars.empty:
-                    raise ValueError(f"Empty bars returned for {symbol}")
-                _atomic_write_parquet(tmp_probe, bars)
-                if not _is_valid_context_file(filename, tmp_probe):
-                    raise ValueError(f"No complete valid bars returned for {symbol}")
-                os.replace(tmp_probe, dest)
-                valid_bars = _read_tv_parquet(dest)
-                assert valid_bars is not None
-                results[filename] = {
-                    "ok": True,
-                    "symbol": symbol,
-                    "path": str(dest),
-                    "rows": int(len(valid_bars)),
-                    "first_date": str(valid_bars["date"].iloc[0]),
-                    "last_date": str(valid_bars["date"].iloc[-1]),
-                    "sha256": digest(dest),
-                }
+                    bars = fetched.bars
+                    if bars is None or bars.empty:
+                        raise ValueError(f"Empty bars returned for {spec.key}")
+                    _atomic_write_parquet(tmp_probe, bars)
+                    if not _is_valid_context_file(filename, tmp_probe):
+                        raise ValueError(f"No complete valid bars returned for {spec.key}")
+                    os.replace(tmp_probe, dest)
+                    valid_bars = _read_tv_parquet(dest)
+                    assert valid_bars is not None
+                    results[filename] = {
+                        "ok": True,
+                        "provider": ctx_provider.name,
+                        "symbol": fetched.provenance.get("symbol", spec.peer_instrument or spec.key),
+                        "path": str(dest),
+                        "rows": int(len(valid_bars)),
+                        "first_date": str(valid_bars["date"].iloc[0]),
+                        "last_date": str(valid_bars["date"].iloc[-1]),
+                        "sha256": digest(dest),
+                    }
             except Exception as exc:
                 if tmp_probe.exists():
                     tmp_probe.unlink(missing_ok=True)
                 fallback_kind = _try_carry_forward(filename, dest)
-                entry = {"ok": False, "symbol": symbol, "error": str(exc)}
+                entry: dict[str, Any] = {"ok": False, "provider": ctx_provider.name, "error": str(exc)}
+                if not is_parquet and filename in {**CBOE_URLS, **FRED_URLS}:
+                    entry["url"] = {**CBOE_URLS, **FRED_URLS}[filename]
+                elif is_parquet and filename in TV_SYMBOLS:
+                    entry["symbol"] = TV_SYMBOLS[filename]
                 if fallback_kind is not None:
                     entry["fallback"] = fallback_kind
                     entry["path"] = str(dest)
                     entry["sha256"] = digest(dest)
                 results[filename] = entry
 
-        all_context_filenames = (*CBOE_URLS.keys(), *FRED_URLS.keys(), *TV_SYMBOLS.keys())
+        all_context_filenames = tuple(spec.storage_filename for spec in DOMAIN_CONTEXT_SPECS)
         files_meta: dict[str, dict[str, Any]] = {}
         for filename in all_context_filenames:
             fpath = snap_dir / filename
@@ -1666,6 +1731,7 @@ def sync_nq_context(
 
         manifest: dict[str, Any] = {
             "snapshot_id": run_id,
+            "provider": ctx_provider.name,
             "context_dir": str(base_dir),
             "snapshot_dir": str(snap_dir),
             "synced_at": synced_at,

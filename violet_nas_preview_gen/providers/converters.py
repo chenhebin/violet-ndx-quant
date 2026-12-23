@@ -1,0 +1,386 @@
+"""Universal data format converters normalizing arbitrary vendor schemas into canonical tables.
+
+External data vendors export widely varying column names, date formats, missing-value
+sentinels (such as FRED's ``"."``), and timestamp granularity. ``BarFrameConverter``
+and ``SeriesFrameConverter`` isolate all format translation behind clean value-in /
+canonical-DataFrame-out modules so downstream storage and models never change when
+switching data providers.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+import io
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import pandas as pd
+
+from .calendar import RuleBasedCmeCalendar
+from .ports import SessionCalendarPort
+
+
+def _load_tabular_input(source: pd.DataFrame | Path | str | bytes) -> pd.DataFrame:
+    if isinstance(source, pd.DataFrame):
+        return source.copy()
+    if isinstance(source, bytes):
+        # Auto-detect JSON vs CSV bytes
+        stripped = source.lstrip()
+        if stripped.startswith((b"{", b"[")):
+            try:
+                return pd.read_json(io.BytesIO(source))
+            except ValueError:
+                return pd.read_json(io.BytesIO(source), lines=True)
+        return pd.read_csv(io.BytesIO(source))
+    path = Path(source)
+    suffix = path.suffix.lower()
+    if suffix == ".parquet":
+        return pd.read_parquet(path)
+    if suffix in {".json", ".jsonl"}:
+        try:
+            return pd.read_json(path, lines=(suffix == ".jsonl"))
+        except ValueError:
+            return pd.read_json(path, lines=True)
+    return pd.read_csv(path)
+
+
+def _match_column(
+    columns: list[str],
+    candidates: tuple[str, ...],
+    *,
+    explicit: str | None = None,
+) -> str | None:
+    if explicit is not None:
+        if explicit in columns:
+            return explicit
+        upper_map = {str(c).strip().upper(): c for c in columns}
+        if explicit.strip().upper() in upper_map:
+            return upper_map[explicit.strip().upper()]
+        raise ValueError(f"Configured column {explicit!r} not found in {columns}")
+    norm_map = {str(c).strip().upper().replace(" ", "_").replace("-", "_"): c for c in columns}
+    for cand in candidates:
+        key = cand.strip().upper().replace(" ", "_").replace("-", "_")
+        if key in norm_map:
+            return norm_map[key]
+    return None
+
+
+def _normalize_iso_dates(series: pd.Series) -> pd.Series:
+    """Convert string dates or epoch seconds/milliseconds into ISO ``YYYY-MM-DD`` strings."""
+    if pd.api.types.is_numeric_dtype(series):
+        vals = pd.to_numeric(series, errors="coerce")
+        unit = "ms" if float(vals.dropna().abs().median() or 0.0) > 1e11 else "s"
+        dt = pd.to_datetime(vals, unit=unit, utc=True, errors="coerce")
+        return dt.dt.strftime("%Y-%m-%d")
+    parsed = pd.to_datetime(series, errors="coerce", utc=False)
+    if parsed.isna().all():
+        parsed = pd.to_datetime(series, errors="coerce", utc=True)
+    if getattr(parsed.dt, "tz", None) is not None:
+        parsed = parsed.dt.tz_convert("UTC")
+    return parsed.dt.strftime("%Y-%m-%d")
+
+
+@dataclass(frozen=True)
+class BarColumnMapping:
+    """Declarative column and unit mapping for third-party OHLCV bar feeds."""
+
+    date: str | None = None
+    open: str | None = None
+    high: str | None = None
+    low: str | None = None
+    close: str | None = None
+    volume: str | None = None
+    available_at: str | None = None
+    session_end: str | None = None
+    timestamp: str | None = None
+    complete: str | None = None
+    symbol: str | None = None
+    price_multiplier: float = 1.0
+    default_delay_seconds: int = 0
+    row_transform: Callable[[pd.DataFrame], pd.DataFrame] | None = None
+
+
+class BarFrameConverter:
+    """Convert arbitrary vendor OHLCV data into the canonical ``bars.parquet`` schema.
+
+    Canonical output columns:
+    ``date, symbol, timestamp, session_end, available_at, retrieved_at, open, high, low, close, volume, complete``
+    (plus any optional pre-computed ``contract, roll, segment, valid_contract, return, index_*`` columns).
+    """
+
+    _DATE_CANDIDATES = ("DATE", "TRADING_DATE", "SESSION_DATE", "DATETIME", "TIME", "TIMESTAMP", "TS_EVENT")
+    _OPEN_CANDIDATES = ("OPEN", "O", "FIRST", "OPEN_PRICE")
+    _HIGH_CANDIDATES = ("HIGH", "H", "MAX", "HIGH_PRICE")
+    _LOW_CANDIDATES = ("LOW", "L", "MIN", "LOW_PRICE")
+    _CLOSE_CANDIDATES = ("CLOSE", "SETTLE", "SETTLEMENT", "LAST", "ADJ_CLOSE", "C", "CLOSE_PRICE", "PRICE", "VALUE")
+    _VOL_CANDIDATES = ("VOLUME", "VOL", "V", "TOTAL_VOLUME", "QTY")
+    _AVAIL_CANDIDATES = ("AVAILABLE_AT", "PUBLISHED_AT", "AS_OF_TS")
+    _SESSION_END_CANDIDATES = ("SESSION_END", "CLOSE_TIME")
+    _TS_CANDIDATES = ("TIMESTAMP", "OPEN_TIMESTAMP", "EPOCH")
+    _COMPLETE_CANDIDATES = ("COMPLETE", "IS_COMPLETE", "FINAL")
+    _SYMBOL_CANDIDATES = ("SYMBOL", "TICKER", "INSTRUMENT")
+
+    def __init__(
+        self,
+        mapping: BarColumnMapping | None = None,
+        *,
+        calendar: SessionCalendarPort | None = None,
+    ) -> None:
+        self.mapping = mapping or BarColumnMapping()
+        self.calendar = calendar or RuleBasedCmeCalendar()
+
+    def convert(
+        self,
+        source: pd.DataFrame | Path | str | bytes,
+        *,
+        symbol: str = "NQ",
+        start: str | None = None,
+        end: str | None = None,
+        calendar: SessionCalendarPort | None = None,
+        retrieved_at: str | None = None,
+    ) -> pd.DataFrame:
+        raw = _load_tabular_input(source)
+        if self.mapping.row_transform is not None:
+            raw = self.mapping.row_transform(raw)
+        if raw.empty:
+            raise ValueError(f"Empty OHLCV input for {symbol}")
+
+        cols = list(raw.columns)
+        m = self.mapping
+        date_col = _match_column(cols, self._DATE_CANDIDATES, explicit=m.date)
+        if date_col is None:
+            date_col = cols[0]
+        avail_col = _match_column(cols, self._AVAIL_CANDIDATES, explicit=m.available_at)
+        sess_end_col = _match_column(cols, self._SESSION_END_CANDIDATES, explicit=m.session_end)
+        ts_col = _match_column(cols, self._TS_CANDIDATES, explicit=m.timestamp)
+        if ts_col == date_col and not pd.api.types.is_numeric_dtype(raw[date_col]):
+            ts_col = None
+        comp_col = _match_column(cols, self._COMPLETE_CANDIDATES, explicit=m.complete)
+        sym_col = _match_column(cols, self._SYMBOL_CANDIDATES, explicit=m.symbol)
+
+        close_col = _match_column(cols, self._CLOSE_CANDIDATES, explicit=m.close)
+        if close_col is None:
+            meta_cols = {c for c in (date_col, avail_col, sess_end_col, ts_col, comp_col, sym_col) if c is not None}
+            non_meta = [c for c in cols if c not in meta_cols]
+            if len(non_meta) == 1:
+                close_col = non_meta[0]
+            else:
+                raise ValueError(f"Cannot identify close/price column for {symbol} in {cols}")
+        open_col = _match_column(cols, self._OPEN_CANDIDATES, explicit=m.open) or close_col
+        high_col = _match_column(cols, self._HIGH_CANDIDATES, explicit=m.high) or close_col
+        low_col = _match_column(cols, self._LOW_CANDIDATES, explicit=m.low) or close_col
+        vol_col = _match_column(cols, self._VOL_CANDIDATES, explicit=m.volume)
+
+        iso_dates = _normalize_iso_dates(raw[date_col])
+        mult = float(m.price_multiplier)
+        c_vals = pd.to_numeric(raw[close_col], errors="coerce").astype("float64") * mult
+        o_vals = pd.to_numeric(raw[open_col], errors="coerce").astype("float64") * mult
+        h_vals = pd.to_numeric(raw[high_col], errors="coerce").astype("float64") * mult
+        l_vals = pd.to_numeric(raw[low_col], errors="coerce").astype("float64") * mult
+        # Clamp single-price series (like yields or spot indices lacking OHLC) so OHLC bounds remain valid
+        hi_fixed = np.maximum.reduce([o_vals.to_numpy(), h_vals.to_numpy(), l_vals.to_numpy(), c_vals.to_numpy()])
+        lo_fixed = np.minimum.reduce([o_vals.to_numpy(), h_vals.to_numpy(), l_vals.to_numpy(), c_vals.to_numpy()])
+
+        if vol_col is not None:
+            v_vals = pd.to_numeric(raw[vol_col], errors="coerce").astype("float64")
+        else:
+            v_vals = pd.Series(0.0, index=raw.index, dtype="float64")
+
+        work = pd.DataFrame(
+            {
+                "date": iso_dates,
+                "symbol": raw[sym_col].astype(str) if sym_col is not None else str(symbol),
+                "open": o_vals,
+                "high": hi_fixed,
+                "low": lo_fixed,
+                "close": c_vals,
+                "volume": v_vals,
+            },
+            index=raw.index,
+        )
+        valid_mask = work["date"].notna() & np.isfinite(work[["open", "high", "low", "close"]].to_numpy(dtype=float)).all(axis=1)
+        work = work.loc[valid_mask].copy()
+        if start is not None:
+            work = work.loc[work["date"] >= str(start)].copy()
+        if end is not None:
+            work = work.loc[work["date"] <= str(end)].copy()
+        if work.empty:
+            raise ValueError(f"No valid {symbol} bars in requested window [{start}, {end}]")
+
+        cal = calendar or self.calendar
+        first_d = date.fromisoformat(str(work["date"].min())) - timedelta(days=5)
+        last_d = date.fromisoformat(str(work["date"].max())) + timedelta(days=5)
+        cal_sessions = cal.sessions(first_d, last_d)
+        day_to_sched: dict[str, tuple[int, datetime]] = {
+            d.isoformat(): (stamp, close_utc) for stamp, (d, close_utc) in cal_sessions.items()
+        }
+
+        delay = timedelta(seconds=max(0, int(m.default_delay_seconds)))
+        now_utc = datetime.now(timezone.utc)
+        retrieved_iso = retrieved_at or now_utc.isoformat()
+
+        stamps: list[int] = []
+        sess_ends: list[str] = []
+        avails: list[str] = []
+        for idx, day_str in zip(work.index, work["date"]):
+            if day_str in day_to_sched:
+                st, cl_utc = day_to_sched[day_str]
+            else:
+                d_obj = date.fromisoformat(str(day_str))
+                cl_utc = datetime(d_obj.year, d_obj.month, d_obj.day, 22, 0, tzinfo=timezone.utc)
+                st = int((cl_utc - timedelta(hours=23)).timestamp())
+            if ts_col is not None and pd.notna(raw.loc[idx, ts_col]):
+                st_val = int(float(raw.loc[idx, ts_col]))
+                if st_val > 10**11:
+                    st_val //= 1000
+                st = st_val
+            if sess_end_col is not None and pd.notna(raw.loc[idx, sess_end_col]):
+                se_str = pd.Timestamp(raw.loc[idx, sess_end_col]).tz_convert("UTC").isoformat() if pd.Timestamp(raw.loc[idx, sess_end_col]).tzinfo else f"{raw.loc[idx, sess_end_col]}"
+            else:
+                se_str = cl_utc.isoformat()
+            if avail_col is not None and pd.notna(raw.loc[idx, avail_col]):
+                av_ts = pd.Timestamp(raw.loc[idx, avail_col])
+                if av_ts.tzinfo is None:
+                    av_ts = av_ts.tz_localize("UTC")
+                else:
+                    av_ts = av_ts.tz_convert("UTC")
+                av_str = av_ts.isoformat()
+            else:
+                av_str = (cl_utc + delay).isoformat()
+            stamps.append(st)
+            sess_ends.append(se_str)
+            avails.append(av_str)
+
+        work["timestamp"] = stamps
+        work["session_end"] = sess_ends
+        work["available_at"] = avails
+        work["retrieved_at"] = retrieved_iso
+        if comp_col is not None:
+            work["complete"] = raw.loc[work.index, comp_col].fillna(False).astype(bool)
+        else:
+            avail_parsed = pd.to_datetime(work["available_at"], utc=True, errors="coerce")
+            work["complete"] = avail_parsed.le(pd.Timestamp(retrieved_iso))
+
+        optional_passthrough = (
+            "contract",
+            "roll",
+            "segment",
+            "valid_contract",
+            "return",
+            "index_close",
+            "index_open",
+            "index_high",
+            "index_low",
+        )
+        for opt_col in optional_passthrough:
+            if opt_col in raw.columns:
+                work[opt_col] = raw.loc[work.index, opt_col]
+
+        canonical_order = [
+            "date",
+            "symbol",
+            "timestamp",
+            "session_end",
+            "available_at",
+            "retrieved_at",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "complete",
+            *[c for c in optional_passthrough if c in work.columns],
+        ]
+        out = (
+            work[canonical_order]
+            .sort_values("date", kind="mergesort")
+            .drop_duplicates("date", keep="last")
+            .reset_index(drop=True)
+        )
+        return out
+
+
+@dataclass(frozen=True)
+class SeriesColumnMapping:
+    """Declarative column mapping for third-party macro/volatility/credit daily series."""
+
+    date: str | None = None
+    value: str | None = None
+    available_at: str | None = None
+    value_multiplier: float = 1.0
+    row_transform: Callable[[pd.DataFrame], pd.DataFrame] | None = None
+
+
+class SeriesFrameConverter:
+    """Convert arbitrary vendor macro/yield/option CSV/Parquet/JSON/DataFrame into canonical CSV/DataFrame."""
+
+    _DATE_CANDIDATES = ("DATE", "OBSERVATION_DATE", "TRADING_DATE", "DATETIME", "TIME")
+    _AVAIL_CANDIDATES = ("AVAILABLE_AT", "PUBLISHED_AT", "RELEASE_TS")
+
+    def __init__(self, mapping: SeriesColumnMapping | None = None) -> None:
+        self.mapping = mapping or SeriesColumnMapping()
+
+    def convert(
+        self,
+        source: pd.DataFrame | Path | str | bytes,
+        *,
+        value_columns: tuple[str, ...] = ("CLOSE", "VALUE"),
+        start: str | None = None,
+        end: str | None = None,
+        output_value_name: str = "CLOSE",
+    ) -> pd.DataFrame:
+        raw = _load_tabular_input(source)
+        if self.mapping.row_transform is not None:
+            raw = self.mapping.row_transform(raw)
+        if raw.empty or len(raw.columns) < 2:
+            raise ValueError("Macro series input must have at least date and value columns")
+
+        cols = list(raw.columns)
+        m = self.mapping
+        date_col = _match_column(cols, self._DATE_CANDIDATES, explicit=m.date) or cols[0]
+        avail_col = _match_column(cols, self._AVAIL_CANDIDATES, explicit=m.available_at)
+        val_col = _match_column(cols, value_columns, explicit=m.value)
+        if val_col is None:
+            non_meta = [c for c in cols if c not in {date_col, avail_col}]
+            if not non_meta:
+                raise ValueError(f"Cannot identify value column in {cols}")
+            val_col = non_meta[-1]
+
+        iso_dates = _normalize_iso_dates(raw[date_col])
+        vals = pd.to_numeric(raw[val_col], errors="coerce").astype("float64") * float(m.value_multiplier)
+        out = pd.DataFrame({"DATE": iso_dates, output_value_name: vals}, index=raw.index)
+        if avail_col is not None:
+            av_raw = pd.to_datetime(raw[avail_col], utc=True, errors="coerce")
+            out["AVAILABLE_AT"] = av_raw.dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            out = out.loc[out["AVAILABLE_AT"].notna()]
+
+        out = out.dropna(subset=["DATE", output_value_name])
+        if start is not None:
+            out = out.loc[out["DATE"] >= str(start)]
+        if end is not None:
+            out = out.loc[out["DATE"] <= str(end)]
+        if out.empty:
+            raise ValueError("Macro series contains no valid numeric observations")
+
+        dedup_cols = ["DATE", "AVAILABLE_AT"] if "AVAILABLE_AT" in out.columns else ["DATE"]
+        return out.sort_values(dedup_cols, kind="mergesort").drop_duplicates(dedup_cols, keep="last").reset_index(drop=True)
+
+    def to_csv_bytes(
+        self,
+        source: pd.DataFrame | Path | str | bytes,
+        *,
+        value_columns: tuple[str, ...] = ("CLOSE", "VALUE"),
+        start: str | None = None,
+        end: str | None = None,
+        output_value_name: str = "CLOSE",
+    ) -> bytes:
+        df = self.convert(
+            source,
+            value_columns=value_columns,
+            start=start,
+            end=end,
+            output_value_name=output_value_name,
+        )
+        return df.to_csv(index=False).encode("utf-8")

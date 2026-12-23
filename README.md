@@ -33,7 +33,18 @@
 
 # 核心量化引擎（ForecastEngine 1d/5d 默认已升级为 nq_enhanced / nq_calibrated）实盘预测
 .venv/bin/violet-nas predict --as-of latest --sync
+
+# 切换外部数据源（端口-适配器 / 依赖注入 IoC）：直接从任意本地 CSV/Parquet 文件夹导入并预测
+./scripts/wave_forecast.sh --sync --provider local --provider-dir /path/to/vendor_csv_folder --open
 ```
+
+### 数据源分层与依赖注入（Ports & Adapters / IoC）扩展说明
+
+系统采用四层解耦设计（`violet_nas_preview_gen/providers/`）：
+1. **抽象端口（`providers/ports.py`）**：`MarketDataProvider`、`ContextDataProvider`、`SessionCalendarPort` 纯领域协议，不绑定任何供应商。
+2. **通用数据格式转换器（`providers/converters.py`）**：`BarFrameConverter` 与 `SeriesFrameConverter` 自动把第三方 CSV/Parquet/JSON/DataFrame（任意列名大小写、斜杠日期、缺失值或无时间戳日线）转换为标准落盘契约，并由纯规则 `RuleBasedCmeCalendar` 自动补齐 CME 收盘时间戳。
+3. **可插拔适配器（`providers/adapters.py`）**：内置默认 `TradingViewMarketAdapter` + `PublicMacroContextAdapter`、零配置的本地目录适配器 `LocalDirectoryMarketAdapter` / `LocalDirectoryContextAdapter`，以及十行代码即可接入盈透 IBKR / Databento / Polygon / Wind SDK 的函数式适配器 `CallbackMarketAdapter` / `CallbackContextAdapter`。
+4. **注册表控制反转（`providers/registry.py`）**：通过 `DEFAULT_PROVIDER_REGISTRY.register("my_vendor", factory)` 注册新数据源后，业务入库与下游量化/波浪模型代码**零修改**即可通过 `--provider my_vendor` 或 `update_market(project, provider=...)` 运行。
 
 > **防呆与跨年保障**：
 > - **未同步拦截**：不带 `--sync` 运行时，系统会同时对照 CME 交易所日历校验本地 `NQ1!` 是否落后于最近已完结交易日，并校验 8 大核心外部源新鲜度，绝不拿过期旧数据静默出报告。

@@ -57,9 +57,16 @@ def predict_or_train(
     *,
     sync_first=False,
     offline_context=False,
+    provider=None,
+    provider_dir=None,
 ):
     if sync_first:
-        update_market(project, sync_context=not offline_context)
+        update_market(
+            project,
+            sync_context=not offline_context,
+            provider=provider,
+            provider_dir=provider_dir,
+        )
     with project.lock("forecast"):
         return _predict_or_train(project, as_of, study, training_only, offline_context=offline_context)
 
@@ -167,15 +174,30 @@ def parser():
     command = argparse.ArgumentParser(description="纳指100期货因果预测研究")
     command.add_argument("--root", type=Path, default=ROOT, help="Project-local data/artifact root")
     sub = command.add_subparsers(dest="command", required=True)
+    def _add_provider_flags(target) -> None:
+        target.add_argument(
+            "--provider",
+            default=None,
+            help="Registered data provider adapter (e.g. 'tradingview' default, 'local' for CSV/Parquet directory)",
+        )
+        target.add_argument(
+            "--provider-dir",
+            type=Path,
+            default=None,
+            help="Local directory containing vendor CSV/Parquet files when using --provider local",
+        )
+
     download = sub.add_parser("sync", help="Fetch or incrementally update NQ1 daily data")
     download.add_argument("--start", default="1999-01-01")
     download.add_argument("--end", default=None)
     download.add_argument("--full", action="store_true")
     download.add_argument("--settlement-as-close", action="store_true", help="Request settlement closes instead of last-trade closes")
+    _add_provider_flags(download)
     contracts = sub.add_parser("sync-contracts", help="Fetch actual dated contracts for rollover verification")
     contracts.add_argument("--refresh", action="store_true")
     contracts.add_argument("--settlement-as-close", action="store_true", help="Request settlement closes instead of last-trade closes")
     contracts.add_argument("--workers", type=int, default=3, help="Concurrent contract downloads")
+    _add_provider_flags(contracts)
     sub.add_parser("prepare-data", help="Build a contract-verified continuous return chain")
     sub.add_parser("validate-data", help="Inspect local data quality and contract coverage")
     update = sub.add_parser("update-data", help="One-shot pipeline: sync NQ1!, update dated contracts, build continuous chain, validate, and sync NQ context")
@@ -188,12 +210,14 @@ def parser():
     update.add_argument("--skip-context", action="store_true", help="Skip external NQ option/macro/peer context sync")
     update.add_argument("--keep-snapshots", type=int, default=20, help="Number of recent context snapshots to retain (0 disables pruning)")
     update.add_argument("--keep-market-snapshots", type=int, default=90, help="Number of recent NQ market/derived snapshots to retain (0 disables pruning)")
+    _add_provider_flags(update)
     ctx_cmd = sub.add_parser("sync-context", help="Sync versioned external NQ option, macro, and roll-safe peer futures context snapshot")
     ctx_cmd.add_argument("--start", default="1999-01-01")
     ctx_cmd.add_argument("--end", default=None)
     ctx_cmd.add_argument("--full", action="store_true", help="Refresh dated peer quarterly contracts as well")
     ctx_cmd.add_argument("--settlement-as-close", action="store_true", help="Request settlement closes instead of last-trade closes")
     ctx_cmd.add_argument("--keep-snapshots", type=int, default=20, help="Number of recent context snapshots to retain (0 disables pruning)")
+    _add_provider_flags(ctx_cmd)
     study = sub.add_parser("register-study", help="Freeze candidates, data version, and a 504-origin holdout")
     study.add_argument("--development-sessions", type=int, default=None)
     for name in ("backtest", "holdout", "report"):
@@ -205,12 +229,14 @@ def parser():
         entry.add_argument("--study", type=Path)
         entry.add_argument("--sync", action="store_true", help="Sync latest market and context data before running")
         entry.add_argument("--offline-context", action="store_true", help="Degrade explicitly to pure-NQ mode without external context")
+        _add_provider_flags(entry)
     wf = sub.add_parser("wave-forecast", help="Run 1-day, 1-week (5d), and 1-month (21d) Elliott Wave forecast and HTML chart")
     wf.add_argument("--as-of", default="latest", help="Analysis cutoff date YYYY-MM-DD or latest")
     wf.add_argument("--sync", action="store_true", help="Sync latest TradingView NQ1! and external context data before forecasting")
     wf.add_argument("--offline-context", action="store_true", help="Degrade explicitly to pure-NQ wave mode without external context")
     wf.add_argument("--skip-backtest", action="store_true", help="Skip 27-year historical accuracy verification")
     wf.add_argument("--keep-forecasts", type=int, default=60, help="Number of recent wave-forecasts folders to retain (0 disables pruning)")
+    _add_provider_flags(wf)
     wf.add_argument("--open", dest="open_chart", action="store_true", help="Open generated interactive chart.html in browser")
     wf.add_argument("--json", dest="as_json", action="store_true", help="Print JSON payload instead of Chinese summary")
     wb = sub.add_parser("wave-backtest", help="Run 27-year strictly causal walk-forward accuracy test for 1d, 1w, and 1m")
@@ -226,7 +252,15 @@ def main():
     try:
         if args.command == "sync":
             end = args.end or datetime.now(ZoneInfo("America/Chicago")).date().isoformat()
-            result = sync(project, args.start, end, args.full, settlement_as_close=args.settlement_as_close)
+            result = sync(
+                project,
+                args.start,
+                end,
+                args.full,
+                settlement_as_close=args.settlement_as_close,
+                provider=args.provider,
+                provider_dir=args.provider_dir,
+            )
         elif args.command == "sync-contracts":
             result = download_contracts(
                 project,
@@ -234,6 +268,8 @@ def main():
                 args.refresh,
                 settlement_as_close=args.settlement_as_close,
                 max_workers=args.workers,
+                provider=args.provider,
+                provider_dir=args.provider_dir,
             )
         elif args.command == "prepare-data":
             path, quality = prepare_market(project)
@@ -256,6 +292,8 @@ def main():
                 sync_context=not args.skip_context,
                 retain_context_snapshots=args.keep_snapshots,
                 retain_market_snapshots=args.keep_market_snapshots,
+                provider=args.provider,
+                provider_dir=args.provider_dir,
             )
         elif args.command == "sync-context":
             from .nq_context import sync_nq_context
@@ -267,6 +305,8 @@ def main():
                 refresh_peer_contracts=args.full,
                 settlement_as_close=args.settlement_as_close,
                 retain_snapshots=args.keep_snapshots,
+                provider=args.provider,
+                provider_dir=args.provider_dir,
             )
         elif args.command == "register-study":
             result = {"study": str(create_study(project, load_market(project), args.development_sessions))}
@@ -293,6 +333,8 @@ def main():
                 offline_context=args.offline_context,
                 run_backtest=not args.skip_backtest,
                 retain_forecasts=args.keep_forecasts,
+                provider=args.provider,
+                provider_dir=args.provider_dir,
             )
             if args.open_chart and result.get("chart_path"):
                 webbrowser.open(Path(result["chart_path"]).resolve().as_uri())
@@ -329,6 +371,8 @@ def main():
                 args.command == "train",
                 sync_first=args.sync,
                 offline_context=args.offline_context,
+                provider=args.provider,
+                provider_dir=args.provider_dir,
             )
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
     except (ValueError, RuntimeError, OSError) as error:
