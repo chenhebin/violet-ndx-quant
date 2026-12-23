@@ -30,16 +30,47 @@ def _radar_badge(stage: int) -> str:
     return "🟢 安全正常"
 
 
-def _selective_action_zh(action: str | None) -> str:
-    mapping = {
-        "act_long": "高把握出手（偏多）",
-        "act_short": "高把握出手（偏空）",
-        "hedge_downside_risk": "建议观望 / 防暴跌对冲",
-        "abstain": "建议观望（把握一般）",
-    }
+def _selective_action_zh(
+    action: str | None,
+    *,
+    meta_rank_tier: str | None = None,
+    p_up: float | None = None,
+) -> str:
     if not action:
         return "常规参考"
-    return mapping.get(action, action)
+    is_strong = meta_rank_tier == "top30" or (
+        p_up is not None and math.isfinite(p_up) and abs(p_up - 0.5) >= 0.08
+    )
+    if action == "act_long":
+        return "★★★ 强信号出手（偏多）" if is_strong else "★★☆ 精选试多（轻仓偏多）"
+    if action == "act_short":
+        return "★★★ 强信号出手（偏空）" if is_strong else "★★☆ 精选试空（轻仓防守）"
+    if action == "hedge_downside_risk":
+        return "⚠️ 建议观望 / 防暴跌对冲"
+    if action == "abstain":
+        return "★☆☆ 建议观望（把握一般）"
+    return action
+
+
+def _conviction_detail_zh(item: dict[str, Any]) -> str | None:
+    """Format human-intuitive directional win-probability + historical conviction tier."""
+    p_up = item.get("p_up")
+    p_down = item.get("p_down")
+    rank = item.get("meta_rank_tier")
+    rank_map = {
+        "top30": "历史前30%强信号档",
+        "top50": "历史前50%精选档",
+        "bottom50": "历史后50%观望档",
+    }
+    rank_zh = rank_map.get(str(rank or ""), "")
+    if p_up is None or not math.isfinite(p_up):
+        return rank_zh or None
+    if p_up >= 0.5:
+        base = f"看涨 {_fmt_pct(p_up)}"
+    else:
+        pd_val = p_down if (p_down is not None and math.isfinite(p_down)) else (1.0 - p_up)
+        base = f"看跌 {_fmt_pct(pd_val)}"
+    return f"{base}（{rank_zh}）" if rank_zh else base
 
 
 def _channel_position_plain(pos: float | None, direction: int) -> str:
@@ -93,19 +124,28 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
         pb = playbooks.get(h_str, {})
         short_lbl = {"1": "未来1天", "5": "未来1周", "21": "未来1月"}[h_str]
         rng = f"{_fmt_price(item['q10_price'])}～{_fmt_price(item['q90_price'])}"
-        act_zh = _selective_action_zh(item.get("selective_action"))
-        meta_c = item.get("meta_confidence")
+        act_zh = _selective_action_zh(
+            item.get("selective_action"),
+            meta_rank_tier=item.get("meta_rank_tier"),
+            p_up=item.get("p_up"),
+        )
+        conv_zh = _conviction_detail_zh(item)
         breach_p = item.get("p_downside_breach")
         stop_p = item.get("barrier_stop_price")
         adv_parts: list[str] = [f"今日出手建议：{act_zh}"]
-        if meta_c is not None and math.isfinite(meta_c):
-            adv_parts[-1] += f"（把握度 {_fmt_pct(meta_c)}）"
+        if conv_zh:
+            adv_parts[-1] += f" · {conv_zh}"
         if breach_p is not None and math.isfinite(breach_p):
             stop_txt = f" / 破位轨 {_fmt_price(stop_p)}" if (stop_p is not None and math.isfinite(stop_p)) else ""
             adv_parts.append(f"路径破位警报率：{_fmt_pct(breach_p)}{stop_txt}")
+        div_note = pb.get("divergence_note") or item.get("divergence_note")
         lines += [
             f"【{short_lbl}｜变盘窗 {row['date']}（{row['tag']}）｜八成区间 {rng}】",
             f"  📌 {' ｜ '.join(adv_parts)}",
+        ]
+        if div_note:
+            lines.append(f"  ⚡ 量价与数浪分歧：{div_note}")
+        lines += [
             f"  当前：{pb.get('current_phase_short', '')}",
             f"  ✅ 正常（{pb.get('plan_a_title', '剧本A')}）：{row['normal_if']}",
             f"  🔄 切B（不成立切换）：{row['switch_if']}",
@@ -163,16 +203,23 @@ def render_markdown(payload: dict[str, Any]) -> str:
             pb = playbooks.get(h_str, {})
             lbl = {"1": "未来 1 天", "5": "未来 1 周", "21": "未来 1 个月"}[h_str]
             rng = f"{_fmt_price(item['q10_price'])}～{_fmt_price(item['q90_price'])}"
-            act_zh = _selective_action_zh(item.get("selective_action"))
-            meta_c = item.get("meta_confidence")
+            act_zh = _selective_action_zh(
+                item.get("selective_action"),
+                meta_rank_tier=item.get("meta_rank_tier"),
+                p_up=item.get("p_up"),
+            )
+            conv_zh = _conviction_detail_zh(item)
             breach_p = item.get("p_downside_breach")
             stop_p = item.get("barrier_stop_price")
+            div_note = pb.get("divergence_note") or item.get("divergence_note")
             adv_cell_parts: list[str] = [f"**{act_zh}**"]
-            if meta_c is not None and math.isfinite(meta_c):
-                adv_cell_parts.append(f"把握度：`{_fmt_pct(meta_c)}`")
+            if conv_zh:
+                adv_cell_parts.append(f"概率与排位：`{conv_zh}`")
             if breach_p is not None and math.isfinite(breach_p):
                 stop_txt = f"（轨 `{_fmt_price(stop_p)}`）" if (stop_p is not None and math.isfinite(stop_p)) else ""
                 adv_cell_parts.append(f"路径破位警报率：`{_fmt_pct(breach_p)}`{stop_txt}")
+            if div_note:
+                adv_cell_parts.append(f"⚡ **分歧提醒**：{div_note}")
             lines.append(
                 f"| **{lbl}**<br>`{row['date']}`<br>（{row['tag']}） | "
                 f"{pb.get('current_phase_short', '')}<br>区间：`{rng}` | "
@@ -582,13 +629,26 @@ def render_html_chart(
         bt = item.get("backtest")
         ho_txt = f"近2年闭卷实测猜对率 {_fmt_pct(bt['holdout_accuracy'])}" if bt and bt.get("holdout_accuracy") is not None else "历史回测未启用"
         accent = "#22c55e" if (item["p_up"] or 0.5) >= 0.53 else ("#ef4444" if (item["p_up"] or 0.5) <= 0.47 else "#f59e0b")
-        act_zh = _selective_action_zh(item.get("selective_action"))
+        act_zh = _selective_action_zh(
+            item.get("selective_action"),
+            meta_rank_tier=item.get("meta_rank_tier"),
+            p_up=item.get("p_up"),
+        )
+        conv_zh = _conviction_detail_zh(item)
         breach_p = item.get("p_downside_breach")
         stop_p = item.get("barrier_stop_price")
+        div_note = item.get("divergence_note")
         extra_rows = f'<div class="card-row">今日出手建议：<b>{html.escape(act_zh)}</b></div>'
+        if conv_zh:
+            extra_rows += f'<div class="card-row">信号排位：<b>{html.escape(conv_zh)}</b></div>'
         if breach_p is not None and math.isfinite(breach_p):
             stop_txt = f"（轨 {_fmt_price(stop_p)}）" if (stop_p is not None and math.isfinite(stop_p)) else ""
             extra_rows += f'<div class="card-row">路径破位警报率：<b>{_fmt_pct(breach_p)}</b>{html.escape(stop_txt)}</div>'
+        if div_note:
+            extra_rows += (
+                f'<div class="card-row" style="color:#fcd34d;margin-top:4px">'
+                f'⚡ <b>量价与数浪分歧：</b>{html.escape(div_note)}</div>'
+            )
         return (
             f'<div class="card" style="border-top:3px solid {accent}">'
             f'<div class="card-title">{html.escape(title)} · 到 {html.escape(item["target_date"])}</div>'
@@ -621,11 +681,17 @@ def render_html_chart(
     )
 
     checklist = payload.get("turning_point_checklist") or []
+    def _chk_div_html(row_item: dict[str, Any]) -> str:
+        dn = row_item.get("divergence_note")
+        if not dn:
+            return ""
+        return f'<div style="color:#fcd34d;margin-top:4px;font-size:12px">⚡ <b>分歧提醒：</b>{html.escape(str(dn))}</div>'
+
     chk_rows_html = "".join(
         f"<tr>"
         f"<td class='mono'>{html.escape(r['date'])}</td>"
         f"<td style='white-space:nowrap'><div style='margin-bottom:3px;font-weight:600'>{html.escape(r['scope'])}</div><span class='pill'>{html.escape(r['tag'])}</span></td>"
-        f"<td class='ok'>{html.escape(r['normal_if'])}</td>"
+        f"<td class='ok'>{html.escape(r['normal_if'])}{_chk_div_html(r)}</td>"
         f"<td class='sw'>{html.escape(r['switch_if'])}</td>"
         f"</tr>"
         for r in checklist

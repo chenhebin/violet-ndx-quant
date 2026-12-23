@@ -1158,3 +1158,170 @@ def test_forecast_wave_rejects_stale_local_market_and_cli_default_uses_nq_calibr
             holdout_sessions=20,
         )
     assert "sync_nq.sh" in str(exc_info.value)
+
+
+def test_quant_wave_divergence_callout_and_intuitive_conviction_rendering() -> None:
+    """When ML selective action is bullish while Elliott Wave Plan A is bearish, render explicit divergence & star rank."""
+    from violet_nas_preview_gen.wave.forecast import _build_strategy_playbooks
+    from violet_nas_preview_gen.wave.render import render_html_chart, render_markdown, render_terminal_summary
+
+    def _mk_horizon(h: int, action: str, p_up: float, rank_tier: str, deg: str) -> dict:
+        return {
+            "horizon": h,
+            "label": f"未来 {h} 天",
+            "target_date": "2026-12-30",
+            "anchor_degree": deg,
+            "anchor_degree_zh": deg,
+            "model_arm": "nq_pure_wave",
+            "model_arm_zh": "纳指纯量价+波浪校准版",
+            "signal_zh": "稍微偏涨（把握不大）",
+            "signal_tier": "moderate",
+            "p_up": p_up,
+            "p_down": 1.0 - p_up,
+            "frequency_p_up": 0.50,
+            "meta_confidence": 0.39,
+            "meta_q50": 0.36,
+            "meta_q70": 0.42,
+            "meta_rank_tier": rank_tier,
+            "confidence_tier": "medium",
+            "selective_action": action,
+            "p_downside_breach": 0.14,
+            "barrier_stop_return": -0.05,
+            "barrier_stop_price": 26370.0,
+            "q10_price": 26420.0,
+            "q50_price": 28100.0,
+            "q90_price": 29520.0,
+            "q10_return": -0.05,
+            "q50_return": 0.008,
+            "q90_return": 0.058,
+            "invalidation_raw_price": 31945.0,
+            "invalidation_reason": "测试红线",
+            "target_zone_raw": [26670.0, 27560.0],
+            "projected_path": {
+                "primary": [{"offset": 0, "date": "2026-12-22", "price": 27882.25}],
+                "alternate": [{"offset": 0, "date": "2026-12-22", "price": 27882.25}],
+            },
+            "historical_analogs": {"n_days": 10, "distinct_episodes": 5, "low_sample": True},
+            "backtest": None,
+            "honesty_note": "测试说明",
+            "fit_date": "2026-12-22",
+            "latest_label_date": "2026-12-22",
+        }
+
+    def _mk_deg(deg: str, phase: str, direction: int) -> dict:
+        return {
+            "degree": deg,
+            "degree_zh": deg,
+            "timeframe": "1W" if deg == "weekly_primary" else "1D",
+            "log_scale": deg == "weekly_primary",
+            "live_direction": direction,
+            "live_extreme_date": "2026-12-22",
+            "live_extreme_raw_price": 27882.25,
+            "live_pullback_atr": 0.5,
+            "primary": {
+                "phase": phase,
+                "phase_zh": "第 4 浪（中段休整）",
+                "pattern": "impulse",
+                "pattern_zh": "五浪",
+                "direction": direction,
+                "active_leg_direction": -direction,
+                "invalidation_raw_price": 31945.0 if direction < 0 else 25800.0,
+                "target_zone_raw": [26670.0, 27560.0],
+                "channel": {"direction": direction, "channel_position": -0.15, "now_target_raw": 27000.0},
+                "extension_alert": {"active": False, "stage": 0, "stage_zh": "安全", "volume_status_zh": "正常"},
+                "upcoming_time_windows": [],
+                "pivots": [],
+            },
+            "alternate": None,
+        }
+
+    horizons_out = {
+        "1": _mk_horizon(1, "abstain", 0.488, "bottom50", "daily_minor"),
+        "5": _mk_horizon(5, "act_long", 0.541, "top50", "daily_intermediate"),
+        "21": _mk_horizon(21, "act_long", 0.562, "top30", "weekly_primary"),
+    }
+    degrees_out = {
+        "daily_minor": _mk_deg("daily_minor", "in_w5", 1),
+        "daily_intermediate": _mk_deg("daily_intermediate", "in_w4", -1),  # Bearish wave Plan A vs bullish ML act_long!
+        "daily_major": _mk_deg("daily_major", "in_w5", 1),
+        "weekly_primary": _mk_deg("weekly_primary", "in_w5", 1),
+    }
+
+    playbooks, checklist = _build_strategy_playbooks(27882.25, horizons_out, degrees_out)
+    assert playbooks["5"]["quant_wave_divergence"] is True
+    assert playbooks["1"]["quant_wave_divergence"] is False
+    assert playbooks["21"]["quant_wave_divergence"] is False
+    assert "剧本 B（多头反转）" in playbooks["5"]["divergence_note"]
+
+    payload = {
+        "id": "divtest",
+        "effective_date": "2026-12-22",
+        "anchor_close": 27882.25,
+        "price_scale": 1.0,
+        "context_warning": None,
+        "volume_warning": None,
+        "fifth_extension_radar": {"active": False, "stage": 0, "stage_zh": "安全", "volume_status_zh": "正常"},
+        "horizons": horizons_out,
+        "degrees": degrees_out,
+        "strategy_playbooks": playbooks,
+        "turning_point_checklist": checklist,
+        "backtest_summary": None,
+        "backtest_event_stats": None,
+        "backtest_report_path": None,
+    }
+    term = render_terminal_summary(payload)
+    md = render_markdown(payload)
+    mkt = synthetic_ohlcv(80)
+    from violet_nas_preview_gen.wave.swings import run_swings
+
+    eng, _ = run_swings(mkt)
+    html_out = render_html_chart(payload, mkt, eng.weekly.completed_weeks_frame(include_live=True))
+
+    # No longer shows misleading raw "把握度：39.0%" paired with "高把握出手"
+    assert "把握度：" not in md and "把握度" not in term
+    assert "★★☆ 精选试多（轻仓偏多）" in md and "历史前50%精选档" in md
+    assert "★★★ 强信号出手（偏多）" in md and "历史前30%强信号档" in md
+    assert "分歧提醒" in md and "量价与数浪分歧" in term and "量价与数浪分歧" in html_out
+
+
+def test_wave_forecast_and_study_pruning_preserves_latest_and_referenced(tmp_path: Path) -> None:
+    """Pruning wave-forecasts and wave-studies retains latest symlinks and cross-referenced studies."""
+    import json
+    from violet_nas_preview_gen.project import Project
+    from violet_nas_preview_gen.wave.backtest import _promote_wave_symlink, prune_wave_studies
+    from violet_nas_preview_gen.wave.forecast import prune_wave_forecasts
+
+    proj = Project(tmp_path / "proj_prune_wave")
+    wf_root = proj.artifacts / "wave-forecasts"
+    ws_root = proj.artifacts / "wave-studies"
+
+    for idx in range(5):
+        sdir = ws_root / f"study_{idx:02d}"
+        sdir.mkdir(parents=True, exist_ok=True)
+        seal = sdir / "seal.json"
+        seal.write_text("{}", encoding="utf-8")
+
+        fdir = wf_root / f"fc_{idx:02d}"
+        fdir.mkdir(parents=True, exist_ok=True)
+        (fdir / "seal.json").write_text("{}", encoding="utf-8")
+        # Make newest forecast reference oldest study_00 to verify cross-reference protection!
+        ref_sid = "study_00" if idx == 4 else f"study_{idx:02d}"
+        (fdir / "forecast.json").write_text(
+            json.dumps({"backtest_summary": {"study_id": ref_sid}}),
+            encoding="utf-8",
+        )
+
+    _promote_wave_symlink(wf_root, "fc_04")
+    _promote_wave_symlink(ws_root, "study_04")
+
+    pruned_fc = prune_wave_forecasts(proj, keep=2)
+    assert len(pruned_fc) == 3
+    assert (wf_root / "latest").is_symlink() and (wf_root / "latest").resolve().name == "fc_04"
+    assert (wf_root / "fc_04").is_dir() and (wf_root / "fc_03").is_dir()
+
+    pruned_st = prune_wave_studies(proj, keep=2)
+    # study_04 & study_03 are top-2, AND study_00 is referenced by retained fc_04 -> all 3 must survive!
+    assert (ws_root / "study_04").is_dir()
+    assert (ws_root / "study_03").is_dir()
+    assert (ws_root / "study_00").is_dir()
+    assert set(pruned_st) == {"study_01", "study_02"}

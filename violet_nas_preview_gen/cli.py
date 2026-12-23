@@ -187,6 +187,7 @@ def parser():
     update.add_argument("--workers", type=int, default=3, help="Concurrent contract downloads")
     update.add_argument("--skip-context", action="store_true", help="Skip external NQ option/macro/peer context sync")
     update.add_argument("--keep-snapshots", type=int, default=20, help="Number of recent context snapshots to retain (0 disables pruning)")
+    update.add_argument("--keep-market-snapshots", type=int, default=90, help="Number of recent NQ market/derived snapshots to retain (0 disables pruning)")
     ctx_cmd = sub.add_parser("sync-context", help="Sync versioned external NQ option, macro, and roll-safe peer futures context snapshot")
     ctx_cmd.add_argument("--start", default="1999-01-01")
     ctx_cmd.add_argument("--end", default=None)
@@ -209,6 +210,7 @@ def parser():
     wf.add_argument("--sync", action="store_true", help="Sync latest TradingView NQ1! and external context data before forecasting")
     wf.add_argument("--offline-context", action="store_true", help="Degrade explicitly to pure-NQ wave mode without external context")
     wf.add_argument("--skip-backtest", action="store_true", help="Skip 27-year historical accuracy verification")
+    wf.add_argument("--keep-forecasts", type=int, default=60, help="Number of recent wave-forecasts folders to retain (0 disables pruning)")
     wf.add_argument("--open", dest="open_chart", action="store_true", help="Open generated interactive chart.html in browser")
     wf.add_argument("--json", dest="as_json", action="store_true", help="Print JSON payload instead of Chinese summary")
     wb = sub.add_parser("wave-backtest", help="Run 27-year strictly causal walk-forward accuracy test for 1d, 1w, and 1m")
@@ -253,6 +255,7 @@ def main():
                 max_workers=args.workers,
                 sync_context=not args.skip_context,
                 retain_context_snapshots=args.keep_snapshots,
+                retain_market_snapshots=args.keep_market_snapshots,
             )
         elif args.command == "sync-context":
             from .nq_context import sync_nq_context
@@ -289,6 +292,7 @@ def main():
                 sync_first=args.sync,
                 offline_context=args.offline_context,
                 run_backtest=not args.skip_backtest,
+                retain_forecasts=args.keep_forecasts,
             )
             if args.open_chart and result.get("chart_path"):
                 webbrowser.open(Path(result["chart_path"]).resolve().as_uri())

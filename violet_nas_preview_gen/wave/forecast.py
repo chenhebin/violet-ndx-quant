@@ -6,6 +6,7 @@ from datetime import date as dt_date, timedelta
 import json
 import math
 from pathlib import Path
+import shutil
 from typing import Any
 import uuid
 
@@ -26,9 +27,11 @@ from .backtest import (
     TRAINING_SESSIONS,
     WAVE_HORIZONS,
     _context_fingerprint,
+    _promote_wave_symlink,
     backtest_wave,
     fit_wave_arm,
     predict_wave_arm,
+    prune_wave_studies,
     warm_nq_aci_for_live_origin,
     wave_code_digest,
 )
@@ -411,11 +414,13 @@ def _build_strategy_playbooks(
         down_cap = min(down_step, q10)
 
         ch_note = ""
+        plan_a_bias = 0
         if phase in ("post_ext_b_live", "post_ext_c"):
             w5_ext = ext.get("w5_extreme_raw") or close
             sub2 = ext.get("ext_subwave2_raw") or (q10 if direction > 0 else q90)
             w4_ori = ext.get("w4_origin_raw") or (q10 if direction > 0 else q90)
             if direction > 0:
+                plan_a_bias = -1
                 safe_inv = inv if (inv is not None and inv > close) else q90
                 plan_a_title = "剧本 A：假突破见顶，防急跌回头（C 浪）"
                 normal_cond = f"收盘跌回 {_fp(w5_ext)} 下方且反弹无力 → 陷阱坐实，目标先看 {_fp(sub2)}，深则看 {_fp(w4_ori)}"
@@ -423,6 +428,7 @@ def _build_strategy_playbooks(
                 plan_b_title = "剧本 B：见顶警报解除，原牛市继续冲"
                 plan_b_action = f"放弃看空，顺势上看 {_fp(max(q90, safe_inv * 1.02))}"
             else:
+                plan_a_bias = 1
                 safe_inv = inv if (inv is not None and inv < close) else q10
                 plan_a_title = "剧本 A：假跌破见底，防急拉反转（C 浪）"
                 normal_cond = f"收盘站回 {_fp(w5_ext)} 上方且回踩不破 → 见底坐实，上看 {_fp(sub2)}～{_fp(w4_ori)}"
@@ -432,6 +438,7 @@ def _build_strategy_playbooks(
         elif phase in ("in_w2", "in_w4"):
             next_w = 3 if phase == "in_w2" else 5
             if direction > 0:
+                plan_a_bias = 1
                 floor_p = inv if (inv is not None and inv < close) else q10
                 tgt_hi = tz[1] if (tz and tz[1] > up_step) else up_cap
                 plan_a_title = f"剧本 A：回调企稳，准备开启上涨第 {next_w} 浪"
@@ -440,6 +447,7 @@ def _build_strategy_playbooks(
                 plan_b_title = "剧本 B：回调失控，切防守/看跌"
                 plan_b_action = f"不再抄底，按破位转弱处理，下看 {_fp(min(q10, floor_p))} 一带"
             else:
+                plan_a_bias = -1
                 ceil_p = inv if (inv is not None and inv > close) else q90
                 if ch and ch.get("channel_position") is not None and ch["channel_position"] < 0:
                     ch_note = "（已冲出下降通道上沿，重点盯剧本 B 切换）"
@@ -452,6 +460,7 @@ def _build_strategy_playbooks(
             w_num = 3 if phase == "in_w3" else 5
             tail_hint = "（末段防冲高滞涨）" if w_num == 5 else ""
             if direction > 0:
+                plan_a_bias = 1
                 floor_p = inv if (inv is not None and inv < close) else q10
                 plan_a_title = f"剧本 A：顺势继续往上推（第 {w_num} 浪）"
                 normal_cond = f"收盘守在 {_fp(q10)} 上方，并推向 {_fp(up_step)}～{_fp(up_cap)}{tail_hint} → 走势正常，顺多头拿住/逢高分批止盈"
@@ -459,6 +468,7 @@ def _build_strategy_playbooks(
                 plan_b_title = "剧本 B：上涨熄火，提前转回调"
                 plan_b_action = f"停止追涨、切防守减仓，下方先看红线 {_fp(floor_p)} 支撑"
             else:
+                plan_a_bias = -1
                 ceil_p = inv if (inv is not None and inv > close) else q90
                 plan_a_title = f"剧本 A：惯性继续往下探（下跌第 {w_num} 浪）"
                 normal_cond = f"收盘压在 {_fp(q90)} 下方，并跌向 {_fp(down_step)}～{_fp(down_cap)}{tail_hint} → 跌势延续，保持防守/偏空"
@@ -467,6 +477,7 @@ def _build_strategy_playbooks(
                 plan_b_action = f"停止杀跌，切换反弹思路，上看红线 {_fp(ceil_p)} 方向"
         elif phase in ("abc_a", "abc_b", "abc_c", "post_ext_a"):
             if active_dir >= 0:
+                plan_a_bias = 1
                 floor_p = inv if (inv is not None and inv < close) else q10
                 plan_a_title = "剧本 A：调整中的反抽（先弹后防遇阻）"
                 normal_cond = f"守住 {_fp(q10)} 并向上测试 {_fp(up_step)}～{_fp(q90)} → 反抽节奏正常"
@@ -474,6 +485,7 @@ def _build_strategy_playbooks(
                 plan_b_title = "剧本 B：反抽失败转弱"
                 plan_b_action = f"切回防守/偏空，下看 {_fp(min(q10, floor_p))}"
             else:
+                plan_a_bias = -1
                 ceil_p = inv if (inv is not None and inv > close) else q90
                 plan_a_title = "剧本 A：调整浪继续回落（等待企稳）"
                 normal_cond = f"受压于 {_fp(q90)} 下方并回踩 {_fp(down_step)}～{_fp(q10)} → 正常回落消化"
@@ -481,11 +493,40 @@ def _build_strategy_playbooks(
                 plan_b_title = "剧本 B：调整提前结束，转强看涨"
                 plan_b_action = f"切换顺势看涨，上看 {_fp(max(q90, ceil_p))}"
         else:
+            plan_a_bias = 0
             plan_a_title = "剧本 A：横盘向上选方向"
             normal_cond = f"收盘站稳 {_fp(q90)} 上方 → 向上突破确认，顺势偏多"
             switch_cond = f"收盘跌破 {_fp(q10)} → 向上不成立（夹在 {_fp(q10)}～{_fp(q90)} 内继续观望）"
             plan_b_title = "剧本 B：横盘向下选方向"
             plan_b_action = f"有效跌破 {_fp(q10)} 后切防守/偏空，没破上下沿不动手"
+
+        sel_act = item.get("selective_action")
+        p_up_v = float(item.get("p_up") if item.get("p_up") is not None else 0.5)
+        if sel_act == "act_long" or (sel_act is None and p_up_v >= 0.53):
+            quant_bias = 1
+        elif sel_act == "act_short" or (sel_act is None and p_up_v <= 0.47):
+            quant_bias = -1
+        else:
+            quant_bias = 0
+
+        quant_wave_divergence = bool(quant_bias != 0 and plan_a_bias != 0 and quant_bias != plan_a_bias)
+        divergence_note: str | None = None
+        if quant_wave_divergence:
+            if quant_bias > 0:
+                divergence_note = (
+                    "量化模型已提前翻多，但传统数浪的旧下跌结构尚未涨破红线失效——"
+                    "别急着按剧本 A 做空，重点盯能否站稳上方切换位转入剧本 B（多头反转）。"
+                )
+            else:
+                divergence_note = (
+                    "量化模型已提前转空预警，但传统数浪的旧上涨结构尚未跌破红线失效——"
+                    "别盲目按剧本 A 追涨，严防冲高回落跌破下方切换位转入剧本 B（空头回调）。"
+                )
+
+        item["plan_a_bias"] = plan_a_bias
+        item["quant_bias"] = quant_bias
+        item["quant_wave_divergence"] = quant_wave_divergence
+        item["divergence_note"] = divergence_note
 
         playbooks[h_str] = {
             "horizon": int(h_str),
@@ -495,6 +536,10 @@ def _build_strategy_playbooks(
             "checkpoint_window": chk_span,
             "current_phase_short": f"{pri['phase_zh']}{ch_note}",
             "plan_a_title": plan_a_title,
+            "plan_a_bias": plan_a_bias,
+            "quant_bias": quant_bias,
+            "quant_wave_divergence": quant_wave_divergence,
+            "divergence_note": divergence_note,
             "normal_condition": normal_cond,
             "switch_condition": switch_cond,
             "plan_b_title": plan_b_title,
@@ -540,6 +585,8 @@ def _build_strategy_playbooks(
                 "scope": scope_names[h_str],
                 "normal_if": normal_cond,
                 "switch_if": f"{switch_cond} → {plan_b_title}（{plan_b_action}）",
+                "quant_wave_divergence": quant_wave_divergence,
+                "divergence_note": divergence_note,
             }
         )
 
@@ -594,6 +641,47 @@ def _historical_analogs(
     }
 
 
+def prune_wave_forecasts(
+    project: Project,
+    *,
+    keep: int | None = 60,
+    protect_ids: set[str] | None = None,
+) -> list[str]:
+    """Prune old ``artifacts/wave-forecasts`` folders while preserving ``latest`` and ``keep`` newest runs."""
+    if keep is None or int(keep) <= 0:
+        return []
+    wf_root = project.artifacts / "wave-forecasts"
+    if not wf_root.is_dir():
+        return []
+
+    protected: set[str] = set(protect_ids or ())
+    latest_link = wf_root / "latest"
+    if latest_link.is_symlink():
+        try:
+            protected.add(latest_link.resolve().name)
+        except OSError:
+            pass
+
+    candidates: list[tuple[float, Path]] = []
+    for entry in wf_root.iterdir():
+        if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+            continue
+        try:
+            mtime = (entry / "seal.json").stat().st_mtime if (entry / "seal.json").is_file() else entry.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        candidates.append((mtime, entry))
+
+    candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+    kept_names = {entry.name for _m, entry in candidates[: int(keep)]} | protected
+    pruned: list[str] = []
+    for _m, entry in candidates:
+        if entry.name not in kept_names:
+            shutil.rmtree(entry, ignore_errors=True)
+            pruned.append(entry.name)
+    return sorted(pruned)
+
+
 def forecast_wave(
     project: Project,
     as_of: str = "latest",
@@ -606,6 +694,7 @@ def forecast_wave(
     calibration_sessions: int = CALIBRATION_SESSIONS,
     holdout_sessions: int = HOLDOUT_SESSIONS,
     context_dir: Path | str | None = None,
+    retain_forecasts: int | None = 60,
 ) -> dict[str, Any]:
     """Generate 1-day, 1-week (5d), and 1-month (21d) Elliott Wave forecasts, report, and HTML/SVG chart."""
     sync_info: dict[str, Any] | None = None
@@ -824,6 +913,9 @@ def forecast_wave(
             "p_down": _clean_float(pred_wave["p_down"]),
             "frequency_p_up": _clean_float(pred_freq["p_up"]),
             "meta_confidence": _clean_float(pred_wave.get("meta_confidence")),
+            "meta_q50": _clean_float(pred_wave.get("meta_q50")),
+            "meta_q70": _clean_float(pred_wave.get("meta_q70")),
+            "meta_rank_tier": pred_wave.get("meta_rank_tier"),
             "confidence_tier": pred_wave.get("confidence_tier"),
             "selective_action": pred_wave.get("selective_action"),
             "p_downside_breach": _clean_float(pred_wave.get("p_downside_breach")),
@@ -950,4 +1042,8 @@ def forecast_wave(
             },
         },
     )
+    if as_of == "latest" and market_override is None:
+        _promote_wave_symlink(project.artifacts / "wave-forecasts", run_id)
+    prune_wave_forecasts(project, keep=retain_forecasts, protect_ids={run_id})
+    prune_wave_studies(project, keep=20)
     return payload

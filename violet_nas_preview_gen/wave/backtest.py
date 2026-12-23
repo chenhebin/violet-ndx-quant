@@ -6,8 +6,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 from typing import Any
+import uuid
 
 import numpy as np
 import pandas as pd
@@ -529,13 +532,23 @@ def predict_wave_arm(
                 result["barrier_stop_return"] = float(stop_ret)
                 result["barrier_stop_price"] = float(anchor_close) * (1.0 + stop_ret)
             if fitted.classifier.meta_model is not None and nq_dis is not None:
-                meta_conf, sel_actions, conf_tiers = fitted.classifier.meta_model.predict_meta(
+                mm = fitted.classifier.meta_model
+                meta_conf, sel_actions, conf_tiers = mm.predict_meta(
                     np.array([p_up], dtype=float),
                     nq_dis,
                     nq_x,
                     p_breach_arr,
                 )
-                result["meta_confidence"] = float(meta_conf[0])
+                mc_val = float(meta_conf[0])
+                result["meta_confidence"] = mc_val
+                result["meta_q50"] = float(mm.q50_conf)
+                result["meta_q70"] = float(mm.q70_conf)
+                if mc_val >= mm.q70_conf:
+                    result["meta_rank_tier"] = "top30"
+                elif mc_val >= mm.q50_conf:
+                    result["meta_rank_tier"] = "top50"
+                else:
+                    result["meta_rank_tier"] = "bottom50"
                 result["confidence_tier"] = conf_tiers[0]
                 result["selective_action"] = sel_actions[0]
 
@@ -1506,6 +1519,7 @@ def backtest_wave(
         cached = _verify_cached_study(directory, request)
         if cached is not None:
             summary, events = cached
+            _promote_wave_symlink(project.artifacts / "wave-studies", study_id)
             return {
                 "study_id": study_id,
                 "directory": str(directory),
@@ -1586,6 +1600,8 @@ def backtest_wave(
             "files": {name: digest(directory / name) for name in sealed_files},
         },
     )
+    _promote_wave_symlink(project.artifacts / "wave-studies", study_id)
+    prune_wave_studies(project, keep=20, protect_ids={study_id})
     return {
         "study_id": study_id,
         "directory": str(directory),
@@ -1594,3 +1610,75 @@ def backtest_wave(
         "summary": summary,
         "event_stats": event_stats,
     }
+
+
+def _promote_wave_symlink(parent_dir: Path, target_name: str, link_name: str = "latest") -> None:
+    """Atomically point ``parent_dir / link_name`` at relative directory ``target_name``."""
+    try:
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        link_path = parent_dir / link_name
+        tmp_link = parent_dir / f".{link_name}.{uuid.uuid4().hex}.tmp"
+        os.symlink(target_name, tmp_link)
+        os.replace(tmp_link, link_path)
+    except OSError:
+        pass
+
+
+def prune_wave_studies(
+    project: Project,
+    *,
+    keep: int | None = 20,
+    protect_ids: set[str] | None = None,
+) -> list[str]:
+    """Prune old ``artifacts/wave-studies`` folders while protecting ``latest`` and forecast references."""
+    if keep is None or int(keep) <= 0:
+        return []
+    studies_root = project.artifacts / "wave-studies"
+    if not studies_root.is_dir():
+        return []
+
+    protected: set[str] = set(protect_ids or ())
+    latest_link = studies_root / "latest"
+    if latest_link.is_symlink():
+        try:
+            protected.add(latest_link.resolve().name)
+        except OSError:
+            pass
+
+    wf_root = project.artifacts / "wave-forecasts"
+    if wf_root.is_dir():
+        for entry in wf_root.iterdir():
+            if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+                continue
+            fjson = entry / "forecast.json"
+            if not fjson.is_file():
+                continue
+            try:
+                fdata = json.loads(fjson.read_text(encoding="utf-8"))
+                bs = fdata.get("backtest_summary")
+                if isinstance(bs, dict) and bs.get("study_id"):
+                    protected.add(str(bs["study_id"]))
+                brp = fdata.get("backtest_report_path")
+                if brp:
+                    protected.add(Path(str(brp)).parent.name)
+            except Exception:
+                continue
+
+    candidates: list[tuple[float, Path]] = []
+    for entry in studies_root.iterdir():
+        if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+            continue
+        try:
+            mtime = (entry / "seal.json").stat().st_mtime if (entry / "seal.json").is_file() else entry.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        candidates.append((mtime, entry))
+
+    candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+    kept_names = {entry.name for _m, entry in candidates[: int(keep)]} | protected
+    pruned: list[str] = []
+    for _m, entry in candidates:
+        if entry.name not in kept_names:
+            shutil.rmtree(entry, ignore_errors=True)
+            pruned.append(entry.name)
+    return sorted(pruned)

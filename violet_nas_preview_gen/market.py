@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import time
 import uuid
 from zoneinfo import ZoneInfo
@@ -388,6 +390,145 @@ def _prepare_market(project, snapshot=None):
     return output, quality
 
 
+_ARTIFACT_DATA_REF_RE = re.compile(r"data/(snapshots|derived)/([0-9a-fA-F]{16,64})")
+
+
+def prune_market_snapshots(
+    project: Project,
+    *,
+    keep: int | None = 90,
+    protect_snapshot_ids: set[str] | None = None,
+) -> dict[str, list[str]]:
+    """Prune old unreferenced ``data/snapshots`` and ``data/derived`` archives safely.
+
+    Always retains the newest ``keep`` market snapshots and derived PIT archives
+    (~4.5 months of daily syncs at ``keep=90``, exceeding 60-origin forward windows),
+    plus every snapshot/derived archive referenced anywhere under ``artifacts/``
+    (sealed studies, forward journals, PIT records, or predictions). Pass ``keep=0``
+    or ``keep=None`` to disable pruning.
+    """
+    if keep is None or int(keep) <= 0:
+        return {"pruned_snapshots": [], "pruned_derived": []}
+    keep_n = int(keep)
+
+    ref_snapshots: set[str] = set(protect_snapshot_ids or ())
+    ref_derived: set[str] = set()
+    if project.artifacts.is_dir():
+        for pattern in ("**/*.json", "**/*.jsonl"):
+            for art_file in project.artifacts.glob(pattern):
+                if art_file.is_symlink() or not art_file.is_file():
+                    continue
+                try:
+                    text = art_file.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                for kind, ident in _ARTIFACT_DATA_REF_RE.findall(text):
+                    if kind == "snapshots":
+                        ref_snapshots.add(ident)
+                    else:
+                        ref_derived.add(ident)
+
+    pruned_snapshots: list[str] = []
+    pruned_derived: list[str] = []
+
+    with project.lock("sync"):
+        with project.connect() as connection:
+            rows = connection.execute(
+                "SELECT id, path, created_at FROM snapshots ORDER BY created_at DESC, rowid DESC"
+            ).fetchall()
+
+        kept_snapshots: set[str] = set(ref_snapshots)
+        for idx, (sid, _rel_path, _created_at) in enumerate(rows):
+            if idx < keep_n:
+                kept_snapshots.add(str(sid))
+
+        latest_sid = str(rows[0][0]) if rows else None
+        if latest_sid:
+            kept_snapshots.add(latest_sid)
+
+        derived_root = project.data / "derived"
+        derived_entries: list[tuple[str, float, Path, str | None]] = []
+        if derived_root.is_dir():
+            for entry in derived_root.iterdir():
+                if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                man_path = entry / "manifest.json"
+                created_str = ""
+                backing_sid: str | None = None
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                if man_path.is_file():
+                    try:
+                        man = json.loads(man_path.read_text(encoding="utf-8"))
+                        created_str = str(man.get("created_at") or "")
+                        snap_rel = str(man.get("snapshot") or "")
+                        m = re.search(r"snapshots/([0-9a-fA-F]{16,64})/", snap_rel)
+                        if m:
+                            backing_sid = m.group(1)
+                    except Exception:
+                        pass
+                derived_entries.append((created_str, mtime, entry, backing_sid))
+
+        derived_entries.sort(key=lambda item: (item[0], item[1], item[2].name), reverse=True)
+        kept_derived: set[str] = set(ref_derived)
+        for idx, (_c, _m, entry, backing_sid) in enumerate(derived_entries):
+            if idx < keep_n or (latest_sid is not None and backing_sid == latest_sid):
+                kept_derived.add(entry.name)
+            if entry.name in kept_derived and backing_sid:
+                kept_snapshots.add(backing_sid)
+
+        # Also keep derived archives referenced by any kept snapshot's continuous-manifest.json
+        snap_root = project.data / "snapshots"
+        if snap_root.is_dir():
+            for sid in list(kept_snapshots):
+                cman = snap_root / sid / "continuous-manifest.json"
+                if cman.is_file():
+                    try:
+                        cm = json.loads(cman.read_text(encoding="utf-8"))
+                        m = re.search(r"derived/([0-9a-fA-F]{16,64})/", str(cm.get("path") or ""))
+                        if m:
+                            kept_derived.add(m.group(1))
+                    except Exception:
+                        pass
+
+        for _c, _m, entry, _bsid in derived_entries:
+            if entry.name not in kept_derived:
+                shutil.rmtree(entry, ignore_errors=True)
+                pruned_derived.append(entry.name)
+
+        db_ids = {str(r[0]) for r in rows}
+        ids_to_delete_sql: list[str] = []
+        if snap_root.is_dir():
+            for entry in snap_root.iterdir():
+                if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                if entry.name not in kept_snapshots:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    pruned_snapshots.append(entry.name)
+                    if entry.name in db_ids:
+                        ids_to_delete_sql.append(entry.name)
+
+        for sid in db_ids:
+            if sid not in kept_snapshots and not (snap_root / sid).exists():
+                if sid not in ids_to_delete_sql:
+                    ids_to_delete_sql.append(sid)
+
+        if ids_to_delete_sql:
+            with project.connect() as connection:
+                connection.executemany(
+                    "DELETE FROM snapshots WHERE id = ?",
+                    [(sid,) for sid in ids_to_delete_sql],
+                )
+                connection.commit()
+
+    return {
+        "pruned_snapshots": sorted(pruned_snapshots),
+        "pruned_derived": sorted(pruned_derived),
+    }
+
+
 def update_market(
     project=None,
     *,
@@ -400,6 +541,7 @@ def update_market(
     on_progress=None,
     sync_context: bool = True,
     retain_context_snapshots: int | None = 20,
+    retain_market_snapshots: int | None = 90,
 ):
     """Run the full NQ1! data pipeline: sync -> dated contracts -> continuous chain -> validate.
 
@@ -458,4 +600,9 @@ def update_market(
         "valid": validation["valid"],
         "warnings": validation["warnings"],
         "context_sync": context_sync,
+        "pruned_market": prune_market_snapshots(
+            project,
+            keep=retain_market_snapshots,
+            protect_snapshot_ids={source["id"]},
+        ),
     }

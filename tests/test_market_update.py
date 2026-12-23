@@ -183,3 +183,66 @@ def test_update_market_and_cli_one_shot(tmp_path, monkeypatch, capsys):
     assert cli_summary["revised_dates"] == []
     assert cli_summary["matched_rows"] == 3
     assert cli_summary["unmatched_dates"] == []
+
+
+def test_prune_market_snapshots_protects_artifact_references_and_cleans_sqlite(tmp_path):
+    """prune_market_snapshots drops old unreferenced snapshots/derived archives while protecting study references."""
+    project = Project(tmp_path / "proj_prune_mkt")
+    sids = [f"{i:032x}" for i in range(1, 6)]
+    dids = [f"{(100 + i):032x}" for i in range(1, 6)]
+
+    with project.connect() as conn:
+        for idx, (sid, did) in enumerate(zip(sids, dids)):
+            sdir = project.data / "snapshots" / sid
+            sdir.mkdir(parents=True, exist_ok=True)
+            bars_file = sdir / "bars.parquet"
+            bars_file.write_bytes(f"bars-{idx}".encode("utf-8"))
+            cman = {"path": f"data/derived/{did}/continuous.parquet"}
+            (sdir / "continuous-manifest.json").write_text(json.dumps(cman), encoding="utf-8")
+
+            ddir = project.data / "derived" / did
+            ddir.mkdir(parents=True, exist_ok=True)
+            (ddir / "continuous.parquet").write_bytes(f"cont-{idx}".encode("utf-8"))
+            (ddir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "created_at": f"2026-12-1{idx + 1}T00:00:00+00:00",
+                        "path": f"data/derived/{did}/continuous.parquet",
+                        "snapshot": f"data/snapshots/{sid}/bars.parquet",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            conn.execute(
+                "INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    sid,
+                    "CME_MINI:NQ1!",
+                    f"2026-12-1{idx + 1}T00:00:00+00:00",
+                    f"data/snapshots/{sid}/bars.parquet",
+                    "sha",
+                    "2026-12-01",
+                    f"2026-12-1{idx + 1}",
+                    10 + idx,
+                ),
+            )
+        conn.commit()
+
+    # Seal a fake study referencing the OLDEST derived archive dids[0] -> must protect both dids[0] AND sids[0]!
+    study_dir = project.artifacts / "studies" / "sealed_01"
+    study_dir.mkdir(parents=True, exist_ok=True)
+    (study_dir / "protocol.json").write_text(
+        json.dumps({"market_path": f"data/derived/{dids[0]}/continuous.parquet"}),
+        encoding="utf-8",
+    )
+
+    res = market.prune_market_snapshots(project, keep=2)
+    # Top-2 newest (index 4, 3) + study-referenced oldest (index 0) must survive; middle two (index 1, 2) pruned!
+    assert set(res["pruned_snapshots"]) == {sids[1], sids[2]}
+    assert set(res["pruned_derived"]) == {dids[1], dids[2]}
+    for idx in (0, 3, 4):
+        assert (project.data / "snapshots" / sids[idx]).is_dir()
+        assert (project.data / "derived" / dids[idx]).is_dir()
+    with project.connect() as conn:
+        remaining = {r[0] for r in conn.execute("SELECT id FROM snapshots").fetchall()}
+    assert remaining == {sids[0], sids[3], sids[4]}
