@@ -1,10 +1,20 @@
 """Scoring is performed after prediction files have been sealed."""
 
+import math
+
 import numpy as np
 import pandas as pd
 from sklearn.metrics import balanced_accuracy_score, roc_auc_score, average_precision_score
 
 from .features import matured_labels
+
+__all__ = [
+    "block_interval",
+    "direction_diagnostics",
+    "reality_check",
+    "score",
+    "selective_classification_diagnostics",
+]
 
 
 def direction_diagnostics(actual_up, probability, threshold=0.5):
@@ -46,6 +56,80 @@ def block_interval(values, seed=73142, block=20, repeats=1000):
     indices = (starts[:, :, None] + np.arange(block)) % len(values)
     samples = values[indices.reshape(repeats, -1)[:, :len(values)]].mean(axis=1)
     return np.quantile(samples, [0.025, 0.975]).tolist()
+
+
+def selective_classification_diagnostics(
+    actual_up,
+    probability,
+    confidence_score=None,
+    *,
+    coverages=(1.0, 0.70, 0.50, 0.30, 0.20),
+    block=20,
+    seed=73142,
+) -> dict:
+    """Risk-coverage curve (AURC / E-AURC) and paired always-up gain across confidence buckets."""
+    actual_num = np.asarray(actual_up, dtype=float).reshape(-1)
+    prob_arr = np.asarray(probability, dtype=float).reshape(-1)
+    if actual_num.size != prob_arr.size:
+        raise ValueError("actual_up and probability must have identical lengths")
+
+    valid = np.isfinite(actual_num) & np.isfinite(prob_arr)
+    actual = actual_num[valid] > 0.5
+    prob = prob_arr[valid]
+    if confidence_score is None:
+        conf = np.abs(prob - 0.5)
+    else:
+        conf_arr = np.asarray(confidence_score, dtype=float).reshape(-1)
+        if conf_arr.size != actual_num.size:
+            raise ValueError("confidence_score must match the length of actual_up")
+        conf_sub = conf_arr[valid]
+        fallback_conf = 0.5 + np.abs(prob - 0.5)
+        conf = np.where(np.isfinite(conf_sub), conf_sub, fallback_conf)
+
+    n = int(actual.size)
+    if n == 0:
+        return {"n": 0, "aurc": None, "full_risk": None, "e_aurc": None, "buckets": {}}
+
+    order = np.lexsort((np.arange(n), -np.abs(prob - 0.5), -conf))
+    err_sorted = ((prob[order] >= 0.5) != actual[order]).astype(float)
+    prefix_risks = np.cumsum(err_sorted) / np.arange(1, n + 1, dtype=float)
+    aurc = float(np.mean(prefix_risks))
+    full_risk = float(err_sorted.mean())
+    e_aurc = float(aurc - full_risk)
+
+    buckets = {}
+    for cov in coverages:
+        k = max(1, min(n, int(math.ceil(float(cov) * n))))
+        sel_idx = np.sort(order[:k])
+        sel_actual = actual[sel_idx]
+        sel_prob = prob[sel_idx]
+        sel_pred_up = sel_prob >= 0.5
+        sel_correct = (sel_pred_up == sel_actual).astype(float)
+        sel_always_up = sel_actual.astype(float)
+        diff = sel_correct - sel_always_up
+        actual_down = int((~sel_actual).sum())
+        predicted_down = int((~sel_pred_up).sum())
+        tn = int((~sel_actual & ~sel_pred_up).sum())
+        buckets[f"{int(round(float(cov) * 100))}%"] = {
+            "coverage": float(k / n),
+            "n": int(k),
+            "accuracy": float(sel_correct.mean()),
+            "always_up_accuracy": float(sel_always_up.mean()),
+            "gain_vs_always_up": float(diff.mean()),
+            "gain_vs_always_up_ci95": block_interval(diff, seed=seed, block=block),
+            "brier": float(((sel_prob - sel_always_up) ** 2).mean()),
+            "down_recall": float(tn / actual_down) if actual_down else None,
+            "actual_down": actual_down,
+            "predicted_down": predicted_down,
+        }
+
+    return {
+        "n": n,
+        "aurc": aurc,
+        "full_risk": full_risk,
+        "e_aurc": e_aurc,
+        "buckets": buckets,
+    }
 
 
 def score(predictions, market, horizon):
@@ -93,6 +177,12 @@ def score(predictions, market, horizon):
               "reliability": bins, "yearly": yearly,
               "interpretation": "directional_forecast_quality_not_trading_profitability"}
     result["direction_diagnostics"] = direction_diagnostics(actual, probability)
+    result["selective_diagnostics"] = selective_classification_diagnostics(
+        actual,
+        probability,
+        directional["meta_confidence"].to_numpy(dtype=float) if "meta_confidence" in directional.columns else None,
+        block=max(20, 2 * horizon),
+    )
     if "raw_p_up" in directional:
         result["raw_direction_diagnostics"] = direction_diagnostics(actual, directional.raw_p_up.to_numpy())
         fits = directional.drop_duplicates("model_id")
