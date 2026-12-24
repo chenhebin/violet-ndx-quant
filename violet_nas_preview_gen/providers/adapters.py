@@ -11,25 +11,44 @@ Includes:
 
 from __future__ import annotations
 
+from datetime import date, datetime, timedelta, timezone
+import gzip
+import json
 from pathlib import Path
+import secrets
+import time as clock
 from typing import Any, Callable
 from urllib.request import Request
 
 import pandas as pd
 
 from .calendar import ProviderMetadataCalendar, RuleBasedCmeCalendar
-from .converters import BarColumnMapping, BarFrameConverter, SeriesColumnMapping, SeriesFrameConverter
+from .converters import (
+    BarColumnMapping,
+    BarFrameConverter,
+    DealerFlowColumnMapping,
+    DealerFlowConverter,
+    IntradaySummaryColumnMapping,
+    IntradaySummaryConverter,
+    SeriesColumnMapping,
+    SeriesFrameConverter,
+)
 from .ports import (
     BarFetchResult,
     ContextDataProvider,
     ContextFetchResult,
     ContextSeriesSpec,
     InstrumentSpec,
+    IntradayMicrostructureProvider,
     MarketDataProvider,
+    OptionsDealerFlowProvider,
     SessionCalendarPort,
 )
 
 # Default domain -> TradingView (continuous_symbol, contract_prefix_or_None) mapping
+# Note: NASDAQ:NDX maps natively with standard sessions; NASDAQ:NDXE and NASDAQ:SOX
+# advertise an extended premarket subsession (09:00-19:00) while stamping 1D bars at
+# the 09:30 regular open, so TradingViewMarketAdapter requests session="regular" for them.
 DEFAULT_TV_INSTRUMENT_MAP: dict[str, tuple[str, str | None]] = {
     "NQ": ("CME_MINI:NQ1!", "CME_MINI:NQ"),
     "ES": ("CME_MINI:ES1!", "CME_MINI:ES"),
@@ -39,7 +58,21 @@ DEFAULT_TV_INSTRUMENT_MAP: dict[str, tuple[str, str | None]] = {
     "VIX": ("CBOE:VIX", None),
     "US10Y": ("TVC:US10Y", None),
     "US02Y": ("TVC:US02Y", None),
+    "NDXE": ("NASDAQ:NDXE", None),
+    "NDX": ("NASDAQ:NDX", None),
+    "SOX": ("NASDAQ:SOX", None),
 }
+
+_TV_REGULAR_SESSION_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "NASDAQ:NDXE",
+        "NASDAQ:SOX",
+        "TVC:SOX",
+        "NASDAQ:QQQE",
+        "NASDAQ:SMH",
+        "NASDAQ:SOXX",
+    }
+)
 
 DEFAULT_PUBLIC_CSV_URLS: dict[str, str] = {
     "vix": "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv",
@@ -51,7 +84,158 @@ DEFAULT_PUBLIC_CSV_URLS: dict[str, str] = {
     "cor1m": "https://cdn.cboe.com/api/global/us_indices/daily_prices/COR1M_History.csv",
     "hy_oas": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=BAMLH0A0HYM2&cosd=1996-12-31",
     "baa10y": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=BAA10Y",
+    "fed_walcl": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=WALCL",
+    "fed_tga": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=WTREGEN",
+    "fed_rrp": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=RRPONTSYD",
 }
+
+
+def _fetch_tradingview_regular_session(
+    symbol: str,
+    start: str,
+    end: str,
+    raw_dir: Path,
+    initial_bars: int = 8000,
+    settlement_as_close: bool = False,
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any]]:
+    """Fetch TradingView daily bars using ``session='regular'`` for equity indices/ETFs.
+
+    Indices like ``NASDAQ:NDXE`` and ``NASDAQ:SOX`` advertise an extended premarket
+    window (09:00-19:00) while stamping ``1D`` bar timestamps at the 09:30 regular open.
+    Requesting ``session='regular'`` aligns metadata and bar timestamps 100%.
+    """
+    import websocket
+
+    from ..tradingview import ENDPOINT, frames, session_calendar
+
+    start_d, end_d = date.fromisoformat(str(start)), date.fromisoformat(str(end))
+    if start_d > end_d:
+        raise ValueError("Start must not follow end")
+    raw_path = Path(raw_dir) / "regular-attempt-1.jsonl.gz"
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    settlement_as_close = bool(settlement_as_close)
+    request = {
+        "symbol": symbol,
+        "adjustment": "splits",
+        "session": "regular",
+        "settlement-as-close": settlement_as_close,
+    }
+    session = "cs_" + secrets.token_hex(6)
+    bars: dict[int, list[Any]] = {}
+    metadata: dict[str, Any] = {}
+    completed = False
+    reason = "timeout"
+    batches = 0
+    minimum_before: int | None = None
+
+    with gzip.open(raw_path, "wt", encoding="utf-8") as log:
+        def record(direction: str, event: dict[str, Any]) -> None:
+            log.write(
+                json.dumps(
+                    {"received_at": datetime.now(timezone.utc).isoformat(), "direction": direction, "event": event}
+                )
+                + "\n"
+            )
+
+        socket = websocket.create_connection(ENDPOINT, origin="https://www.tradingview.com", timeout=20)
+
+        def send(method: str, values: list[Any]) -> None:
+            event = {"m": method, "p": values}
+            payload = json.dumps(event, separators=(",", ":"), ensure_ascii=True)
+            record("out", event)
+            socket.send(f"~m~{len(payload)}~m~{payload}")
+
+        try:
+            send("set_auth_token", ["unauthorized_user_token"])
+            send("chart_create_session", [session, ""])
+            send("resolve_symbol", [session, "symbol_1", "=" + json.dumps(request, separators=(",", ":"))])
+            send("create_series", [session, "s1", "s1", "symbol_1", "1D", initial_bars, ""])
+            send("switch_timezone", [session, "Etc/UTC"])
+            deadline = clock.monotonic() + 120
+            while not completed and clock.monotonic() < deadline:
+                message = socket.recv()
+                if not message:
+                    raise ConnectionError("TradingView connection closed before series completion")
+                for payload in frames(message):
+                    if payload.startswith("~h~"):
+                        socket.send(f"~m~{len(payload)}~m~{payload}")
+                        continue
+                    event = json.loads(payload)
+                    record("in", event)
+                    method, params = event.get("m"), event.get("p", [])
+                    if method == "symbol_resolved":
+                        metadata = params[2]
+                    elif method == "timescale_update":
+                        for item in params[1].get("s1", {}).get("s", []):
+                            values = item["v"]
+                            if len(values) >= 5 and values[0] is not None:
+                                bars[int(values[0])] = values
+                    elif method in {"series_error", "symbol_error", "critical_error", "protocol_error"}:
+                        raise RuntimeError(f"TradingView {method}: {params}")
+                    elif method == "series_completed":
+                        if not bars:
+                            raise ValueError(f"No bars for {symbol}")
+                        batches += 1
+                        earliest = min(bars)
+                        if datetime.fromtimestamp(earliest, timezone.utc).date() <= start_d:
+                            completed, reason = True, "requested_start_reached"
+                        elif earliest == minimum_before or batches >= 20:
+                            completed, reason = True, "source_history_limit"
+                        else:
+                            minimum_before = earliest
+                            send("request_more_data", [session, "s1", 3000])
+            if not completed:
+                raise TimeoutError("Incomplete source download. Raw response retained for diagnosis.")
+        finally:
+            socket.close()
+
+    if not metadata or not bars:
+        raise ValueError("Source metadata or bars are missing")
+    retrieved = datetime.now(timezone.utc)
+    calendar = session_calendar(metadata, start_d - timedelta(days=10), end_d + timedelta(days=20))
+    delay = max(0, int(metadata.get("delay") or 0))
+    rows: list[dict[str, Any]] = []
+    for stamp, values in sorted(bars.items()):
+        utc_day = datetime.fromtimestamp(stamp, timezone.utc).date()
+        if not start_d - timedelta(days=10) <= utc_day <= end_d + timedelta(days=10):
+            continue
+        if stamp not in calendar:
+            raise ValueError(f"Cannot map source timestamp {stamp} to exchange session for {symbol}")
+        trading_date, close_time = calendar[stamp]
+        if start_d <= trading_date <= end_d:
+            available = close_time + timedelta(seconds=delay)
+            rows.append(
+                {
+                    "date": trading_date.isoformat(),
+                    "symbol": symbol,
+                    "timestamp": stamp,
+                    "session_end": close_time.isoformat(),
+                    "available_at": available.isoformat(),
+                    "retrieved_at": retrieved.isoformat(),
+                    "open": values[1],
+                    "high": values[2],
+                    "low": values[3],
+                    "close": values[4],
+                    "volume": values[5] if len(values) > 5 else None,
+                    "complete": available <= retrieved,
+                }
+            )
+    if not rows:
+        raise ValueError(f"No {symbol} bars in requested date range")
+    provenance = {
+        "provider": "TradingView",
+        "request": request,
+        "endpoint": ENDPOINT,
+        "requested_start": str(start_d),
+        "requested_end": str(end_d),
+        "retrieved_at": retrieved.isoformat(),
+        "completion_reason": reason,
+        "batches": batches,
+        "price_basis": "unadjusted_settlement" if settlement_as_close else "unadjusted_last_trade",
+        "availability_basis": "session_end_plus_declared_delay_estimate",
+        "historical_vintage": "retrieved_snapshot_not_original_publication_vintage",
+    }
+    return pd.DataFrame(rows), metadata, provenance
 
 
 class TradingViewMarketAdapter:
@@ -95,19 +279,47 @@ class TradingViewMarketAdapter:
     ) -> BarFetchResult:
         tv_symbol = self.resolve_symbol(spec)
         transport = self._transport
+        is_live_default_transport = False
         if transport is None:
             # Dynamic lookup preserves legacy monkeypatch.setattr(market, "fetch_retry", ...) test seams
             from .. import market as market_mod
 
             transport = market_mod.fetch_retry
-        bars, metadata, provenance = transport(
-            tv_symbol,
-            start,
-            end,
-            raw_dir,
-            initial_bars,
-            settlement_as_close=settlement_as_close,
-        )
+            is_live_default_transport = (
+                getattr(transport, "__module__", "") == "violet_nas_preview_gen.market"
+                and getattr(transport, "__name__", "") == "fetch_retry"
+            )
+        if is_live_default_transport and tv_symbol in _TV_REGULAR_SESSION_SYMBOLS:
+            bars, metadata, provenance = _fetch_tradingview_regular_session(
+                tv_symbol,
+                start,
+                end,
+                raw_dir,
+                initial_bars=initial_bars,
+                settlement_as_close=settlement_as_close,
+            )
+            return BarFetchResult(bars=bars, metadata=metadata, provenance=provenance)
+        try:
+            bars, metadata, provenance = transport(
+                tv_symbol,
+                start,
+                end,
+                raw_dir,
+                initial_bars,
+                settlement_as_close=settlement_as_close,
+            )
+        except ValueError as exc:
+            if is_live_default_transport and "Cannot map source timestamp" in str(exc):
+                bars, metadata, provenance = _fetch_tradingview_regular_session(
+                    tv_symbol,
+                    start,
+                    end,
+                    raw_dir,
+                    initial_bars=initial_bars,
+                    settlement_as_close=settlement_as_close,
+                )
+            else:
+                raise
         return BarFetchResult(bars=bars, metadata=metadata, provenance=provenance)
 
     def calendar(self, metadata: dict[str, Any] | None = None) -> SessionCalendarPort:
@@ -553,3 +765,170 @@ class CallbackContextAdapter:
             bars=bars,
             provenance={"provider": self.name, "symbol": sym},
         )
+
+
+INTRADAY_SUMMARY_FILENAMES: tuple[str, ...] = (
+    "intraday_summary.parquet",
+    "intraday_summary.csv",
+    "intraday_summary.json",
+    "intraday_summary.jsonl",
+)
+
+DEALER_FLOW_FILENAMES: tuple[str, ...] = (
+    "dealer_flow.parquet",
+    "dealer_flow.csv",
+    "dealer_flow.json",
+    "dealer_flow.jsonl",
+)
+
+
+def find_local_optional_file(root_dir: Path | str, candidates: tuple[str, ...]) -> Path | None:
+    """Search ``context/``, ``latest/``, and ``root_dir`` for an optional local data file."""
+    base = Path(root_dir).resolve()
+    for sdir in (base / "context", base / "latest", base):
+        found = _find_local_data_file(sdir, candidates)
+        if found is not None:
+            return found
+    return None
+
+
+class LocalDirectoryIntradayAdapter:
+    """Adapter loading optional daily intraday microstructure summaries from local files."""
+
+    name: str = "local_directory"
+
+    def __init__(
+        self,
+        root_dir: Path | str,
+        *,
+        mapping: IntradaySummaryColumnMapping | None = None,
+        calendar: SessionCalendarPort | None = None,
+    ) -> None:
+        self.root_dir = Path(root_dir).resolve()
+        self._calendar = calendar or RuleBasedCmeCalendar()
+        self.converter = IntradaySummaryConverter(mapping=mapping, calendar=self._calendar)
+
+    def _candidate_files(self, spec: InstrumentSpec) -> tuple[str, ...]:
+        sym = spec.normalized_key.lower()
+        exts = (".parquet", ".csv", ".json", ".jsonl")
+        cands: list[str] = list(INTRADAY_SUMMARY_FILENAMES)
+        for stem in (f"{sym}_intraday_summary", f"{sym}_intraday", f"intraday_{sym}"):
+            for ext in exts:
+                name = f"{stem}{ext}"
+                if name not in cands:
+                    cands.append(name)
+        return tuple(cands)
+
+    def fetch_intraday_summary(
+        self,
+        spec: InstrumentSpec,
+        start: str,
+        end: str,
+        work_dir: Path,
+    ) -> pd.DataFrame:
+        del work_dir
+        src_file = find_local_optional_file(self.root_dir, self._candidate_files(spec))
+        if src_file is None:
+            raise FileNotFoundError(
+                f"No local intraday summary file found for {spec.canonical_symbol} under {self.root_dir}"
+            )
+        return self.converter.convert(src_file, start=start, end=end, calendar=self._calendar)
+
+
+class LocalDirectoryDealerFlowAdapter:
+    """Adapter loading optional daily options dealer-flow / GEX summaries from local files."""
+
+    name: str = "local_directory"
+
+    def __init__(
+        self,
+        root_dir: Path | str,
+        *,
+        mapping: DealerFlowColumnMapping | None = None,
+        calendar: SessionCalendarPort | None = None,
+    ) -> None:
+        self.root_dir = Path(root_dir).resolve()
+        self._calendar = calendar or RuleBasedCmeCalendar()
+        self.converter = DealerFlowConverter(mapping=mapping, calendar=self._calendar)
+
+    def _candidate_files(self, spec: InstrumentSpec) -> tuple[str, ...]:
+        sym = spec.normalized_key.lower()
+        exts = (".parquet", ".csv", ".json", ".jsonl")
+        cands: list[str] = list(DEALER_FLOW_FILENAMES)
+        for stem in (f"{sym}_dealer_flow", f"dealer_flow_{sym}", f"{sym}_gex", "gex"):
+            for ext in exts:
+                name = f"{stem}{ext}"
+                if name not in cands:
+                    cands.append(name)
+        return tuple(cands)
+
+    def fetch_dealer_flow(
+        self,
+        spec: InstrumentSpec,
+        start: str,
+        end: str,
+        work_dir: Path,
+    ) -> pd.DataFrame:
+        del work_dir
+        src_file = find_local_optional_file(self.root_dir, self._candidate_files(spec))
+        if src_file is None:
+            raise FileNotFoundError(
+                f"No local dealer flow file found for {spec.canonical_symbol} under {self.root_dir}"
+            )
+        return self.converter.convert(src_file, start=start, end=end, calendar=self._calendar)
+
+
+class CallbackIntradayAdapter:
+    """Functional ``IntradayMicrostructureProvider`` wrapping a user callback via ``IntradaySummaryConverter``."""
+
+    def __init__(
+        self,
+        loader: Callable[[InstrumentSpec, str, str], pd.DataFrame | Path | str | bytes],
+        *,
+        name: str = "custom_callback",
+        mapping: IntradaySummaryColumnMapping | None = None,
+        calendar: SessionCalendarPort | None = None,
+    ) -> None:
+        self._loader = loader
+        self.name = name
+        self._calendar = calendar or RuleBasedCmeCalendar()
+        self.converter = IntradaySummaryConverter(mapping=mapping, calendar=self._calendar)
+
+    def fetch_intraday_summary(
+        self,
+        spec: InstrumentSpec,
+        start: str,
+        end: str,
+        work_dir: Path,
+    ) -> pd.DataFrame:
+        del work_dir
+        raw_payload = self._loader(spec, start, end)
+        return self.converter.convert(raw_payload, start=start, end=end, calendar=self._calendar)
+
+
+class CallbackDealerFlowAdapter:
+    """Functional ``OptionsDealerFlowProvider`` wrapping a user callback via ``DealerFlowConverter``."""
+
+    def __init__(
+        self,
+        loader: Callable[[InstrumentSpec, str, str], pd.DataFrame | Path | str | bytes],
+        *,
+        name: str = "custom_callback",
+        mapping: DealerFlowColumnMapping | None = None,
+        calendar: SessionCalendarPort | None = None,
+    ) -> None:
+        self._loader = loader
+        self.name = name
+        self._calendar = calendar or RuleBasedCmeCalendar()
+        self.converter = DealerFlowConverter(mapping=mapping, calendar=self._calendar)
+
+    def fetch_dealer_flow(
+        self,
+        spec: InstrumentSpec,
+        start: str,
+        end: str,
+        work_dir: Path,
+    ) -> pd.DataFrame:
+        del work_dir
+        raw_payload = self._loader(spec, start, end)
+        return self.converter.convert(raw_payload, start=start, end=end, calendar=self._calendar)

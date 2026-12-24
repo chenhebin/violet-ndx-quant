@@ -16,19 +16,36 @@ from violet_nas_preview_gen.project import Project
 from violet_nas_preview_gen.providers import (
     BarColumnMapping,
     BarFrameConverter,
+    CONTEXT_SPECS_BY_KEY,
     CallbackContextAdapter,
+    CallbackDealerFlowAdapter,
+    CallbackIntradayAdapter,
     CallbackMarketAdapter,
     ContextDataProvider,
+    DEALER_FLOW_COLUMNS,
+    DEFAULT_PUBLIC_CSV_URLS,
+    DEFAULT_TV_INSTRUMENT_MAP,
+    DealerFlowColumnMapping,
+    DealerFlowConverter,
+    INTRADAY_SUMMARY_COLUMNS,
     InstrumentSpec,
+    IntradayMicrostructureProvider,
+    IntradaySummaryColumnMapping,
+    IntradaySummaryConverter,
     LocalDirectoryContextAdapter,
+    LocalDirectoryDealerFlowAdapter,
+    LocalDirectoryIntradayAdapter,
     LocalDirectoryMarketAdapter,
     MarketDataProvider,
+    OptionsDealerFlowProvider,
     ProviderBundle,
     ProviderRegistry,
     RuleBasedCmeCalendar,
     SeriesColumnMapping,
     SeriesFrameConverter,
     TradingViewMarketAdapter,
+    WeeklyMacroReleaseConverter,
+    resolve_providers,
 )
 from violet_nas_preview_gen.wave.forecast import forecast_wave
 
@@ -315,3 +332,160 @@ def test_vendor_neutral_domain_filenames_resolve_without_tv_prefixes(tmp_path: P
     peers = nq_context.build_peer_panel_frames(mkt, context_dir=ctx_dir)
     assert set(peers.keys()) == {"ES", "YM", "RTY"}
     assert all(len(df) == len(mkt) for df in peers.values())
+
+
+def test_domain_context_specs_include_six_optional_macro_breadth_specs() -> None:
+    """Phase-2 Wave 1A adds 6 optional vendor-neutral macro liquidity & breadth specs."""
+    expected = {
+        "fed_walcl": ("fed_walcl.csv", "macro_series", None),
+        "fed_tga": ("fed_tga.csv", "macro_series", None),
+        "fed_rrp": ("fed_rrp.csv", "macro_series", None),
+        "ndx_equal": ("tv_ndxe.parquet", "ohlcv_bars", "NDXE"),
+        "ndx_cap": ("tv_ndx.parquet", "ohlcv_bars", "NDX"),
+        "semi_lead": ("tv_sox.parquet", "ohlcv_bars", "SOX"),
+    }
+    for key, (fname, kind, peer) in expected.items():
+        spec = CONTEXT_SPECS_BY_KEY[key]
+        assert spec.storage_filename == fname
+        assert spec.kind == kind
+        assert spec.required is False
+        assert spec.peer_instrument == peer
+
+    assert "id=WALCL" in DEFAULT_PUBLIC_CSV_URLS["fed_walcl"]
+    assert "id=WTREGEN" in DEFAULT_PUBLIC_CSV_URLS["fed_tga"]
+    assert "id=RRPONTSYD" in DEFAULT_PUBLIC_CSV_URLS["fed_rrp"]
+    assert DEFAULT_TV_INSTRUMENT_MAP["NDXE"] == ("NASDAQ:NDXE", None)
+    assert DEFAULT_TV_INSTRUMENT_MAP["NDX"] == ("NASDAQ:NDX", None)
+    assert DEFAULT_TV_INSTRUMENT_MAP["SOX"] == ("NASDAQ:SOX", None)
+
+
+def test_weekly_macro_release_converter_enforces_post_release_lag() -> None:
+    """WeeklyMacroReleaseConverter maps Wednesday H.4.1 observations to strict post-release available_at."""
+    raw = pd.DataFrame(
+        {
+            "observation_date": ["2026-12-02", "2026-12-09", "2026-12-16"],
+            "WALCL": ["6737773", ".", "6749679"],
+        }
+    )
+    conv = WeeklyMacroReleaseConverter(release_lag_calendar_days=2)
+    out = conv.convert(raw, value_columns=("WALCL", "CLOSE", "VALUE"), output_value_name="WALCL")
+    assert list(out["DATE"]) == ["2026-12-02", "2026-12-16"]
+    assert list(out["WALCL"]) == [6737773.0, 6749679.0]
+    assert list(out["AVAILABLE_AT"]) == ["2026-12-04T00:00:00Z", "2026-12-18T00:00:00Z"]
+
+    # Explicit AVAILABLE_AT earlier than obs_date + lag is clamped up; later revision is preserved
+    raw_with_avail = pd.DataFrame(
+        {
+            "DATE": ["2026-12-09", "2026-12-16"],
+            "WTREGEN": [867519.0, 849676.0],
+            "AVAILABLE_AT": ["2026-12-09T12:00:00Z", "2026-12-21T15:00:00Z"],
+        }
+    )
+    out_avail = conv.convert(raw_with_avail, value_columns=("WTREGEN",), output_value_name="WTREGEN")
+    assert list(out_avail["AVAILABLE_AT"]) == ["2026-12-11T00:00:00Z", "2026-12-21T15:00:00Z"]
+
+    with pytest.raises(ValueError, match="non-negative"):
+        WeeklyMacroReleaseConverter(release_lag_calendar_days=-1)
+
+
+def test_intraday_and_dealer_flow_converters_and_local_callback_di_adapters(tmp_path: Path) -> None:
+    """Converters and Local/Callback Phase-3 adapters normalize pre-aggregated & minute feeds cleanly."""
+    # 1) Pre-aggregated intraday summary CSV + Dealer flow CSV with custom vendor headers
+    preagg_intraday = pd.DataFrame(
+        {
+            "TradingDate": ["2026-12-16", "2026-12-17"],
+            "ov_ret": [0.002, -0.001],
+            "intraday_ret": [0.008, -0.004],
+            "open_30m_ret": [0.003, -0.002],
+            "close_60m_ret": [0.004, -0.003],
+            "order_flow_imbalance": [0.35, -0.22],
+            "vol_imb": [0.28, -0.18],
+        }
+    )
+    i_df = IntradaySummaryConverter().convert(preagg_intraday)
+    assert tuple(i_df.columns) == INTRADAY_SUMMARY_COLUMNS
+    assert list(i_df["date"]) == ["2026-12-16", "2026-12-17"]
+    assert i_df.loc[0, "ofi_ratio"] == pytest.approx(0.35)
+    assert i_df["available_at"].notna().all()
+
+    # 2) Raw minute OHLCV aggregation into canonical daily intraday summary
+    minute_bars = pd.DataFrame(
+        {
+            "timestamp": [
+                # Day 1 (2026-12-16 ET = EST = UTC-5)
+                "2026-12-16T14:30:00Z",  # 09:30 ET
+                "2026-12-16T14:55:00Z",  # 09:55 ET (end of first 30m)
+                "2026-12-16T20:00:00Z",  # 15:00 ET (start of last 60m)
+                "2026-12-16T20:59:00Z",  # 15:59 ET (close)
+                # Day 2 (2026-12-17 ET)
+                "2026-12-17T14:30:00Z",  # 09:30 ET (overnight gap from 104 -> 106)
+                "2026-12-17T14:55:00Z",  # 09:55 ET
+                "2026-12-17T20:00:00Z",  # 15:00 ET
+                "2026-12-17T20:59:00Z",  # 15:59 ET
+            ],
+            "open": [100.0, 101.0, 102.0, 103.0, 106.0, 105.0, 104.0, 103.5],
+            "high": [101.5, 102.0, 103.5, 104.5, 106.5, 105.5, 104.5, 104.0],
+            "low": [99.5, 100.5, 101.5, 102.5, 104.5, 104.0, 103.0, 102.0],
+            "close": [101.0, 102.0, 103.0, 104.0, 105.0, 104.5, 103.5, 102.5],
+            "volume": [1000.0, 1000.0, 1000.0, 2000.0, 1500.0, 1000.0, 1000.0, 2500.0],
+        }
+    )
+    m_df = IntradaySummaryConverter().convert(minute_bars)
+    assert tuple(m_df.columns) == INTRADAY_SUMMARY_COLUMNS
+    assert list(m_df["date"]) == ["2026-12-16", "2026-12-17"]
+    assert np.isnan(m_df.loc[0, "overnight_ret"])
+    assert m_df.loc[0, "rth_ret"] == pytest.approx(104.0 / 100.0 - 1.0)
+    assert m_df.loc[0, "first30m_ret"] == pytest.approx(102.0 / 100.0 - 1.0)
+    assert m_df.loc[0, "last60m_ret"] == pytest.approx(104.0 / 102.0 - 1.0)
+    assert m_df.loc[0, "volume_imbalance"] == pytest.approx(1.0)
+    assert m_df.loc[1, "overnight_ret"] == pytest.approx(106.0 / 104.0 - 1.0)
+    assert m_df.loc[1, "rth_ret"] == pytest.approx(102.5 / 106.0 - 1.0)
+    assert m_df.loc[1, "volume_imbalance"] == pytest.approx(-1.0)
+
+    # 3) DealerFlowConverter auto-derives gex_sign when absent and honors gex_multiplier
+    dealer_raw = pd.DataFrame(
+        {
+            "Date": ["2026-12-16", "2026-12-17"],
+            "gamma_exposure": [2.5, -1.8],
+            "0dte_skew": [0.14, 0.31],
+            "vanna": [0.9, -0.6],
+        }
+    )
+    d_df = DealerFlowConverter(DealerFlowColumnMapping(gex_multiplier=1e9)).convert(dealer_raw)
+    assert tuple(d_df.columns) == DEALER_FLOW_COLUMNS
+    assert list(d_df["net_gex"]) == [2.5e9, -1.8e9]
+    assert list(d_df["gex_sign"]) == [1.0, -1.0]
+    assert list(d_df["zero_dte_skew"]) == [0.14, 0.31]
+    assert list(d_df["dealer_vanna"]) == [0.9, -0.6]
+
+    # 4) Local directory registry auto-attaches optional Phase-3 adapters ONLY when files exist
+    empty_dir = tmp_path / "local_without_phase3"
+    empty_dir.mkdir()
+    bundle_none = resolve_providers("local", provider_dir=empty_dir)
+    assert bundle_none.intraday is None
+    assert bundle_none.dealer_flow is None
+
+    full_dir = tmp_path / "local_with_phase3"
+    full_dir.mkdir()
+    preagg_intraday.to_csv(full_dir / "intraday_summary.csv", index=False)
+    dealer_raw.to_parquet(full_dir / "dealer_flow.parquet", index=False)
+
+    bundle_attached = resolve_providers("local", provider_dir=full_dir)
+    assert isinstance(bundle_attached.intraday, LocalDirectoryIntradayAdapter)
+    assert isinstance(bundle_attached.intraday, IntradayMicrostructureProvider)
+    assert isinstance(bundle_attached.dealer_flow, LocalDirectoryDealerFlowAdapter)
+    assert isinstance(bundle_attached.dealer_flow, OptionsDealerFlowProvider)
+
+    got_i = bundle_attached.intraday.fetch_intraday_summary(InstrumentSpec("NQ"), "2026-12-01", "2026-12-31", tmp_path)
+    got_d = bundle_attached.dealer_flow.fetch_dealer_flow(InstrumentSpec("NQ"), "2026-12-01", "2026-12-31", tmp_path)
+    assert tuple(got_i.columns) == INTRADAY_SUMMARY_COLUMNS
+    assert tuple(got_d.columns) == DEALER_FLOW_COLUMNS
+    assert len(got_i) == 2 and len(got_d) == 2
+
+    # 5) Callback adapters satisfy Protocols and normalize custom payloads
+    cb_i = CallbackIntradayAdapter(lambda _spec, _s, _e: preagg_intraday, name="cb_micro")
+    cb_d = CallbackDealerFlowAdapter(lambda _spec, _s, _e: dealer_raw, name="cb_dealer")
+    assert isinstance(cb_i, IntradayMicrostructureProvider)
+    assert isinstance(cb_d, OptionsDealerFlowProvider)
+    assert len(cb_i.fetch_intraday_summary(InstrumentSpec("NQ"), "2026-12-16", "2026-12-17", tmp_path)) == 2
+    assert len(cb_d.fetch_dealer_flow(InstrumentSpec("NQ"), "2026-12-16", "2026-12-17", tmp_path)) == 2

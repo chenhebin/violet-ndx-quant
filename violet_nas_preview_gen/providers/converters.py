@@ -14,12 +14,13 @@ from datetime import date, datetime, timedelta, timezone
 import io
 from pathlib import Path
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
 from .calendar import RuleBasedCmeCalendar
-from .ports import SessionCalendarPort
+from .ports import DEALER_FLOW_COLUMNS, INTRADAY_SUMMARY_COLUMNS, SessionCalendarPort
 
 
 def _load_tabular_input(source: pd.DataFrame | Path | str | bytes) -> pd.DataFrame:
@@ -384,3 +385,485 @@ class SeriesFrameConverter:
             output_value_name=output_value_name,
         )
         return df.to_csv(index=False).encode("utf-8")
+
+
+class WeeklyMacroReleaseConverter(SeriesFrameConverter):
+    """Enforce strict post-release ``AVAILABLE_AT`` timestamps on weekly macro series.
+
+    Federal Reserve H.4.1 balance-sheet series (e.g. ``WALCL``, ``WTREGEN``) carry
+    Wednesday observation dates but are published late Thursday afternoon (16:30 ET,
+    after equity market close). Adding ``release_lag_calendar_days=2`` maps each
+    Wednesday observation to Friday ``00:00:00Z`` (post-Thursday-close / Friday
+    publication), ensuring weekly releases are never visible before publication.
+    """
+
+    def __init__(
+        self,
+        mapping: SeriesColumnMapping | None = None,
+        *,
+        release_lag_calendar_days: int = 2,
+        release_utc_hour: int = 0,
+    ) -> None:
+        if int(release_lag_calendar_days) < 0:
+            raise ValueError("release_lag_calendar_days must be non-negative")
+        if not (0 <= int(release_utc_hour) <= 23):
+            raise ValueError("release_utc_hour must be in [0, 23]")
+        super().__init__(mapping=mapping)
+        self.release_lag_calendar_days = int(release_lag_calendar_days)
+        self.release_utc_hour = int(release_utc_hour)
+
+    def convert(
+        self,
+        source: pd.DataFrame | Path | str | bytes,
+        *,
+        value_columns: tuple[str, ...] = ("CLOSE", "VALUE"),
+        start: str | None = None,
+        end: str | None = None,
+        output_value_name: str = "CLOSE",
+    ) -> pd.DataFrame:
+        out = super().convert(
+            source,
+            value_columns=value_columns,
+            start=start,
+            end=end,
+            output_value_name=output_value_name,
+        )
+        min_avail = (
+            pd.to_datetime(out["DATE"], format="%Y-%m-%d", utc=True)
+            + pd.Timedelta(days=self.release_lag_calendar_days, hours=self.release_utc_hour)
+        )
+        if "AVAILABLE_AT" in out.columns:
+            existing = pd.to_datetime(out["AVAILABLE_AT"], utc=True, errors="coerce")
+            eff_avail = existing.where(existing >= min_avail, min_avail)
+        else:
+            eff_avail = min_avail
+        out["AVAILABLE_AT"] = eff_avail.dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return (
+            out.sort_values(["DATE", "AVAILABLE_AT"], kind="mergesort")
+            .drop_duplicates(["DATE", "AVAILABLE_AT"], keep="last")
+            .reset_index(drop=True)
+        )
+
+
+def _session_close_avail_strings(
+    iso_dates: pd.Series,
+    calendar: SessionCalendarPort,
+    *,
+    default_delay_seconds: int = 0,
+) -> list[str]:
+    valid_dates = [str(d) for d in iso_dates.dropna().unique()]
+    if not valid_dates:
+        return []
+    first_d = date.fromisoformat(min(valid_dates)) - timedelta(days=5)
+    last_d = date.fromisoformat(max(valid_dates)) + timedelta(days=5)
+    cal_sessions = calendar.sessions(first_d, last_d)
+    day_to_close: dict[str, datetime] = {
+        d.isoformat(): close_utc for _stamp, (d, close_utc) in cal_sessions.items()
+    }
+    delay = timedelta(seconds=max(0, int(default_delay_seconds)))
+    avails: list[str] = []
+    for day_str in iso_dates.astype(str):
+        cl_utc = day_to_close.get(day_str)
+        if cl_utc is None:
+            d_obj = date.fromisoformat(day_str)
+            cl_utc = datetime(d_obj.year, d_obj.month, d_obj.day, 22, 0, tzinfo=timezone.utc)
+        avails.append((cl_utc + delay).isoformat())
+    return avails
+
+
+@dataclass(frozen=True)
+class IntradaySummaryColumnMapping:
+    """Declarative column mapping for pre-aggregated or minute-bar intraday feeds."""
+
+    date: str | None = None
+    timestamp: str | None = None
+    overnight_ret: str | None = None
+    rth_ret: str | None = None
+    first30m_ret: str | None = None
+    last60m_ret: str | None = None
+    ofi_ratio: str | None = None
+    volume_imbalance: str | None = None
+    available_at: str | None = None
+    open: str | None = None
+    high: str | None = None
+    low: str | None = None
+    close: str | None = None
+    volume: str | None = None
+    buy_volume: str | None = None
+    sell_volume: str | None = None
+    default_delay_seconds: int = 0
+    market_timezone: str = "America/New_York"
+    row_transform: Callable[[pd.DataFrame], pd.DataFrame] | None = None
+
+
+class IntradaySummaryConverter:
+    """Convert vendor minute/trade OHLCV OR pre-aggregated intraday tables into canonical daily summaries.
+
+    Canonical output columns:
+    ``date, overnight_ret, rth_ret, first30m_ret, last60m_ret, ofi_ratio, volume_imbalance, available_at``
+    """
+
+    _DATE_CANDIDATES = ("DATE", "TRADING_DATE", "SESSION_DATE", "OBSERVATION_DATE")
+    _TS_CANDIDATES = ("TIMESTAMP", "DATETIME", "TS_EVENT", "TIME", "BAR_TIME")
+    _OVERNIGHT_CANDIDATES = ("OVERNIGHT_RET", "OVERNIGHT_RETURN", "OV_RET", "GAP_RET")
+    _RTH_CANDIDATES = ("RTH_RET", "RTH_RETURN", "INTRADAY_RET", "DAY_RET")
+    _FIRST30_CANDIDATES = ("FIRST30M_RET", "FIRST_30M_RET", "OPEN30M_RET", "OPEN_30M_RET")
+    _LAST60_CANDIDATES = ("LAST60M_RET", "LAST_60M_RET", "CLOSE60M_RET", "CLOSE_60M_RET", "MOC_60M_RET")
+    _OFI_CANDIDATES = ("OFI_RATIO", "OFI", "ORDER_FLOW_IMBALANCE", "MICRO_OFI")
+    _VOL_IMB_CANDIDATES = ("VOLUME_IMBALANCE", "VOL_IMBALANCE", "VOL_IMB", "TRADE_IMBALANCE")
+    _AVAIL_CANDIDATES = ("AVAILABLE_AT", "PUBLISHED_AT", "AS_OF_TS", "RELEASE_TS")
+    _OPEN_CANDIDATES = ("OPEN", "O", "OPEN_PRICE")
+    _HIGH_CANDIDATES = ("HIGH", "H", "HIGH_PRICE")
+    _LOW_CANDIDATES = ("LOW", "L", "LOW_PRICE")
+    _CLOSE_CANDIDATES = ("CLOSE", "C", "LAST", "PRICE", "CLOSE_PRICE")
+    _VOL_CANDIDATES = ("VOLUME", "VOL", "V", "SIZE", "QTY")
+    _BUY_VOL_CANDIDATES = ("BUY_VOLUME", "BUY_VOL", "ASK_VOLUME", "UP_VOLUME")
+    _SELL_VOL_CANDIDATES = ("SELL_VOLUME", "SELL_VOL", "BID_VOLUME", "DOWN_VOLUME")
+
+    def __init__(
+        self,
+        mapping: IntradaySummaryColumnMapping | None = None,
+        *,
+        calendar: SessionCalendarPort | None = None,
+    ) -> None:
+        self.mapping = mapping or IntradaySummaryColumnMapping()
+        self.calendar = calendar or RuleBasedCmeCalendar()
+
+    def _convert_minute_bars(
+        self,
+        raw: pd.DataFrame,
+        ts_col: str,
+        *,
+        start: str | None,
+        end: str | None,
+        calendar: SessionCalendarPort,
+    ) -> pd.DataFrame:
+        cols = list(raw.columns)
+        m = self.mapping
+        close_col = _match_column(cols, self._CLOSE_CANDIDATES, explicit=m.close)
+        if close_col is None:
+            raise ValueError(f"Cannot identify close/price column for minute OHLCV input in {cols}")
+        open_col = _match_column(cols, self._OPEN_CANDIDATES, explicit=m.open) or close_col
+        high_col = _match_column(cols, self._HIGH_CANDIDATES, explicit=m.high) or close_col
+        low_col = _match_column(cols, self._LOW_CANDIDATES, explicit=m.low) or close_col
+        vol_col = _match_column(cols, self._VOL_CANDIDATES, explicit=m.volume)
+        buy_col = _match_column(cols, self._BUY_VOL_CANDIDATES, explicit=m.buy_volume)
+        sell_col = _match_column(cols, self._SELL_VOL_CANDIDATES, explicit=m.sell_volume)
+
+        ts_series = raw[ts_col]
+        if pd.api.types.is_numeric_dtype(ts_series):
+            vals = pd.to_numeric(ts_series, errors="coerce")
+            unit = "ms" if float(vals.dropna().abs().median() or 0.0) > 1e11 else "s"
+            ts_utc = pd.to_datetime(vals, unit=unit, utc=True, errors="coerce")
+        else:
+            ts_utc = pd.to_datetime(ts_series, utc=True, errors="coerce")
+
+        tz = ZoneInfo(m.market_timezone)
+        bars = pd.DataFrame(
+            {
+                "_ts_utc": ts_utc,
+                "open": pd.to_numeric(raw[open_col], errors="coerce").astype("float64"),
+                "high": pd.to_numeric(raw[high_col], errors="coerce").astype("float64"),
+                "low": pd.to_numeric(raw[low_col], errors="coerce").astype("float64"),
+                "close": pd.to_numeric(raw[close_col], errors="coerce").astype("float64"),
+                "volume": pd.to_numeric(raw[vol_col], errors="coerce").astype("float64") if vol_col else 1.0,
+            },
+            index=raw.index,
+        )
+        if buy_col is not None and sell_col is not None:
+            bars["buy_volume"] = pd.to_numeric(raw[buy_col], errors="coerce").astype("float64")
+            bars["sell_volume"] = pd.to_numeric(raw[sell_col], errors="coerce").astype("float64")
+
+        bars = bars.dropna(subset=["_ts_utc", "open", "high", "low", "close"]).sort_values("_ts_utc", kind="mergesort")
+        if bars.empty:
+            raise ValueError("No valid minute/trade bars to aggregate into intraday summary")
+
+        local_ts = bars["_ts_utc"].dt.tz_convert(tz)
+        bars["_date"] = local_ts.dt.strftime("%Y-%m-%d")
+        bars["_minute"] = local_ts.dt.hour * 60 + local_ts.dt.minute
+
+        delay = timedelta(seconds=max(0, int(m.default_delay_seconds)))
+        rows: list[dict[str, Any]] = []
+        prev_rth_close: float | None = None
+
+        for day_str, grp in bars.groupby("_date", sort=True):
+            # Standard US equity RTH window: 09:30 (570) through 16:00 (960) ET
+            rth = grp.loc[(grp["_minute"] >= 570) & (grp["_minute"] <= 960)]
+            session_bars = rth if not rth.empty else grp
+            rth_open = float(session_bars["open"].iloc[0])
+            rth_close = float(session_bars["close"].iloc[-1])
+
+            overnight_ret = (
+                (rth_open / prev_rth_close - 1.0)
+                if (prev_rth_close is not None and prev_rth_close > 0.0 and rth_open > 0.0)
+                else np.nan
+            )
+            rth_ret = (rth_close / rth_open - 1.0) if (rth_open > 0.0 and rth_close > 0.0) else np.nan
+
+            f30 = session_bars.loc[(session_bars["_minute"] >= 570) & (session_bars["_minute"] < 600)]
+            if not f30.empty and rth_open > 0.0:
+                first30m_ret = float(f30["close"].iloc[-1]) / rth_open - 1.0
+            else:
+                first30m_ret = np.nan
+
+            l60 = session_bars.loc[(session_bars["_minute"] >= 900) & (session_bars["_minute"] <= 960)]
+            if not l60.empty and float(l60["open"].iloc[0]) > 0.0:
+                last60m_ret = rth_close / float(l60["open"].iloc[0]) - 1.0
+            else:
+                last60m_ret = np.nan
+
+            vols = session_bars["volume"].fillna(0.0).clip(lower=0.0)
+            total_vol = float(vols.sum())
+            if "buy_volume" in session_bars.columns and "sell_volume" in session_bars.columns:
+                b_sum = float(session_bars["buy_volume"].fillna(0.0).sum())
+                s_sum = float(session_bars["sell_volume"].fillna(0.0).sum())
+                denom = b_sum + s_sum
+                ofi_ratio = (b_sum - s_sum) / denom if denom > 0.0 else np.nan
+                vol_imb = ofi_ratio
+            elif total_vol > 0.0:
+                hl = (session_bars["high"] - session_bars["low"]).to_numpy(dtype=float)
+                co = (session_bars["close"] - session_bars["open"]).to_numpy(dtype=float)
+                bar_pos = np.where(
+                    hl > 0.0,
+                    (2.0 * session_bars["close"].to_numpy(dtype=float) - session_bars["high"].to_numpy(dtype=float) - session_bars["low"].to_numpy(dtype=float)) / np.where(hl > 0.0, hl, 1.0),
+                    np.sign(co),
+                )
+                ofi_ratio = float(np.clip(np.sum(bar_pos * vols.to_numpy(dtype=float)) / total_vol, -1.0, 1.0))
+                up_vol = float(vols.loc[session_bars["close"] > session_bars["open"]].sum())
+                dn_vol = float(vols.loc[session_bars["close"] < session_bars["open"]].sum())
+                vol_imb = (up_vol - dn_vol) / total_vol
+            else:
+                ofi_ratio = np.nan
+                vol_imb = np.nan
+
+            last_bar_utc = session_bars["_ts_utc"].iloc[-1].to_pydatetime()
+            d_obj = date.fromisoformat(str(day_str))
+            cal_sessions = calendar.sessions(d_obj - timedelta(days=2), d_obj + timedelta(days=2))
+            cal_close = next((cl for _st, (cd, cl) in cal_sessions.items() if cd == d_obj), None)
+            eff_close = max(last_bar_utc, cal_close) if cal_close is not None else last_bar_utc
+            rows.append(
+                {
+                    "date": str(day_str),
+                    "overnight_ret": overnight_ret,
+                    "rth_ret": rth_ret,
+                    "first30m_ret": first30m_ret,
+                    "last60m_ret": last60m_ret,
+                    "ofi_ratio": ofi_ratio,
+                    "volume_imbalance": vol_imb,
+                    "available_at": (eff_close + delay).isoformat(),
+                }
+            )
+            prev_rth_close = rth_close
+
+        out = pd.DataFrame(rows, columns=list(INTRADAY_SUMMARY_COLUMNS))
+        if start is not None:
+            out = out.loc[out["date"] >= str(start)].copy()
+        if end is not None:
+            out = out.loc[out["date"] <= str(end)].copy()
+        if out.empty:
+            raise ValueError(f"No valid intraday summary rows in requested window [{start}, {end}]")
+        return out.sort_values("date", kind="mergesort").drop_duplicates("date", keep="last").reset_index(drop=True)
+
+    def convert(
+        self,
+        source: pd.DataFrame | Path | str | bytes,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        calendar: SessionCalendarPort | None = None,
+    ) -> pd.DataFrame:
+        raw = _load_tabular_input(source)
+        if self.mapping.row_transform is not None:
+            raw = self.mapping.row_transform(raw)
+        if raw.empty:
+            raise ValueError("Empty intraday microstructure input")
+
+        cal = calendar or self.calendar
+        cols = list(raw.columns)
+        m = self.mapping
+        summary_cols = {
+            "overnight_ret": _match_column(cols, self._OVERNIGHT_CANDIDATES, explicit=m.overnight_ret),
+            "rth_ret": _match_column(cols, self._RTH_CANDIDATES, explicit=m.rth_ret),
+            "first30m_ret": _match_column(cols, self._FIRST30_CANDIDATES, explicit=m.first30m_ret),
+            "last60m_ret": _match_column(cols, self._LAST60_CANDIDATES, explicit=m.last60m_ret),
+            "ofi_ratio": _match_column(cols, self._OFI_CANDIDATES, explicit=m.ofi_ratio),
+            "volume_imbalance": _match_column(cols, self._VOL_IMB_CANDIDATES, explicit=m.volume_imbalance),
+        }
+        has_preagg = any(col is not None for col in summary_cols.values())
+        ts_col = _match_column(cols, self._TS_CANDIDATES, explicit=m.timestamp)
+        close_col = _match_column(cols, self._CLOSE_CANDIDATES, explicit=m.close)
+
+        if not has_preagg and ts_col is not None and close_col is not None:
+            return self._convert_minute_bars(raw, ts_col, start=start, end=end, calendar=cal)
+        if not has_preagg:
+            raise ValueError(
+                f"Input lacks both pre-aggregated intraday summary columns and minute OHLCV timestamp/close columns: {cols}"
+            )
+
+        date_col = _match_column(cols, self._DATE_CANDIDATES, explicit=m.date) or ts_col or cols[0]
+        avail_col = _match_column(cols, self._AVAIL_CANDIDATES, explicit=m.available_at)
+        iso_dates = _normalize_iso_dates(raw[date_col])
+
+        data: dict[str, Any] = {"date": iso_dates}
+        for target_col, src_col in summary_cols.items():
+            if src_col is not None:
+                data[target_col] = pd.to_numeric(raw[src_col], errors="coerce").astype("float64")
+            else:
+                data[target_col] = np.nan
+
+        work = pd.DataFrame(data, index=raw.index)
+        if avail_col is not None:
+            av_parsed = pd.to_datetime(raw[avail_col], utc=True, errors="coerce")
+            work["available_at"] = av_parsed.dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        work = work.dropna(subset=["date"]).copy()
+        if start is not None:
+            work = work.loc[work["date"] >= str(start)].copy()
+        if end is not None:
+            work = work.loc[work["date"] <= str(end)].copy()
+        if work.empty:
+            raise ValueError(f"No valid intraday summary rows in requested window [{start}, {end}]")
+
+        if "available_at" not in work.columns or work["available_at"].isna().any():
+            fallback_avails = _session_close_avail_strings(
+                work["date"], cal, default_delay_seconds=m.default_delay_seconds
+            )
+            if "available_at" not in work.columns:
+                work["available_at"] = fallback_avails
+            else:
+                work["available_at"] = work["available_at"].fillna(pd.Series(fallback_avails, index=work.index))
+
+        return (
+            work[list(INTRADAY_SUMMARY_COLUMNS)]
+            .sort_values(["date", "available_at"], kind="mergesort")
+            .drop_duplicates("date", keep="last")
+            .reset_index(drop=True)
+        )
+
+
+@dataclass(frozen=True)
+class DealerFlowColumnMapping:
+    """Declarative column mapping for third-party options dealer positioning / GEX feeds."""
+
+    date: str | None = None
+    net_gex: str | None = None
+    gex_sign: str | None = None
+    zero_dte_skew: str | None = None
+    dealer_vanna: str | None = None
+    available_at: str | None = None
+    gex_multiplier: float = 1.0
+    default_delay_seconds: int = 0
+    row_transform: Callable[[pd.DataFrame], pd.DataFrame] | None = None
+
+
+class DealerFlowConverter:
+    """Convert vendor GEX / 0DTE skew CSV/Parquet/JSON/DataFrame into canonical dealer-flow tables.
+
+    Canonical output columns:
+    ``date, net_gex, gex_sign, zero_dte_skew, dealer_vanna, available_at``
+    """
+
+    _DATE_CANDIDATES = ("DATE", "TRADING_DATE", "SESSION_DATE", "OBSERVATION_DATE", "DATETIME", "TIME", "TIMESTAMP")
+    _GEX_CANDIDATES = ("NET_GEX", "GEX", "GAMMA_EXPOSURE", "NET_GAMMA", "TOTAL_GEX", "DEALER_GEX")
+    _GEX_SIGN_CANDIDATES = ("GEX_SIGN", "GAMMA_SIGN", "GEX_REGIME")
+    _ZERO_DTE_SKEW_CANDIDATES = ("ZERO_DTE_SKEW", "0DTE_SKEW", "SKEW_0DTE", "DTE0_SKEW", "INTRADAY_SKEW")
+    _VANNA_CANDIDATES = ("DEALER_VANNA", "NET_VANNA", "VANNA", "VANNA_EXPOSURE")
+    _AVAIL_CANDIDATES = ("AVAILABLE_AT", "PUBLISHED_AT", "AS_OF_TS", "RELEASE_TS")
+
+    def __init__(
+        self,
+        mapping: DealerFlowColumnMapping | None = None,
+        *,
+        calendar: SessionCalendarPort | None = None,
+    ) -> None:
+        self.mapping = mapping or DealerFlowColumnMapping()
+        self.calendar = calendar or RuleBasedCmeCalendar()
+
+    def convert(
+        self,
+        source: pd.DataFrame | Path | str | bytes,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        calendar: SessionCalendarPort | None = None,
+    ) -> pd.DataFrame:
+        raw = _load_tabular_input(source)
+        if self.mapping.row_transform is not None:
+            raw = self.mapping.row_transform(raw)
+        if raw.empty:
+            raise ValueError("Empty options dealer flow input")
+
+        cal = calendar or self.calendar
+        cols = list(raw.columns)
+        m = self.mapping
+        date_col = _match_column(cols, self._DATE_CANDIDATES, explicit=m.date) or cols[0]
+        gex_col = _match_column(cols, self._GEX_CANDIDATES, explicit=m.net_gex)
+        sign_col = _match_column(cols, self._GEX_SIGN_CANDIDATES, explicit=m.gex_sign)
+        skew_col = _match_column(cols, self._ZERO_DTE_SKEW_CANDIDATES, explicit=m.zero_dte_skew)
+        vanna_col = _match_column(cols, self._VANNA_CANDIDATES, explicit=m.dealer_vanna)
+        avail_col = _match_column(cols, self._AVAIL_CANDIDATES, explicit=m.available_at)
+
+        if all(c is None for c in (gex_col, sign_col, skew_col, vanna_col)):
+            raise ValueError(f"Cannot identify any dealer flow / GEX columns in {cols}")
+
+        iso_dates = _normalize_iso_dates(raw[date_col])
+        net_gex = (
+            pd.to_numeric(raw[gex_col], errors="coerce").astype("float64") * float(m.gex_multiplier)
+            if gex_col is not None
+            else pd.Series(np.nan, index=raw.index, dtype="float64")
+        )
+        if sign_col is not None:
+            gex_sign = pd.to_numeric(raw[sign_col], errors="coerce").astype("float64")
+        else:
+            gex_sign = pd.Series(
+                np.where(np.isfinite(net_gex.to_numpy(dtype=float)), np.sign(net_gex.to_numpy(dtype=float)), np.nan),
+                index=raw.index,
+                dtype="float64",
+            )
+        zero_dte_skew = (
+            pd.to_numeric(raw[skew_col], errors="coerce").astype("float64")
+            if skew_col is not None
+            else pd.Series(np.nan, index=raw.index, dtype="float64")
+        )
+        dealer_vanna = (
+            pd.to_numeric(raw[vanna_col], errors="coerce").astype("float64")
+            if vanna_col is not None
+            else pd.Series(np.nan, index=raw.index, dtype="float64")
+        )
+
+        work = pd.DataFrame(
+            {
+                "date": iso_dates,
+                "net_gex": net_gex,
+                "gex_sign": gex_sign,
+                "zero_dte_skew": zero_dte_skew,
+                "dealer_vanna": dealer_vanna,
+            },
+            index=raw.index,
+        )
+        if avail_col is not None:
+            av_parsed = pd.to_datetime(raw[avail_col], utc=True, errors="coerce")
+            work["available_at"] = av_parsed.dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+        work = work.dropna(subset=["date"]).copy()
+        if start is not None:
+            work = work.loc[work["date"] >= str(start)].copy()
+        if end is not None:
+            work = work.loc[work["date"] <= str(end)].copy()
+        if work.empty:
+            raise ValueError(f"No valid dealer flow rows in requested window [{start}, {end}]")
+
+        if "available_at" not in work.columns or work["available_at"].isna().any():
+            fallback_avails = _session_close_avail_strings(
+                work["date"], cal, default_delay_seconds=m.default_delay_seconds
+            )
+            if "available_at" not in work.columns:
+                work["available_at"] = fallback_avails
+            else:
+                work["available_at"] = work["available_at"].fillna(pd.Series(fallback_avails, index=work.index))
+
+        return (
+            work[list(DEALER_FLOW_COLUMNS)]
+            .sort_values(["date", "available_at"], kind="mergesort")
+            .drop_duplicates("date", keep="last")
+            .reset_index(drop=True)
+        )

@@ -43,13 +43,18 @@ from .calibration import NAT_NS, parse_avail_ns, parse_session_dates_ns, validat
 from .project import ROOT, digest, now, write_json
 from .providers import (
     CONTEXT_SPECS_BY_STORAGE_FILE,
+    DEALER_FLOW_FILENAMES,
     DOMAIN_CONTEXT_SPECS,
+    INTRADAY_SUMMARY_FILENAMES,
     BarFrameConverter,
     ContextDataProvider,
+    DealerFlowConverter,
     InstrumentSpec,
+    IntradaySummaryConverter,
     MarketDataProvider,
     ProviderBundle,
     TradingViewMarketAdapter,
+    WeeklyMacroReleaseConverter,
     resolve_context_provider,
     resolve_market_provider,
 )
@@ -70,6 +75,12 @@ REQUIRED_CONTEXT_FILES: tuple[str, ...] = (
 
 _MAX_CARRY_SESSIONS = 5
 _MAX_CALENDAR_STALENESS = pd.Timedelta(days=10)
+_WEEKLY_MACRO_CARRY_SESSIONS = 10
+_WEEKLY_MACRO_CALENDAR_STALENESS = pd.Timedelta(days=16)
+# Verified FRED units: WALCL & WTREGEN are reported in Millions of USD; RRPONTSYD is in Billions of USD.
+_FRED_WALCL_TO_BILLIONS = 1e-3
+_FRED_TGA_TO_BILLIONS = 1e-3
+_FRED_RRP_TO_BILLIONS = 1.0
 _PEER_UNVALIDATED_GAP_THRESHOLD = 0.12
 _SQRT_252 = float(np.sqrt(252.0))
 _GK_COEFF = float(2.0 * np.log(2.0) - 1.0)
@@ -88,10 +99,16 @@ CBOE_URLS: dict[str, str] = {
 FRED_URLS: dict[str, str] = {
     "hy_oas.csv": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=BAMLH0A0HYM2&cosd=1996-12-31",
     "baa10y.csv": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=BAA10Y",
+    "fed_walcl.csv": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=WALCL",
+    "fed_tga.csv": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=WTREGEN",
+    "fed_rrp.csv": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=RRPONTSYD",
 }
 
 _AUX_CSV_SERIES_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("baa10y", "baa10y.csv", ("BAA10Y", "CLOSE")),
+    ("fed_walcl", "fed_walcl.csv", ("WALCL", "CLOSE", "VALUE")),
+    ("fed_tga", "fed_tga.csv", ("WTREGEN", "CLOSE", "VALUE")),
+    ("fed_rrp", "fed_rrp.csv", ("RRPONTSYD", "CLOSE", "VALUE")),
 )
 
 TV_SYMBOLS: dict[str, str] = {
@@ -101,6 +118,9 @@ TV_SYMBOLS: dict[str, str] = {
     "tv_rty.parquet": "CME_MINI:RTY1!",
     "tv_us10y.parquet": "TVC:US10Y",
     "tv_us02y.parquet": "TVC:US02Y",
+    "tv_ndxe.parquet": "NASDAQ:NDXE",
+    "tv_ndx.parquet": "NASDAQ:NDX",
+    "tv_sox.parquet": "NASDAQ:SOX",
 }
 
 _PEER_CONTINUOUS_SPECS: dict[str, tuple[str, str, str]] = {
@@ -187,6 +207,27 @@ NQ_CONTEXT_FEATURES: tuple[str, ...] = (
     "short_term_inversion_l1",
     "hy_oas_z60_l1",
     "nq_rty_ret20",
+)
+
+NQ_MACRO_BREADTH_FEATURES: tuple[str, ...] = (
+    # Fed Net Liquidity (WALCL - TGA - RRP in Billions USD, weekly H.4.1 release lag + Lag-1)
+    "net_liq_chg20_l1",
+    "net_liq_accel20_l1",
+    "net_liq_z252_l1",
+    # Nasdaq-100 equal-weight vs cap-weight breadth (NDXE / NDX, Lag-1)
+    "breadth_eq_cap_ret20_l1",
+    "breadth_eq_cap_accel_l1",
+    # Semiconductor leadership (SOX / NDX, Lag-1)
+    "semi_lead_ret20_l1",
+    "semi_lead_z60_l1",
+)
+
+OPTIONAL_MICRO_DEALER_FEATURES: tuple[str, ...] = (
+    "micro_ofi_l1",
+    "micro_last60m_l1",
+    "dealer_net_gex_l1",
+    "dealer_gex_sign_l1",
+    "dealer_zero_dte_skew_l1",
 )
 
 PURE_NQ_EXTRA_FEATURES: tuple[str, ...] = (
@@ -314,6 +355,45 @@ def _read_csv_series(path: Path, preferred_value_cols: tuple[str, ...]) -> pd.Da
 
 
 _DEFAULT_BAR_CONVERTER = BarFrameConverter()
+_DEFAULT_WEEKLY_MACRO_CONVERTER = WeeklyMacroReleaseConverter(release_lag_calendar_days=2)
+_DEFAULT_INTRADAY_CONVERTER = IntradaySummaryConverter()
+_DEFAULT_DEALER_FLOW_CONVERTER = DealerFlowConverter()
+
+
+def _read_weekly_macro_series(
+    path: Path,
+    preferred_value_cols: tuple[str, ...],
+    *,
+    release_lag_calendar_days: int = 2,
+) -> pd.DataFrame | None:
+    """Read a weekly macro series enforcing strict post-release ``available_at`` timestamps."""
+    converter = (
+        _DEFAULT_WEEKLY_MACRO_CONVERTER
+        if int(release_lag_calendar_days) == 2
+        else WeeklyMacroReleaseConverter(release_lag_calendar_days=release_lag_calendar_days)
+    )
+    try:
+        conv = converter.convert(path, value_columns=preferred_value_cols, output_value_name="VALUE")
+    except Exception:
+        return None
+    if conv.empty:
+        return None
+    frame = pd.DataFrame(
+        {
+            "_dt": _parse_dates_ns(conv["DATE"]),
+            "_val": pd.to_numeric(conv["VALUE"], errors="coerce").astype("float64"),
+            "_avail_ns": parse_avail_ns(conv["AVAILABLE_AT"]),
+        }
+    )
+    frame = frame.dropna(subset=["_dt", "_val"])
+    frame = frame.loc[frame["_avail_ns"] != NAT_NS]
+    if frame.empty:
+        return None
+    return (
+        frame.sort_values(["_dt", "_avail_ns"], kind="mergesort")
+        .drop_duplicates(["_dt", "_avail_ns"], keep="last")
+        .reset_index(drop=True)
+    )
 
 
 def _read_tv_parquet(path: Path) -> pd.DataFrame | None:
@@ -420,6 +500,8 @@ def _causal_align_series(
     market_avail_ns: np.ndarray | None = None,
     *,
     return_segments: bool = False,
+    max_carry_sessions: int = _MAX_CARRY_SESSIONS,
+    max_calendar_staleness: pd.Timedelta = _MAX_CALENDAR_STALENESS,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray | None]:
     """Find the newest source date known at each cutoff, subject to both age limits."""
     dates = market_dt_sorted["_dt"].to_numpy()
@@ -447,8 +529,8 @@ def _causal_align_series(
         rows = rows[match[rows] >= 0]
         idx = match[rows]
         fresh = (
-            (rows - src_session[idx] <= _MAX_CARRY_SESSIONS)
-            & (dates[rows] - src_dates[idx] <= _MAX_CALENDAR_STALENESS.to_timedelta64())
+            (rows - src_session[idx] <= max_carry_sessions)
+            & (dates[rows] - src_dates[idx] <= max_calendar_staleness.to_timedelta64())
         )
         rows, idx = rows[fresh], idx[fresh]
         if not gated:
@@ -879,6 +961,221 @@ def build_nq_context_features(
     out = features[list(NQ_CONTEXT_FEATURES)].replace([np.inf, -np.inf], np.nan)
     if "available_at" in market_df.columns:
         unknown_cutoff = parse_avail_ns(market_df["available_at"]) == NAT_NS
+        if np.any(unknown_cutoff):
+            out.iloc[np.flatnonzero(unknown_cutoff), :] = np.nan
+    return out
+
+
+def build_nq_macro_breadth_features(
+    market_df: pd.DataFrame,
+    context_dir: Path | str | None = None,
+) -> pd.DataFrame:
+    """Build strictly PIT macro liquidity and equity breadth/semiconductor features.
+
+    Features returned (all strictly Lag-1):
+    - ``net_liq_chg20_l1``: 20-session log change in Fed Net Liquidity
+      ``(WALCL / 1000 - WTREGEN / 1000 - RRPONTSYD)`` in Billions USD.
+      Weekly H.4.1 inputs (``WALCL``, ``WTREGEN``) enforce a +2 calendar-day
+      post-release lag (Wednesday observation -> Friday publication) via
+      ``WeeklyMacroReleaseConverter`` *before* applying Lag-1.
+    - ``net_liq_accel20_l1``: ``net_liq_chg20_l1 - net_liq_chg20_l1.shift(20)``.
+    - ``net_liq_z252_l1``: causal 252-session rolling z-score of ``net_liq_chg20_l1``.
+    - ``breadth_eq_cap_ret20_l1``: 20-session log return of ``NDXE / NDX`` (Lag-1).
+    - ``breadth_eq_cap_accel_l1``: 5-session minus 0.25 * 20-session log return of ``NDXE / NDX`` (Lag-1).
+    - ``semi_lead_ret20_l1``: 20-session log return of ``SOX / NDX`` (Lag-1).
+    - ``semi_lead_z60_l1``: causal 60-session rolling z-score of ``semi_lead_ret20_l1``.
+
+    Missing directories or individual optional files degrade cleanly to ``NaN``.
+    """
+    if market_df.empty:
+        return pd.DataFrame(index=market_df.index, columns=list(NQ_MACRO_BREADTH_FEATURES), dtype="float64")
+
+    dates = _validate_market_dates(market_df)
+    work = pd.DataFrame({"_dt": dates.to_numpy()})
+    explicit_avail = parse_avail_ns(market_df["available_at"]) if "available_at" in market_df else None
+    weekly_avail = (
+        explicit_avail
+        if explicit_avail is not None
+        else parse_avail_ns(dates.dt.strftime("%Y-%m-%d") + "T22:00:00+00:00")
+    )
+
+    walcl_path = _resolve_file("fed_walcl.csv", context_dir=context_dir)
+    tga_path = _resolve_file("fed_tga.csv", context_dir=context_dir)
+    rrp_path = _resolve_file("fed_rrp.csv", context_dir=context_dir)
+
+    walcl_df = _read_weekly_macro_series(walcl_path, ("WALCL", "CLOSE", "VALUE")) if walcl_path is not None else None
+    tga_df = _read_weekly_macro_series(tga_path, ("WTREGEN", "CLOSE", "VALUE")) if tga_path is not None else None
+    rrp_df = _read_csv_series(rrp_path, ("RRPONTSYD", "CLOSE", "VALUE")) if rrp_path is not None else None
+
+    walcl_arr = _causal_align_series(
+        work,
+        walcl_df,
+        weekly_avail,
+        max_carry_sessions=_WEEKLY_MACRO_CARRY_SESSIONS,
+        max_calendar_staleness=_WEEKLY_MACRO_CALENDAR_STALENESS,
+    )
+    tga_arr = _causal_align_series(
+        work,
+        tga_df,
+        weekly_avail,
+        max_carry_sessions=_WEEKLY_MACRO_CARRY_SESSIONS,
+        max_calendar_staleness=_WEEKLY_MACRO_CALENDAR_STALENESS,
+    )
+    rrp_arr = _causal_align_series(work, rrp_df, explicit_avail)
+
+    walcl_bn = pd.Series(walcl_arr, index=market_df.index, dtype="float64") * _FRED_WALCL_TO_BILLIONS
+    tga_bn = pd.Series(tga_arr, index=market_df.index, dtype="float64") * _FRED_TGA_TO_BILLIONS
+    rrp_bn = pd.Series(rrp_arr, index=market_df.index, dtype="float64") * _FRED_RRP_TO_BILLIONS
+
+    # Strict Lag-1 shift BEFORE derived returns, accelerations, and rolling z-scores
+    net_liq_l1 = (walcl_bn - tga_bn - rrp_bn).shift(1)
+    pos_liq_l1 = net_liq_l1.where(net_liq_l1 > 0.0)
+    net_liq_chg20_l1 = np.log(pos_liq_l1 / pos_liq_l1.shift(20))
+    net_liq_accel20_l1 = net_liq_chg20_l1 - net_liq_chg20_l1.shift(20)
+    net_liq_z252_l1 = _rolling_zscore(net_liq_chg20_l1, 252)
+
+    ndxe_path = _resolve_file("tv_ndxe.parquet", context_dir=context_dir)
+    ndx_path = _resolve_file("tv_ndx.parquet", context_dir=context_dir)
+    sox_path = _resolve_file("tv_sox.parquet", context_dir=context_dir)
+
+    ndxe_arr = _causal_align_series(
+        work, _read_tv_close_series(ndxe_path) if ndxe_path is not None else None, explicit_avail
+    )
+    ndx_arr = _causal_align_series(
+        work, _read_tv_close_series(ndx_path) if ndx_path is not None else None, explicit_avail
+    )
+    sox_arr = _causal_align_series(
+        work, _read_tv_close_series(sox_path) if sox_path is not None else None, explicit_avail
+    )
+
+    ndxe_l1 = pd.Series(ndxe_arr, index=market_df.index, dtype="float64").shift(1)
+    ndx_l1 = pd.Series(ndx_arr, index=market_df.index, dtype="float64").shift(1)
+    sox_l1 = pd.Series(sox_arr, index=market_df.index, dtype="float64").shift(1)
+
+    pos_ndx_l1 = ndx_l1.where(ndx_l1 > 0.0)
+    eq_cap_ratio_l1 = ndxe_l1.where(ndxe_l1 > 0.0) / pos_ndx_l1
+    breadth_eq_cap_ret20_l1 = np.log(eq_cap_ratio_l1 / eq_cap_ratio_l1.shift(20))
+    breadth_eq_cap_ret5_l1 = np.log(eq_cap_ratio_l1 / eq_cap_ratio_l1.shift(5))
+    breadth_eq_cap_accel_l1 = breadth_eq_cap_ret5_l1 - 0.25 * breadth_eq_cap_ret20_l1
+
+    semi_ratio_l1 = sox_l1.where(sox_l1 > 0.0) / pos_ndx_l1
+    semi_lead_ret20_l1 = np.log(semi_ratio_l1 / semi_ratio_l1.shift(20))
+    semi_lead_z60_l1 = _rolling_zscore(semi_lead_ret20_l1, 60)
+
+    out = pd.DataFrame(
+        {
+            "net_liq_chg20_l1": net_liq_chg20_l1,
+            "net_liq_accel20_l1": net_liq_accel20_l1,
+            "net_liq_z252_l1": net_liq_z252_l1,
+            "breadth_eq_cap_ret20_l1": breadth_eq_cap_ret20_l1,
+            "breadth_eq_cap_accel_l1": breadth_eq_cap_accel_l1,
+            "semi_lead_ret20_l1": semi_lead_ret20_l1,
+            "semi_lead_z60_l1": semi_lead_z60_l1,
+        },
+        index=market_df.index,
+        dtype="float64",
+    )[list(NQ_MACRO_BREADTH_FEATURES)].replace([np.inf, -np.inf], np.nan)
+
+    if explicit_avail is not None:
+        unknown_cutoff = explicit_avail == NAT_NS
+        if np.any(unknown_cutoff):
+            out.iloc[np.flatnonzero(unknown_cutoff), :] = np.nan
+    return out
+
+
+def _resolve_optional_filenames(
+    filenames: tuple[str, ...],
+    context_dir: Path | str | None = None,
+) -> Path | None:
+    for directory in _candidate_dirs(context_dir):
+        for name in filenames:
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _align_table_column_l1(
+    work: pd.DataFrame,
+    table: pd.DataFrame | None,
+    col_name: str,
+    market_avail: np.ndarray | None,
+    index: pd.Index,
+) -> pd.Series:
+    if table is None or table.empty or col_name not in table.columns:
+        return pd.Series(np.nan, index=index, dtype="float64")
+    data: dict[str, Any] = {
+        "_dt": _parse_dates_ns(table["date"]),
+        "_val": pd.to_numeric(table[col_name], errors="coerce").astype("float64"),
+    }
+    if "available_at" in table.columns:
+        data["_avail_ns"] = parse_avail_ns(table["available_at"])
+    series_df = pd.DataFrame(data).dropna(subset=["_dt", "_val"])
+    if "_avail_ns" in series_df.columns:
+        series_df = series_df.loc[series_df["_avail_ns"] != NAT_NS]
+        series_df = (
+            series_df.sort_values(["_dt", "_avail_ns"], kind="mergesort")
+            .drop_duplicates(["_dt", "_avail_ns"], keep="last")
+            .reset_index(drop=True)
+        )
+    else:
+        series_df = (
+            series_df.sort_values("_dt", kind="mergesort")
+            .drop_duplicates("_dt", keep="last")
+            .reset_index(drop=True)
+        )
+    aligned = _causal_align_series(work, series_df, market_avail)
+    return pd.Series(aligned, index=index, dtype="float64").shift(1)
+
+
+def load_optional_micro_dealer_features(
+    market_df: pd.DataFrame,
+    context_dir: Path | str | None = None,
+) -> pd.DataFrame:
+    """Load optional Phase-3 intraday microstructure and options dealer-flow features (Lag-1 PIT).
+
+    Returns a DataFrame indexed identically to ``market_df`` with columns:
+    ``micro_ofi_l1, micro_last60m_l1, dealer_net_gex_l1, dealer_gex_sign_l1, dealer_zero_dte_skew_l1``.
+    Gracefully stays ``NaN`` whenever optional ``intraday_summary.*`` or ``dealer_flow.*``
+    files are absent.
+    """
+    if market_df.empty:
+        return pd.DataFrame(index=market_df.index, columns=list(OPTIONAL_MICRO_DEALER_FEATURES), dtype="float64")
+
+    dates = _validate_market_dates(market_df)
+    work = pd.DataFrame({"_dt": dates.to_numpy()})
+    explicit_avail = parse_avail_ns(market_df["available_at"]) if "available_at" in market_df else None
+
+    intraday_df: pd.DataFrame | None = None
+    intraday_path = _resolve_optional_filenames(INTRADAY_SUMMARY_FILENAMES, context_dir=context_dir)
+    if intraday_path is not None:
+        try:
+            intraday_df = _DEFAULT_INTRADAY_CONVERTER.convert(intraday_path)
+        except Exception:
+            intraday_df = None
+
+    dealer_df: pd.DataFrame | None = None
+    dealer_path = _resolve_optional_filenames(DEALER_FLOW_FILENAMES, context_dir=context_dir)
+    if dealer_path is not None:
+        try:
+            dealer_df = _DEFAULT_DEALER_FLOW_CONVERTER.convert(dealer_path)
+        except Exception:
+            dealer_df = None
+
+    out = pd.DataFrame(
+        {
+            "micro_ofi_l1": _align_table_column_l1(work, intraday_df, "ofi_ratio", explicit_avail, market_df.index),
+            "micro_last60m_l1": _align_table_column_l1(work, intraday_df, "last60m_ret", explicit_avail, market_df.index),
+            "dealer_net_gex_l1": _align_table_column_l1(work, dealer_df, "net_gex", explicit_avail, market_df.index),
+            "dealer_gex_sign_l1": _align_table_column_l1(work, dealer_df, "gex_sign", explicit_avail, market_df.index),
+            "dealer_zero_dte_skew_l1": _align_table_column_l1(work, dealer_df, "zero_dte_skew", explicit_avail, market_df.index),
+        },
+        index=market_df.index,
+        dtype="float64",
+    )[list(OPTIONAL_MICRO_DEALER_FEATURES)].replace([np.inf, -np.inf], np.nan)
+
+    if explicit_avail is not None:
+        unknown_cutoff = explicit_avail == NAT_NS
         if np.any(unknown_cutoff):
             out.iloc[np.flatnonzero(unknown_cutoff), :] = np.nan
     return out
@@ -1877,17 +2174,21 @@ __all__ = [
     "DEFAULT_CONTEXT_DIR",
     "FRED_URLS",
     "NQ_CONTEXT_FEATURES",
+    "NQ_MACRO_BREADTH_FEATURES",
+    "OPTIONAL_MICRO_DEALER_FEATURES",
     "PANEL_FEATURES",
     "PURE_NQ_EXTRA_FEATURES",
     "REQUIRED_CONTEXT_FILES",
     "TV_SYMBOLS",
     "build_nq_context_features",
+    "build_nq_macro_breadth_features",
     "build_panel_feature_matrix",
     "build_peer_panel_frames",
     "build_pure_nq_extra_features",
     "check_context_freshness",
     "get_lagged_implied_daily_vol",
     "load_aligned_nq_context",
+    "load_optional_micro_dealer_features",
     "prune_context_snapshots",
     "sync_nq_context",
 ]

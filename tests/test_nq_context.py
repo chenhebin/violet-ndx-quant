@@ -13,17 +13,21 @@ from violet_nas_preview_gen.nq_context import (
     DEFAULT_CONTEXT_DIR,
     FRED_URLS,
     NQ_CONTEXT_FEATURES,
+    NQ_MACRO_BREADTH_FEATURES,
+    OPTIONAL_MICRO_DEALER_FEATURES,
     PANEL_FEATURES,
     PURE_NQ_EXTRA_FEATURES,
     REQUIRED_CONTEXT_FILES,
     TV_SYMBOLS,
     build_nq_context_features,
+    build_nq_macro_breadth_features,
     build_panel_feature_matrix,
     build_peer_panel_frames,
     build_pure_nq_extra_features,
     check_context_freshness,
     get_lagged_implied_daily_vol,
     load_aligned_nq_context,
+    load_optional_micro_dealer_features,
     sync_nq_context,
 )
 
@@ -1475,3 +1479,268 @@ def test_sync_nq_context_incremental_tv_fetch_and_snapshot_pruning(
     remaining = sorted(p.name for p in (proj.data / "context" / "snapshots").iterdir() if p.is_dir())
     assert remaining == sorted([r2["snapshot_id"], r3["snapshot_id"]])
     assert (proj.data / "context" / "latest").resolve().name == r3["snapshot_id"]
+
+
+def _write_synthetic_macro_breadth(ctx_dir: Path, dates: pd.Series, seed: int = 8801) -> None:
+    """Write weekly Wednesday FRED WALCL/WTREGEN (Millions USD), daily RRP (Billions USD), and NDXE/NDX/SOX."""
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    n = len(dates)
+    dt = pd.to_datetime(dates)
+    iso_dates = dt.dt.strftime("%Y-%m-%d")
+
+    # Weekly Wednesday observations for WALCL (Millions USD) and WTREGEN (Millions USD)
+    wed_dates = pd.date_range(dt.iloc[0] - pd.Timedelta(days=14), dt.iloc[-1], freq="W-WED")
+    n_wed = len(wed_dates)
+    walcl_m = 7_000_000.0 + np.cumsum(rng.normal(2_500.0, 28_000.0, n_wed))  # ~7T in millions USD
+    tga_m = np.clip(750_000.0 + np.cumsum(rng.normal(0.0, 22_000.0, n_wed)), 150_000.0, 1_500_000.0)
+    pd.DataFrame({"observation_date": wed_dates.strftime("%Y-%m-%d"), "WALCL": walcl_m}).to_csv(
+        ctx_dir / "fed_walcl.csv", index=False
+    )
+    pd.DataFrame({"observation_date": wed_dates.strftime("%Y-%m-%d"), "WTREGEN": tga_m}).to_csv(
+        ctx_dir / "fed_tga.csv", index=False
+    )
+
+    # Daily RRPONTSYD in Billions USD
+    rrp_bn = np.clip(350.0 + np.cumsum(rng.normal(0.0, 12.0, n)), 5.0, 2500.0)
+    pd.DataFrame({"observation_date": iso_dates, "RRPONTSYD": rrp_bn}).to_csv(
+        ctx_dir / "fed_rrp.csv", index=False
+    )
+
+    def _idx_parquet(symbol: str, closes: np.ndarray, fname: str) -> None:
+        pd.DataFrame(
+            {
+                "date": iso_dates,
+                "symbol": symbol,
+                "open": closes * 0.999,
+                "high": closes * 1.005,
+                "low": closes * 0.995,
+                "close": closes,
+                "volume": 0.0,
+                "available_at": (dt + pd.Timedelta(hours=22)).dt.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                "complete": True,
+            }
+        ).to_parquet(ctx_dir / fname, index=False)
+
+    ndx = 18_000.0 * np.exp(np.cumsum(rng.normal(0.0004, 0.011, n)))
+    ndxe = 7_500.0 * np.exp(np.cumsum(rng.normal(0.0003, 0.010, n)))
+    sox = 5_000.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.016, n)))
+    _idx_parquet("NASDAQ:NDXE", ndxe, "tv_ndxe.parquet")
+    _idx_parquet("NASDAQ:NDX", ndx, "tv_ndx.parquet")
+    _idx_parquet("NASDAQ:SOX", sox, "tv_sox.parquet")
+
+
+def test_macro_breadth_fred_unit_normalization_and_exact_formulas(tmp_path: Path) -> None:
+    """Verify exact FRED unit normalization (WALCL/1000 - WTREGEN/1000 - RRPONTSYD) and breadth/semi formulas."""
+    market = _synthetic_market(n=340, start="2020-01-02", seed=8801)
+    market["available_at"] = pd.to_datetime(market["date"], utc=True) + pd.Timedelta(hours=22)
+    _write_synthetic_macro_breadth(tmp_path, market["date"], seed=8801)
+
+    feats = build_nq_macro_breadth_features(market, context_dir=tmp_path)
+    assert tuple(feats.columns) == NQ_MACRO_BREADTH_FEATURES
+    assert len(feats) == len(market)
+    # After 252-day z-score warmup + 20-day diff + Lag-1, all 7 features must be finite on the tail
+    tail = feats.tail(30)
+    assert tail.notna().all().all(), tail.isna().sum().to_dict()
+
+    # Exact unit-normalization check: constant WALCL=7,000,000M ($7000B), TGA=500,000M ($500B) -> WALCL-TGA=$6500B.
+    # Step RRPONTSYD from 500B (net_liq = 6000B) to 1100B (net_liq = 5400B) -> log(5400/6000) = log(0.9).
+    unit_dir = tmp_path / "unit_check"
+    unit_dir.mkdir()
+    dt = pd.to_datetime(market["date"])
+    wed_dates = pd.date_range(dt.iloc[0] - pd.Timedelta(days=14), dt.iloc[-1], freq="W-WED")
+    pd.DataFrame({"observation_date": wed_dates.strftime("%Y-%m-%d"), "WALCL": 7_000_000.0}).to_csv(
+        unit_dir / "walcl.csv", index=False
+    )
+    pd.DataFrame({"observation_date": wed_dates.strftime("%Y-%m-%d"), "WTREGEN": 500_000.0}).to_csv(
+        unit_dir / "wtregen.csv", index=False
+    )
+    rrp_vals = np.where(np.arange(len(market)) < 40, 500.0, 1100.0)
+    pd.DataFrame({"observation_date": market["date"], "RRPONTSYD": rrp_vals}).to_csv(
+        unit_dir / "rrpontsyd.csv", index=False
+    )
+    # Also verify vendor-neutral ETF aliases qqqe.csv / qqq.csv / smh.csv work seamlessly
+    idx_n = len(market)
+    pd.DataFrame({"Date": market["date"], "Close": 100.0 * (1.002 ** np.arange(idx_n))}).to_csv(
+        unit_dir / "qqqe.csv", index=False
+    )
+    pd.DataFrame({"Date": market["date"], "Close": 100.0 * (1.001 ** np.arange(idx_n))}).to_csv(
+        unit_dir / "qqq.csv", index=False
+    )
+    pd.DataFrame({"Date": market["date"], "Close": 100.0 * (1.003 ** np.arange(idx_n))}).to_csv(
+        unit_dir / "smh.csv", index=False
+    )
+
+    u_feats = build_nq_macro_breadth_features(market, context_dir=unit_dir)
+    # Row 40 still observes t-1=39 (RRP=500 -> net_liq=6000 -> chg20=0.0); row 41 observes t-1=40 (RRP=1100 -> 5400)
+    assert u_feats.loc[40, "net_liq_chg20_l1"] == pytest.approx(0.0, abs=1e-12)
+    assert u_feats.loc[41, "net_liq_chg20_l1"] == pytest.approx(np.log(5400.0 / 6000.0), rel=1e-10)
+    # Acceleration on row 41: chg20(41) - chg20(21) = log(0.9) - 0.0
+    assert u_feats.loc[41, "net_liq_accel20_l1"] == pytest.approx(np.log(5400.0 / 6000.0), rel=1e-10)
+    # Breadth log return of constant geometric ratio (1.002/1.001)^20 -> accel is exactly 0.0
+    expected_eq_cap_20 = 20.0 * np.log(1.002 / 1.001)
+    assert u_feats.loc[45, "breadth_eq_cap_ret20_l1"] == pytest.approx(expected_eq_cap_20, rel=1e-10)
+    assert u_feats.loc[45, "breadth_eq_cap_accel_l1"] == pytest.approx(0.0, abs=1e-12)
+    expected_semi_20 = 20.0 * np.log(1.003 / 1.001)
+    assert u_feats.loc[45, "semi_lead_ret20_l1"] == pytest.approx(expected_semi_20, rel=1e-10)
+
+
+@pytest.mark.parametrize("with_avail_col", [True, False])
+def test_weekly_macro_pit_release_lag_and_future_mutation_invariance(
+    tmp_path: Path, with_avail_col: bool
+) -> None:
+    """Weekly H.4.1 WALCL/WTREGEN must never leak before Thursday-close/Friday release + Lag-1."""
+    market = _synthetic_market(n=340, start="2020-01-02", seed=9901)
+    if with_avail_col:
+        market["available_at"] = pd.to_datetime(market["date"], utc=True) + pd.Timedelta(hours=22)
+
+    base_dir = tmp_path / f"base_{with_avail_col}"
+    mut_dir = tmp_path / f"mut_{with_avail_col}"
+    _write_synthetic_macro_breadth(base_dir, market["date"], seed=9901)
+    _write_synthetic_macro_breadth(mut_dir, market["date"], seed=9901)
+
+    # Pick a full Mon-Fri week around index 280 -> locate Wednesday, Thursday, Friday, next Monday
+    dt = pd.to_datetime(market["date"])
+    wed_candidates = [
+        i for i in range(270, 310)
+        if dt.iloc[i].weekday() == 2
+        and dt.iloc[i + 1].weekday() == 3
+        and dt.iloc[i + 2].weekday() == 4
+        and dt.iloc[i + 3].weekday() == 0
+    ]
+    t_wed = wed_candidates[0]
+    t_thu, t_fri, t_mon = t_wed + 1, t_wed + 2, t_wed + 3
+    wed_iso = str(market["date"].iloc[t_wed])
+
+    base_feats = build_nq_macro_breadth_features(market, context_dir=base_dir)
+    # Thursday (6 sessions after prior Wednesday) must NOT drop to NaN
+    assert np.isfinite(base_feats.loc[t_thu, "net_liq_chg20_l1"])
+    assert np.isfinite(base_feats.loc[t_fri, "net_liq_chg20_l1"])
+
+    # Shock Wednesday WALCL & WTREGEN (and all later weeks) by huge amounts
+    walcl_df = pd.read_csv(mut_dir / "fed_walcl.csv")
+    walcl_df.loc[walcl_df["observation_date"] >= wed_iso, "WALCL"] *= 1.35
+    walcl_df.to_csv(mut_dir / "fed_walcl.csv", index=False)
+
+    tga_df = pd.read_csv(mut_dir / "fed_tga.csv")
+    tga_df.loc[tga_df["observation_date"] >= wed_iso, "WTREGEN"] *= 0.50
+    tga_df.to_csv(mut_dir / "fed_tga.csv", index=False)
+
+    mut_feats = build_nq_macro_breadth_features(market, context_dir=mut_dir)
+
+    # Wed (t_wed), Thu (t_thu), AND Fri (t_fri, due to Lag-1 after Fri publication) MUST be 0-ULP invariant!
+    pd.testing.assert_frame_equal(
+        base_feats.iloc[: t_fri + 1],
+        mut_feats.iloc[: t_fri + 1],
+        check_exact=True,
+    )
+    # Monday (t_mon) MUST reflect the Wednesday release (non-vacuous check)
+    assert not np.isclose(base_feats.loc[t_mon, "net_liq_chg20_l1"], mut_feats.loc[t_mon, "net_liq_chg20_l1"])
+
+    # Prefix invariance through t_mon
+    prefix_feats = build_nq_macro_breadth_features(market.iloc[: t_mon + 1], context_dir=base_dir)
+    pd.testing.assert_frame_equal(base_feats.iloc[: t_mon + 1], prefix_feats, check_exact=True)
+
+    # Same-day mutation of daily NDXE / NDX / SOX / RRP at t_wed leaves 0..t_wed invariant and changes t_thu
+    daily_mut_dir = tmp_path / f"daily_mut_{with_avail_col}"
+    _write_synthetic_macro_breadth(daily_mut_dir, market["date"], seed=9901)
+    for pq in ("tv_ndxe.parquet", "tv_ndx.parquet", "tv_sox.parquet"):
+        p_df = pd.read_parquet(daily_mut_dir / pq)
+        p_df.loc[t_wed, "close"] *= 1.40 if pq != "tv_ndx.parquet" else 0.90
+        p_df.to_parquet(daily_mut_dir / pq, index=False)
+    rrp_df = pd.read_csv(daily_mut_dir / "fed_rrp.csv")
+    rrp_df.loc[t_wed, "RRPONTSYD"] += 900.0
+    rrp_df.to_csv(daily_mut_dir / "fed_rrp.csv", index=False)
+
+    daily_mut_feats = build_nq_macro_breadth_features(market, context_dir=daily_mut_dir)
+    pd.testing.assert_frame_equal(
+        base_feats.iloc[: t_wed + 1],
+        daily_mut_feats.iloc[: t_wed + 1],
+        check_exact=True,
+    )
+    for col in ("net_liq_chg20_l1", "breadth_eq_cap_ret20_l1", "semi_lead_ret20_l1"):
+        assert not np.isclose(base_feats.loc[t_thu, col], daily_mut_feats.loc[t_thu, col])
+
+
+def test_optional_micro_dealer_features_pit_alignment_and_graceful_degradation(tmp_path: Path) -> None:
+    """Optional macro/breadth and Phase-3 micro/dealer loaders degrade cleanly to NaN and enforce Lag-1 PIT."""
+    market = _synthetic_market(n=60, start="2020-01-02", seed=5150)
+    market["available_at"] = pd.to_datetime(market["date"], utc=True) + pd.Timedelta(hours=22)
+
+    # 1) Missing/empty directories gracefully return all-NaN columns
+    for missing in (tmp_path / "does_not_exist", tmp_path / "empty"):
+        if missing.name == "empty":
+            missing.mkdir()
+        mb = build_nq_macro_breadth_features(market, context_dir=missing)
+        assert tuple(mb.columns) == NQ_MACRO_BREADTH_FEATURES
+        assert mb.isna().all().all()
+
+        md = load_optional_micro_dealer_features(market, context_dir=missing)
+        assert tuple(md.columns) == OPTIONAL_MICRO_DEALER_FEATURES
+        assert md.isna().all().all()
+
+    # Empty market_df never crashes
+    assert build_nq_macro_breadth_features(market.iloc[0:0], context_dir=tmp_path).empty
+    assert load_optional_micro_dealer_features(market.iloc[0:0], context_dir=tmp_path).empty
+
+    # 2) Present intraday_summary.csv & dealer_flow.parquet align causally with strict Lag-1 + available_at gating
+    opt_dir = tmp_path / "with_optional"
+    opt_dir.mkdir()
+    avail_iso = market["available_at"].dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    intraday = pd.DataFrame(
+        {
+            "date": market["date"],
+            "overnight_ret": np.linspace(-0.005, 0.005, len(market)),
+            "rth_ret": np.linspace(-0.01, 0.01, len(market)),
+            "first30m_ret": np.linspace(-0.003, 0.003, len(market)),
+            "last60m_ret": np.linspace(-0.004, 0.008, len(market)),
+            "ofi_ratio": np.linspace(-0.4, 0.6, len(market)),
+            "volume_imbalance": np.linspace(-0.3, 0.5, len(market)),
+            "available_at": avail_iso,
+        }
+    )
+    dealer = pd.DataFrame(
+        {
+            "date": market["date"],
+            "net_gex": np.linspace(-2.0e9, 3.0e9, len(market)),
+            "zero_dte_skew": np.linspace(0.05, 0.45, len(market)),
+            "dealer_vanna": np.linspace(-1.0, 1.0, len(market)),
+            "available_at": avail_iso,
+        }
+    )
+    intraday.to_csv(opt_dir / "intraday_summary.csv", index=False)
+    dealer.to_parquet(opt_dir / "dealer_flow.parquet", index=False)
+
+    base = load_optional_micro_dealer_features(market, context_dir=opt_dir)
+    assert tuple(base.columns) == OPTIONAL_MICRO_DEALER_FEATURES
+    assert base.iloc[0].isna().all()
+    assert base.iloc[1:].notna().all().all()
+    assert base.loc[10, "micro_ofi_l1"] == pytest.approx(intraday.loc[9, "ofi_ratio"])
+    assert base.loc[10, "micro_last60m_l1"] == pytest.approx(intraday.loc[9, "last60m_ret"])
+    assert base.loc[10, "dealer_net_gex_l1"] == pytest.approx(dealer.loc[9, "net_gex"])
+    assert base.loc[10, "dealer_gex_sign_l1"] == pytest.approx(np.sign(dealer.loc[9, "net_gex"]))
+    assert base.loc[10, "dealer_zero_dte_skew_l1"] == pytest.approx(dealer.loc[9, "zero_dte_skew"])
+
+    # Mutating row t=30 must leave rows 0..30 completely unchanged and update row 31
+    t = 30
+    intraday_mut = intraday.copy()
+    intraday_mut.loc[t, "ofi_ratio"] = -0.99
+    intraday_mut.loc[t, "last60m_ret"] = 0.09
+    intraday_mut.to_csv(opt_dir / "intraday_summary.csv", index=False)
+
+    dealer_mut = dealer.copy()
+    dealer_mut.loc[t, "net_gex"] = -9.9e9
+    dealer_mut.loc[t, "zero_dte_skew"] = 0.99
+    dealer_mut.to_parquet(opt_dir / "dealer_flow.parquet", index=False)
+
+    mut = load_optional_micro_dealer_features(market, context_dir=opt_dir)
+    pd.testing.assert_frame_equal(base.iloc[: t + 1], mut.iloc[: t + 1], check_exact=True)
+    for col in OPTIONAL_MICRO_DEALER_FEATURES:
+        assert not np.isclose(base.loc[t + 1, col], mut.loc[t + 1, col])
+
+    # NaT available_at row masks all columns to NaN
+    m_nat = market.copy()
+    m_nat["available_at"] = m_nat["available_at"].astype("object")
+    m_nat.loc[20, "available_at"] = pd.NaT
+    nat_md = load_optional_micro_dealer_features(m_nat, context_dir=opt_dir)
+    assert nat_md.loc[20].isna().all()

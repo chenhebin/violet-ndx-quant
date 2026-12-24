@@ -78,6 +78,33 @@ DOMAIN_CONTEXT_SPECS: tuple[ContextSeriesSpec, ...] = (
     ContextSeriesSpec("rty", "tv_rty.parquet", ("rty.parquet", "rty.csv"), "peer_futures", required=False, peer_instrument="RTY"),
     ContextSeriesSpec("us10y", "tv_us10y.parquet", ("us10y.parquet", "us10y.csv"), "ohlcv_bars", required=True, value_columns=("CLOSE", "US10Y", "DGS10", "VALUE"), peer_instrument="US10Y"),
     ContextSeriesSpec("us02y", "tv_us02y.parquet", ("us02y.parquet", "us02y.csv"), "ohlcv_bars", required=True, value_columns=("CLOSE", "US02Y", "DGS2", "VALUE"), peer_instrument="US02Y"),
+    # Phase-2 Wave 1A optional macro liquidity & breadth/semiconductor series
+    ContextSeriesSpec("fed_walcl", "fed_walcl.csv", ("fed_walcl.parquet", "walcl.csv"), "macro_series", required=False, value_columns=("WALCL", "CLOSE", "VALUE")),
+    ContextSeriesSpec("fed_tga", "fed_tga.csv", ("fed_tga.parquet", "wtregen.csv"), "macro_series", required=False, value_columns=("WTREGEN", "CLOSE", "VALUE")),
+    ContextSeriesSpec("fed_rrp", "fed_rrp.csv", ("fed_rrp.parquet", "rrpontsyd.csv"), "macro_series", required=False, value_columns=("RRPONTSYD", "CLOSE", "VALUE")),
+    ContextSeriesSpec("ndx_equal", "tv_ndxe.parquet", ("ndxe.parquet", "ndxe.csv", "qqqe.parquet", "qqqe.csv"), "ohlcv_bars", required=False, peer_instrument="NDXE"),
+    ContextSeriesSpec("ndx_cap", "tv_ndx.parquet", ("ndx.parquet", "ndx.csv", "qqq.parquet", "qqq.csv"), "ohlcv_bars", required=False, peer_instrument="NDX"),
+    ContextSeriesSpec("semi_lead", "tv_sox.parquet", ("sox.parquet", "sox.csv", "smh.parquet", "smh.csv"), "ohlcv_bars", required=False, peer_instrument="SOX"),
+)
+
+INTRADAY_SUMMARY_COLUMNS: tuple[str, ...] = (
+    "date",
+    "overnight_ret",
+    "rth_ret",
+    "first30m_ret",
+    "last60m_ret",
+    "ofi_ratio",
+    "volume_imbalance",
+    "available_at",
+)
+
+DEALER_FLOW_COLUMNS: tuple[str, ...] = (
+    "date",
+    "net_gex",
+    "gex_sign",
+    "zero_dte_skew",
+    "dealer_vanna",
+    "available_at",
 )
 
 CONTEXT_SPECS_BY_KEY: dict[str, ContextSeriesSpec] = {spec.key: spec for spec in DOMAIN_CONTEXT_SPECS}
@@ -165,4 +192,42 @@ class ContextDataProvider(Protocol):
         timeout: float = 15.0,
     ) -> ContextFetchResult:
         """Fetch one cross-market context series in canonical storage format."""
+        ...
+
+
+@runtime_checkable
+class IntradayMicrostructureProvider(Protocol):
+    """Optional Phase-3 port for daily aggregated intraday microstructure summaries."""
+
+    name: str
+
+    def fetch_intraday_summary(
+        self,
+        spec: InstrumentSpec,
+        start: str,
+        end: str,
+        work_dir: Path,
+    ) -> pd.DataFrame:
+        """Fetch canonical columns:
+        ``date, overnight_ret, rth_ret, first30m_ret, last60m_ret, ofi_ratio, volume_imbalance, available_at``.
+        """
+        ...
+
+
+@runtime_checkable
+class OptionsDealerFlowProvider(Protocol):
+    """Optional Phase-3 port for daily options dealer positioning / gamma exposure summaries."""
+
+    name: str
+
+    def fetch_dealer_flow(
+        self,
+        spec: InstrumentSpec,
+        start: str,
+        end: str,
+        work_dir: Path,
+    ) -> pd.DataFrame:
+        """Fetch canonical columns:
+        ``date, net_gex, gex_sign, zero_dte_skew, dealer_vanna, available_at``.
+        """
         ...

@@ -7,20 +7,32 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .adapters import (
+    DEALER_FLOW_FILENAMES,
+    INTRADAY_SUMMARY_FILENAMES,
     LocalDirectoryContextAdapter,
+    LocalDirectoryDealerFlowAdapter,
+    LocalDirectoryIntradayAdapter,
     LocalDirectoryMarketAdapter,
     PublicMacroContextAdapter,
     TradingViewMarketAdapter,
+    find_local_optional_file,
 )
-from .ports import ContextDataProvider, MarketDataProvider
+from .ports import (
+    ContextDataProvider,
+    IntradayMicrostructureProvider,
+    MarketDataProvider,
+    OptionsDealerFlowProvider,
+)
 
 
 @dataclass(frozen=True)
 class ProviderBundle:
-    """Paired ``MarketDataProvider`` and ``ContextDataProvider`` injected into sync pipelines."""
+    """Paired market, context, and optional Phase-3 microstructure/dealer-flow providers."""
 
     market: MarketDataProvider
     context: ContextDataProvider
+    intraday: IntradayMicrostructureProvider | None = None
+    dealer_flow: OptionsDealerFlowProvider | None = None
 
 
 ProviderFactory = Callable[..., ProviderBundle]
@@ -80,7 +92,21 @@ def _build_local_directory_bundle(
         series_mapping=options.get("series_mapping"),
         calendar=options.get("calendar"),
     )
-    return ProviderBundle(market=mkt, context=ctx)
+    intraday: IntradayMicrostructureProvider | None = options.get("intraday")
+    if intraday is None and find_local_optional_file(provider_dir, INTRADAY_SUMMARY_FILENAMES) is not None:
+        intraday = LocalDirectoryIntradayAdapter(
+            provider_dir,
+            mapping=options.get("intraday_mapping"),
+            calendar=options.get("calendar"),
+        )
+    dealer_flow: OptionsDealerFlowProvider | None = options.get("dealer_flow")
+    if dealer_flow is None and find_local_optional_file(provider_dir, DEALER_FLOW_FILENAMES) is not None:
+        dealer_flow = LocalDirectoryDealerFlowAdapter(
+            provider_dir,
+            mapping=options.get("dealer_flow_mapping"),
+            calendar=options.get("calendar"),
+        )
+    return ProviderBundle(market=mkt, context=ctx, intraday=intraday, dealer_flow=dealer_flow)
 
 
 DEFAULT_PROVIDER_REGISTRY = ProviderRegistry()
@@ -107,7 +133,12 @@ def resolve_providers(
     """Resolve CLI flags or injected objects into a ready-to-use ``ProviderBundle``."""
     if isinstance(provider, ProviderBundle):
         return (
-            ProviderBundle(market=provider.market, context=context_provider)
+            ProviderBundle(
+                market=provider.market,
+                context=context_provider,
+                intraday=provider.intraday,
+                dealer_flow=provider.dealer_flow,
+            )
             if context_provider is not None
             else provider
         )
@@ -120,7 +151,12 @@ def resolve_providers(
     name = (provider or ("local" if provider_dir is not None else "tradingview")).strip().lower()
     bundle = registry.create(name, provider_dir=provider_dir, **options)
     if context_provider is not None:
-        return ProviderBundle(market=bundle.market, context=context_provider)
+        return ProviderBundle(
+            market=bundle.market,
+            context=context_provider,
+            intraday=bundle.intraday,
+            dealer_flow=bundle.dealer_flow,
+        )
     return bundle
 
 
