@@ -712,3 +712,88 @@ def test_sync_retry_hardening_websocket_http_and_dynamic_source_count(
     assert f"{len(DOMAIN_CONTEXT_SPECS)} 源" in note
     assert len(DOMAIN_CONTEXT_SPECS) == 21
     assert "15 源" not in note
+
+
+def test_v3_06_bar_frame_converter_strict_boolean_parsing_and_ndx_regular_session() -> None:
+    """V3-06 & V3-07: BarFrameConverter parses booleans strictly and NASDAQ:NDX uses regular sessions."""
+    from violet_nas_preview_gen.providers.adapters import _TV_REGULAR_SESSION_SYMBOLS
+
+    assert "NASDAQ:NDX" in _TV_REGULAR_SESSION_SYMBOLS
+
+    cases: list[tuple[object, bool]] = [
+        ("false", False),
+        ("0", False),
+        ("0.0", False),
+        ("no", False),
+        ("False", False),
+        ("N", False),
+        ("f", False),
+        ("  no  ", False),
+        ("", False),
+        (0, False),
+        (0.0, False),
+        (False, False),
+        (np.bool_(False), False),
+        (None, False),
+        (np.nan, False),
+        ("true", True),
+        ("1", True),
+        ("1.0", True),
+        ("yes", True),
+        ("Y", True),
+        ("t", True),
+        ("  TRUE ", True),
+        (1, True),
+        (1.0, True),
+        (True, True),
+        (np.bool_(True), True),
+    ]
+    dates = pd.bdate_range("2026-01-02", periods=len(cases)).strftime("%Y-%m-%d")
+    raw = pd.DataFrame(
+        {
+            "date": dates,
+            "open": np.full(len(cases), 20000.0),
+            "high": np.full(len(cases), 20100.0),
+            "low": np.full(len(cases), 19900.0),
+            "close": np.full(len(cases), 20050.0),
+            "complete": [val for val, _ in cases],
+            "roll": ["false" if i % 2 == 0 else "1" for i in range(len(cases))],
+            "valid_contract": ["yes" if i % 3 != 0 else "0" for i in range(len(cases))],
+        }
+    )
+    conv = BarFrameConverter()
+    out = conv.convert(raw, symbol="NQ")
+    assert out["complete"].dtype == bool
+    assert out["roll"].dtype == bool
+    assert out["valid_contract"].dtype == bool
+    assert out["complete"].tolist() == [expected for _, expected in cases]
+    assert out["roll"].tolist() == [i % 2 != 0 for i in range(len(cases))]
+    assert out["valid_contract"].tolist() == [i % 3 != 0 for i in range(len(cases))]
+
+    # Invalid boolean tokens or non-binary numbers must fail loudly with ValueError
+    for bad_val in ("maybe", "pending_weird", 2, -1, 0.5, float("inf")):
+        bad_df = pd.DataFrame(
+            {
+                "date": ["2026-12-17", "2026-12-18"],
+                "open": [20000.0, 20100.0],
+                "high": [20100.0, 20200.0],
+                "low": [19900.0, 20000.0],
+                "close": [20050.0, 20150.0],
+                "complete": ["true", bad_val],
+            }
+        )
+        with pytest.raises(ValueError, match="Invalid boolean value in column 'complete'"):
+            conv.convert(bad_df, symbol="NQ")
+
+    bad_roll_df = pd.DataFrame(
+        {
+            "date": ["2026-12-17"],
+            "open": [20000.0],
+            "high": [20100.0],
+            "low": [19900.0],
+            "close": [20050.0],
+            "roll": ["maybe"],
+        }
+    )
+    with pytest.raises(ValueError, match="Invalid boolean value in column 'roll'"):
+        conv.convert(bad_roll_df, symbol="NQ")

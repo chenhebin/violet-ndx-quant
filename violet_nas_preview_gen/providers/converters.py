@@ -111,6 +111,60 @@ def _is_us_federal_holiday(day: date) -> bool:
     return False
 
 
+_TRUE_BOOL_STRINGS: frozenset[str] = frozenset({"true", "1", "1.0", "yes", "y", "t"})
+_FALSE_BOOL_STRINGS: frozenset[str] = frozenset({"false", "0", "0.0", "no", "n", "f", ""})
+
+
+def _parse_strict_boolean_series(series: pd.Series, col_name: str) -> pd.Series:
+    """Strictly parse a vendor boolean column without truthy-string coercion pitfalls.
+
+    Unlike ``Series.astype(bool)`` (which coerces ``"false"`` and ``"0"`` to ``True``),
+    this parser accepts only booleans, missing values (``False``), numeric ``0``/``1``,
+    and explicit true/false strings, raising ``ValueError`` on unrecognized tokens or
+    non-binary numbers.
+    """
+    if series.empty:
+        return pd.Series([], index=series.index, dtype=bool)
+    if series.dtype == bool:
+        return series.copy()
+    if pd.api.types.is_bool_dtype(series.dtype):
+        return series.fillna(False).astype(bool)
+
+    parsed: list[bool] = []
+    for val in series.tolist():
+        if isinstance(val, (bool, np.bool_)):
+            parsed.append(bool(val))
+            continue
+        if val is None or val is pd.NA or val is pd.NaT:
+            parsed.append(False)
+            continue
+        if isinstance(val, (int, float, np.integer, np.floating)):
+            fval = float(val)
+            if np.isnan(fval):
+                parsed.append(False)
+            elif not np.isfinite(fval):
+                raise ValueError(f"Invalid boolean value in column {col_name!r}: {val!r}")
+            elif fval == 0.0:
+                parsed.append(False)
+            elif fval == 1.0:
+                parsed.append(True)
+            else:
+                raise ValueError(f"Invalid boolean value in column {col_name!r}: {val!r}")
+            continue
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if norm in _TRUE_BOOL_STRINGS:
+                parsed.append(True)
+            elif norm in _FALSE_BOOL_STRINGS:
+                parsed.append(False)
+            else:
+                raise ValueError(f"Invalid boolean value in column {col_name!r}: {val!r}")
+            continue
+        raise ValueError(f"Invalid boolean value in column {col_name!r}: {val!r}")
+
+    return pd.Series(parsed, index=series.index, dtype=bool)
+
+
 @dataclass(frozen=True)
 class BarColumnMapping:
     """Declarative column and unit mapping for third-party OHLCV bar feeds."""
@@ -287,7 +341,7 @@ class BarFrameConverter:
         work["available_at"] = avails
         work["retrieved_at"] = retrieved_iso
         if comp_col is not None:
-            work["complete"] = raw.loc[work.index, comp_col].fillna(False).astype(bool)
+            work["complete"] = _parse_strict_boolean_series(raw.loc[work.index, comp_col], comp_col)
         else:
             avail_parsed = pd.to_datetime(work["available_at"], utc=True, errors="coerce")
             work["complete"] = avail_parsed.le(pd.Timestamp(retrieved_iso))
@@ -305,7 +359,10 @@ class BarFrameConverter:
         )
         for opt_col in optional_passthrough:
             if opt_col in raw.columns:
-                work[opt_col] = raw.loc[work.index, opt_col]
+                if opt_col in {"roll", "valid_contract"}:
+                    work[opt_col] = _parse_strict_boolean_series(raw.loc[work.index, opt_col], opt_col)
+                else:
+                    work[opt_col] = raw.loc[work.index, opt_col]
 
         canonical_order = [
             "date",

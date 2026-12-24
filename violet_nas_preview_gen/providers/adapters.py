@@ -46,9 +46,9 @@ from .ports import (
 )
 
 # Default domain -> TradingView (continuous_symbol, contract_prefix_or_None) mapping
-# Note: NASDAQ:NDX maps natively with standard sessions; NASDAQ:NDXE and NASDAQ:SOX
-# advertise an extended premarket subsession (09:00-19:00) while stamping 1D bars at
-# the 09:30 regular open, so TradingViewMarketAdapter requests session="regular" for them.
+# Note: NASDAQ:NDX, NASDAQ:NDXE, and NASDAQ:SOX trade US cash-equity regular sessions
+# (09:30-16:00 ET) while advertising extended index dissemination windows, so
+# TradingViewMarketAdapter requests session="regular" for them.
 DEFAULT_TV_INSTRUMENT_MAP: dict[str, tuple[str, str | None]] = {
     "NQ": ("CME_MINI:NQ1!", "CME_MINI:NQ"),
     "ES": ("CME_MINI:ES1!", "CME_MINI:ES"),
@@ -65,6 +65,7 @@ DEFAULT_TV_INSTRUMENT_MAP: dict[str, tuple[str, str | None]] = {
 
 _TV_REGULAR_SESSION_SYMBOLS: frozenset[str] = frozenset(
     {
+        "NASDAQ:NDX",
         "NASDAQ:NDXE",
         "NASDAQ:SOX",
         "TVC:SOX",

@@ -448,3 +448,171 @@ def test_graceful_degradation_missing_peers_and_degenerate_prices() -> None:
     assert out_flat["ov_rth_tug_5"].isna().all()
     assert out_flat["ov_rth_tug_20"].isna().all()
     assert out_flat["gap_fade_quadrant"].isna().all()
+
+
+def test_v3_07_spot_ndx_true_overnight_rth_exact_math_and_peer_spread_invariance() -> None:
+    """Passing spot_ndx_df computes true cash overnight/RTH base 8 features while keeping peer spreads apples-to-apples."""
+    n = 60
+    mkt_df = _make_ohlc_frame(n, seed=401, use_index_cols=True, avail_offset_hours=22)
+    es_df = _make_ohlc_frame(n, seed=402, use_index_cols=True, avail_offset_hours=22)
+    rty_df = _make_ohlc_frame(n, seed=403, use_index_cols=True, avail_offset_hours=22)
+
+    # Distinct cash NDX frame with 16:00 EST (= 21:00 UTC) close strictly <= NQ 22:00 UTC close
+    spot_ndx = _make_ohlc_frame(n, seed=909, use_index_cols=False, avail_offset_hours=21)
+    spot_ndx = spot_ndx.drop(columns=["segment"])
+    spot_ndx["complete"] = True
+
+    base_none = build_intraday_proxy_features(mkt_df, peer_frames={"ES": es_df, "RTY": rty_df})
+    base_explicit_none = build_intraday_proxy_features(
+        mkt_df, peer_frames={"ES": es_df, "RTY": rty_df}, spot_ndx_df=None
+    )
+    _assert_bit_identical(base_none, base_explicit_none)
+
+    out_spot = build_intraday_proxy_features(
+        mkt_df, peer_frames={"ES": es_df, "RTY": rty_df}, spot_ndx_df=spot_ndx
+    )
+    assert tuple(out_spot.columns) == INTRADAY_PROXY_FEATURES
+
+    # Standalone computation on spot_ndx directly must match base 8 features on rows 1..n-1
+    spot_standalone = build_intraday_proxy_features(spot_ndx)
+    for col in INTRADAY_PROXY_BASE_FEATURES:
+        va = out_spot[col].iloc[1:].to_numpy(dtype=np.float64)
+        vb = spot_standalone[col].iloc[1:].to_numpy(dtype=np.float64)
+        # During warmup where spot_standalone is NaN, out_spot falls back cleanly to base_none
+        spot_fin = np.isfinite(vb)
+        np.testing.assert_allclose(va[spot_fin], vb[spot_fin], rtol=0.0, atol=1e-12, err_msg=col)
+
+    # Spot overnight_ret_1 actually differs from futures overnight_ret_1
+    assert np.max(np.abs(out_spot["overnight_ret_1"].iloc[1:] - base_none["overnight_ret_1"].iloc[1:])) > 1e-3
+
+    # Peer futures spreads (ES / RTY) remain bit-for-bit invariant (futures vs futures)
+    _assert_bit_identical(
+        out_spot[list(INTRADAY_PROXY_PEER_FEATURES)],
+        base_none[list(INTRADAY_PROXY_PEER_FEATURES)],
+    )
+
+
+def test_v3_07_spot_ndx_no_cross_instrument_mixing_on_splice_and_gaps() -> None:
+    """Splice boundaries, missing cash holidays, and complete='false' rows never compute ln(ndx_open / nq_close)."""
+    n = 95
+    mkt_df = _make_ohlc_frame(n, seed=501, use_index_cols=True, avail_offset_hours=22)
+    spot_full = _make_ohlc_frame(n, seed=502, use_index_cols=False, avail_offset_hours=21).drop(columns=["segment"])
+    # Multiply spot NDX prices by 10x relative to NQ so any cross-instrument ratio would jump by ~ln(10) = 2.30!
+    for col in ("open", "high", "low", "close"):
+        spot_full[col] = spot_full[col] * 10.0
+    spot_full["complete"] = "true"
+
+    # (a) Splice start at row 25, (b) missing cash holiday at row 55, (c) string complete="false" at row 70
+    splice_start = 25
+    holiday_idx = 55
+    incomplete_idx = 70
+    spot_spliced = spot_full.iloc[splice_start:].copy()
+    spot_spliced.loc[incomplete_idx, "complete"] = "false"
+    spot_spliced = spot_spliced.drop(index=holiday_idx).reset_index(drop=True)
+
+    fut_only = build_intraday_proxy_features(mkt_df)
+    out = build_intraday_proxy_features(mkt_df, spot_ndx_df=spot_spliced)
+
+    # No cross-instrument ln(10) ~= 2.30 spike anywhere!
+    assert float(out["overnight_ret_1"].abs().max()) < 0.15
+    assert float(out["rth_ret_1"].abs().max()) < 0.15
+
+    # Before splice (0..24) and ON splice boundary row (25, lacks prior spot close): identical to futures baseline
+    _assert_bit_identical(out.iloc[: splice_start + 1], fut_only.iloc[: splice_start + 1])
+
+    # Immediately after splice (row 26): exact NDX overnight_ret_1 = ln(ndx_open[26] / ndx_close[25])
+    exp_ov_26 = float(np.log(spot_full.loc[26, "open"] / spot_full.loc[25, "close"]))
+    exp_rth_26 = float(np.log(spot_full.loc[26, "close"] / spot_full.loc[26, "open"]))
+    assert out["overnight_ret_1"].iloc[26] == pytest.approx(exp_ov_26, abs=1e-12)
+    assert out["rth_ret_1"].iloc[26] == pytest.approx(exp_rth_26, abs=1e-12)
+
+    # On missing holiday (row 55) and day after (row 56): falls back cleanly to futures (no 2-day bridging)
+    _assert_bit_identical(out.iloc[holiday_idx : holiday_idx + 2], fut_only.iloc[holiday_idx : holiday_idx + 2])
+    # Day 57 returns cleanly to NDX cash
+    exp_ov_57 = float(np.log(spot_full.loc[57, "open"] / spot_full.loc[56, "close"]))
+    assert out["overnight_ret_1"].iloc[57] == pytest.approx(exp_ov_57, abs=1e-12)
+
+    # On complete="false" row (70) and day after (71): gated out and falls back to futures
+    _assert_bit_identical(out.iloc[incomplete_idx : incomplete_idx + 2], fut_only.iloc[incomplete_idx : incomplete_idx + 2])
+    exp_ov_72 = float(np.log(spot_full.loc[72, "open"] / spot_full.loc[71, "close"]))
+    assert out["overnight_ret_1"].iloc[72] == pytest.approx(exp_ov_72, abs=1e-12)
+
+
+def test_v3_07_spot_ndx_strict_available_at_and_verified_regular_gating() -> None:
+    """Default mode enforces strict raw available_at <= market; verified_regular honors 16:00 ET close while blocking intraday & revisions."""
+    n = 50
+    mkt_df = _make_ohlc_frame(n, seed=601, use_index_cols=True, avail_offset_hours=22)
+    spot_ndx = _make_ohlc_frame(n, seed=602, use_index_cols=False, avail_offset_hours=22).drop(columns=["segment"])
+    # Simulate cached TradingView NASDAQ:NDX timestamp: 22:31:00Z (17:31 EST, +31 min after NQ 22:00Z)
+    spot_ndx["available_at"] = [f"{d}T22:31:00Z" for d in spot_ndx["date"]]
+
+    fut_only = build_intraday_proxy_features(mkt_df)
+
+    # 1) Default strict mode (spot_session_verified_regular=False): 22:31Z > 22:00Z -> 100% fallback to futures
+    out_strict = build_intraday_proxy_features(mkt_df, spot_ndx_df=spot_ndx, spot_session_verified_regular=False)
+    _assert_bit_identical(out_strict, fut_only)
+
+    # 2) Verified regular-session mode: same-ET-session 22:31Z evaluated at 16:00 ET (21:00Z EST / 20:00Z EDT) <= 22:00Z -> activates
+    out_reg = build_intraday_proxy_features(mkt_df, spot_ndx_df=spot_ndx, spot_session_verified_regular=True)
+    exp_ov_30 = float(np.log(spot_ndx.loc[30, "open"] / spot_ndx.loc[29, "close"]))
+    assert out_reg["overnight_ret_1"].iloc[30] == pytest.approx(exp_ov_30, abs=1e-12)
+
+    # 3) Intraday market query BEFORE 16:00 ET (15:00Z = 10:00 EST) must STILL be rejected under verified_regular!
+    mkt_intraday = mkt_df.copy()
+    mkt_intraday.loc[n - 1, "available_at"] = f"{mkt_intraday.loc[n - 1, 'date']}T15:00:00Z"
+    out_intra = build_intraday_proxy_features(mkt_intraday, spot_ndx_df=spot_ndx, spot_session_verified_regular=True)
+    assert out_intra["overnight_ret_1"].iloc[n - 1] == pytest.approx(fut_only["overnight_ret_1"].iloc[n - 1], abs=1e-12)
+
+    # 4) Later-date revision vintage (+3 days later) must STILL be rejected under verified_regular!
+    rev_bar = 35
+    rev_row = spot_ndx.iloc[[rev_bar]].copy()
+    rev_row["open"] = rev_row["open"] * 1.40
+    rev_row["available_at"] = (pd.Timestamp(rev_row["date"].iloc[0], tz="UTC") + pd.Timedelta(days=3)).strftime(
+        "%Y-%m-%dT12:00:00Z"
+    )
+    spot_with_rev = pd.concat([spot_ndx, rev_row], ignore_index=True)
+    out_with_rev = build_intraday_proxy_features(mkt_df, spot_ndx_df=spot_with_rev, spot_session_verified_regular=True)
+    _assert_bit_identical(out_reg, out_with_rev)
+
+
+def test_v3_07_spot_ndx_zero_ulp_future_perturbation_invariance() -> None:
+    """Mutating rows > cutoff in market_df, peer_frames, and spot_ndx_df produces 0-ULP identical outputs at <= cutoff."""
+    n = 80
+    mkt_df = _make_ohlc_frame(n, seed=701, use_index_cols=True, avail_offset_hours=22)
+    es_df = _make_ohlc_frame(n, seed=702, use_index_cols=True, avail_offset_hours=22)
+    spot_ndx = _make_ohlc_frame(n, seed=703, use_index_cols=False, avail_offset_hours=21).drop(columns=["segment"])
+    cutoff = 49
+
+    for verified_reg in (False, True):
+        base = build_intraday_proxy_features(
+            mkt_df,
+            peer_frames={"ES": es_df},
+            spot_ndx_df=spot_ndx,
+            spot_session_verified_regular=verified_reg,
+        )
+
+        mkt_mut = mkt_df.copy()
+        es_mut = es_df.copy()
+        spot_mut = spot_ndx.copy()
+        rng = np.random.default_rng(20261224)
+        mult = rng.uniform(0.5, 2.5, n - (cutoff + 1))
+        for frame in (mkt_mut, es_mut, spot_mut):
+            for col in ("open", "high", "low", "close", "index_open", "index_high", "index_low", "index_close"):
+                if col in frame.columns:
+                    frame.loc[cutoff + 1 :, col] = frame.loc[cutoff + 1 :, col].to_numpy() * mult
+
+        mutated = build_intraday_proxy_features(
+            mkt_mut,
+            peer_frames={"ES": es_mut},
+            spot_ndx_df=spot_mut,
+            spot_session_verified_regular=verified_reg,
+        )
+        _assert_bit_identical(base.iloc[: cutoff + 1], mutated.iloc[: cutoff + 1])
+
+        truncated = build_intraday_proxy_features(
+            mkt_df.iloc[: cutoff + 1],
+            peer_frames={"ES": es_df.iloc[: cutoff + 1]},
+            spot_ndx_df=spot_ndx.iloc[: cutoff + 1],
+            spot_session_verified_regular=verified_reg,
+        )
+        _assert_bit_identical(base.iloc[: cutoff + 1], truncated)

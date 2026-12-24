@@ -27,6 +27,7 @@ import datetime as _dt
 import math
 import re as _re
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -74,6 +75,56 @@ _PEER_SPREAD_SPECS: tuple[tuple[str, str, float], ...] = (
 _STRICT_SESSION_DATE_RE = _re.compile(
     r"^\d{4}-\d{2}-\d{2}(?:[T ]00:00:00(?:\.0+)?(?:Z|z|[+-]00:?00)?)?$"
 )
+_US_EASTERN_TZ = ZoneInfo("America/New_York")
+_TRUE_COMPLETE_STRINGS: frozenset[str] = frozenset({"true", "1", "1.0", "yes", "y", "t"})
+
+
+def _coerce_complete_mask(series: pd.Series) -> np.ndarray:
+    """Safely convert a ``complete`` column to a boolean mask without truthy-string bugs."""
+    if series.empty:
+        return np.empty(0, dtype=bool)
+    if series.dtype == bool:
+        return series.to_numpy(dtype=bool, copy=True)
+    if pd.api.types.is_bool_dtype(series.dtype):
+        return series.fillna(False).to_numpy(dtype=bool)
+    out = np.zeros(len(series), dtype=bool)
+    for i, val in enumerate(series.tolist()):
+        if isinstance(val, (bool, np.bool_)):
+            out[i] = bool(val)
+        elif val is None or val is pd.NA or val is pd.NaT:
+            out[i] = False
+        elif isinstance(val, (int, float, np.integer, np.floating)):
+            fval = float(val)
+            out[i] = np.isfinite(fval) and fval == 1.0
+        elif isinstance(val, str):
+            out[i] = val.strip().lower() in _TRUE_COMPLETE_STRINGS
+    return out
+
+
+def _regular_cash_close_and_eod_ns(iso_dates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return UTC int64-ns timestamps for 16:00 ET regular close and 23:59:59.999999 ET day end."""
+    n = len(iso_dates)
+    close_ns = np.full(n, _NAT_NS, dtype=np.int64)
+    eod_ns = np.full(n, _NAT_NS, dtype=np.int64)
+    cache: dict[str, tuple[int, int]] = {}
+    for i, d_str in enumerate(iso_dates):
+        key = str(d_str)
+        cached = cache.get(key)
+        if cached is None:
+            d_obj = _dt.date.fromisoformat(key)
+            c_utc = _dt.datetime(d_obj.year, d_obj.month, d_obj.day, 16, 0, tzinfo=_US_EASTERN_TZ).astimezone(
+                _dt.timezone.utc
+            )
+            e_utc = _dt.datetime(
+                d_obj.year, d_obj.month, d_obj.day, 23, 59, 59, 999999, tzinfo=_US_EASTERN_TZ
+            ).astimezone(_dt.timezone.utc)
+            cached = (
+                int(pd.Timestamp(c_utc).as_unit("ns").value),
+                int(pd.Timestamp(e_utc).as_unit("ns").value),
+            )
+            cache[key] = cached
+        close_ns[i], eod_ns[i] = cached
+    return close_ns, eod_ns
 
 
 def _mask_raw_numeric_temporal_inputs(values: Any) -> pd.Series:
@@ -402,7 +453,7 @@ def _align_peer_overnight_returns(
 
     raw = peer_df
     if "complete" in raw.columns:
-        raw = raw.loc[raw["complete"].fillna(False).astype(bool)]
+        raw = raw.loc[_coerce_complete_mask(raw["complete"])]
     if raw.empty:
         return nan_arr, zero_seg
 
@@ -550,10 +601,218 @@ def _compute_segmented_rolling_spread_sum(
     return out
 
 
+def _extract_ohlc_optional(
+    df: pd.DataFrame,
+) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series] | None:
+    """Extract float64 OHLC series if present, returning None on missing columns."""
+    idx_cols = ("index_open", "index_high", "index_low", "index_close")
+    if all(col in df.columns for col in idx_cols):
+        o, h, l, c = idx_cols
+    elif all(col in df.columns for col in ("open", "high", "low", "close")):
+        o, h, l, c = ("open", "high", "low", "close")
+    else:
+        return None
+    return (
+        pd.to_numeric(df[o], errors="coerce").astype("float64"),
+        pd.to_numeric(df[h], errors="coerce").astype("float64"),
+        pd.to_numeric(df[l], errors="coerce").astype("float64"),
+        pd.to_numeric(df[c], errors="coerce").astype("float64"),
+    )
+
+
+def _align_spot_ndx_ohlc(
+    market_df: pd.DataFrame,
+    spot_ndx_df: pd.DataFrame,
+    market_dates_iso: np.ndarray | None,
+    market_avail_ns: np.ndarray | None,
+    market_seg_ids: np.ndarray,
+    *,
+    spot_session_verified_regular: bool = False,
+) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series, np.ndarray, np.ndarray] | None:
+    """Strictly PIT-align cash-equity NDX OHLC onto ``market_df`` with gap & segment isolation."""
+    n_mkt = len(market_df)
+    if n_mkt == 0 or spot_ndx_df.empty:
+        return None
+
+    raw = spot_ndx_df
+    if "complete" in raw.columns:
+        raw = raw.loc[_coerce_complete_mask(raw["complete"])]
+    if raw.empty:
+        return None
+
+    ohlc = _extract_ohlc_optional(raw)
+    if ohlc is None:
+        return None
+    raw_o_s, raw_h_s, raw_l_s, raw_c_s = ohlc
+    has_spot_seg = "segment" in raw.columns
+    has_spot_avail = "available_at" in raw.columns
+
+    aligned_o = np.full(n_mkt, np.nan, dtype=np.float64)
+    aligned_h = np.full(n_mkt, np.nan, dtype=np.float64)
+    aligned_l = np.full(n_mkt, np.nan, dtype=np.float64)
+    aligned_c = np.full(n_mkt, np.nan, dtype=np.float64)
+    aligned_src_seg: np.ndarray | None = np.full(n_mkt, np.nan, dtype=object) if has_spot_seg else None
+    aligned_spot_ord: np.ndarray | None = None
+    ok_mask = np.zeros(n_mkt, dtype=bool)
+
+    if market_dates_iso is not None and "date" in raw.columns:
+        spot_dates_ns = _parse_session_dates_ns(raw["date"], strict_calendar_day=False)
+        valid_dt = spot_dates_ns != _NAT_NS
+        if not np.any(valid_dt):
+            return None
+
+        work = pd.DataFrame(
+            {
+                "_date_iso": pd.to_datetime(spot_dates_ns[valid_dt], unit="ns").strftime("%Y-%m-%d"),
+                "_o": raw_o_s.to_numpy(dtype=np.float64)[valid_dt],
+                "_h": raw_h_s.to_numpy(dtype=np.float64)[valid_dt],
+                "_l": raw_l_s.to_numpy(dtype=np.float64)[valid_dt],
+                "_c": raw_c_s.to_numpy(dtype=np.float64)[valid_dt],
+            }
+        )
+        if has_spot_seg:
+            work["_seg"] = raw["segment"].to_numpy()[valid_dt]
+
+        use_avail_gate = market_avail_ns is not None and (has_spot_avail or spot_session_verified_regular)
+        if use_avail_gate:
+            assert market_avail_ns is not None
+            if has_spot_avail:
+                raw_avail = _parse_avail_ns(raw["available_at"])[valid_dt]
+                if spot_session_verified_regular:
+                    cash_close_ns, et_eod_ns = _regular_cash_close_and_eod_ns(work["_date_iso"].to_numpy())
+                    # Same-ET-session vendor dissemination timestamps (e.g., 17:16/19:00 ET + 15m delay)
+                    # are evaluated at the true 16:00 ET cash close; later-date revisions retain their
+                    # explicit available_at so revision lookahead remains strictly blocked.
+                    eff_avail = np.where(
+                        raw_avail == _NAT_NS,
+                        _NAT_NS,
+                        np.where(raw_avail <= et_eod_ns, cash_close_ns, raw_avail),
+                    )
+                else:
+                    eff_avail = raw_avail
+            else:
+                cash_close_ns, _ = _regular_cash_close_and_eod_ns(work["_date_iso"].to_numpy())
+                eff_avail = cash_close_ns
+
+            work["_avail_ns"] = eff_avail
+            work = work.loc[work["_avail_ns"] != _NAT_NS]
+            if work.empty:
+                return None
+            # Build causal ordinal over unique valid spot dates (rank(d) counts only dates < d).
+            uniq_spot_dates = np.unique(work["_date_iso"].to_numpy())
+            work["_spot_ord"] = np.searchsorted(uniq_spot_dates, work["_date_iso"].to_numpy()).astype(np.int64)
+            work = work.sort_values(["_date_iso", "_avail_ns"], kind="mergesort").reset_index(drop=True)
+
+            s_dates = work["_date_iso"].to_numpy()
+            s_avail_sorted = work["_avail_ns"].to_numpy(dtype=np.int64)
+            selected = np.full(n_mkt, -1, dtype=np.int64)
+
+            lo = np.searchsorted(s_dates, market_dates_iso, side="left")
+            hi = np.searchsorted(s_dates, market_dates_iso, side="right")
+            for t in np.flatnonzero(lo < hi):
+                m_ts = int(market_avail_ns[t])
+                if m_ts == _NAT_NS:
+                    continue
+                l_i, h_i = int(lo[t]), int(hi[t])
+                pos = int(np.searchsorted(s_avail_sorted[l_i:h_i], m_ts, side="right")) - 1
+                if pos >= 0:
+                    selected[t] = l_i + pos
+        else:
+            work = (
+                work.sort_values("_date_iso", kind="mergesort")
+                .drop_duplicates("_date_iso", keep="last")
+                .reset_index(drop=True)
+            )
+            uniq_spot_dates = np.unique(work["_date_iso"].to_numpy())
+            work["_spot_ord"] = np.searchsorted(uniq_spot_dates, work["_date_iso"].to_numpy()).astype(np.int64)
+            s_dates = work["_date_iso"].to_numpy()
+            pos = np.searchsorted(s_dates, market_dates_iso, side="left")
+            matched = (pos < len(s_dates)) & (
+                s_dates[np.minimum(pos, max(len(s_dates) - 1, 0))] == market_dates_iso
+            )
+            selected = np.where(matched, pos, -1).astype(np.int64)
+
+        ok_mask = selected >= 0
+        aligned_spot_ord = np.full(n_mkt, -1, dtype=np.int64)
+        if np.any(ok_mask):
+            sel_ok = selected[ok_mask]
+            aligned_o[ok_mask] = work["_o"].to_numpy(dtype=np.float64)[sel_ok]
+            aligned_h[ok_mask] = work["_h"].to_numpy(dtype=np.float64)[sel_ok]
+            aligned_l[ok_mask] = work["_l"].to_numpy(dtype=np.float64)[sel_ok]
+            aligned_c[ok_mask] = work["_c"].to_numpy(dtype=np.float64)[sel_ok]
+            aligned_spot_ord[ok_mask] = work["_spot_ord"].to_numpy(dtype=np.int64)[sel_ok]
+            if aligned_src_seg is not None:
+                aligned_src_seg[ok_mask] = work["_seg"].to_numpy()[sel_ok]
+    else:
+        spot_reindexed = raw.reindex(market_df.index)
+        ohlc_re = _extract_ohlc_optional(spot_reindexed)
+        if ohlc_re is None:
+            return None
+        aligned_o = ohlc_re[0].to_numpy(dtype=np.float64)
+        aligned_h = ohlc_re[1].to_numpy(dtype=np.float64)
+        aligned_l = ohlc_re[2].to_numpy(dtype=np.float64)
+        aligned_c = ohlc_re[3].to_numpy(dtype=np.float64)
+        ok_mask = np.ones(n_mkt, dtype=bool)
+        if has_spot_avail and market_avail_ns is not None:
+            s_avail = _parse_avail_ns(spot_reindexed["available_at"])
+            ok_mask = (market_avail_ns != _NAT_NS) & (s_avail != _NAT_NS) & (s_avail <= market_avail_ns)
+            aligned_o = np.where(ok_mask, aligned_o, np.nan)
+            aligned_h = np.where(ok_mask, aligned_h, np.nan)
+            aligned_l = np.where(ok_mask, aligned_l, np.nan)
+            aligned_c = np.where(ok_mask, aligned_c, np.nan)
+        if aligned_src_seg is not None:
+            aligned_src_seg = spot_reindexed["segment"].to_numpy()
+
+    spot_valid = (
+        ok_mask
+        & np.isfinite(aligned_o)
+        & np.isfinite(aligned_h)
+        & np.isfinite(aligned_l)
+        & np.isfinite(aligned_c)
+        & (aligned_o > 0.0)
+        & (aligned_h > 0.0)
+        & (aligned_l > 0.0)
+        & (aligned_c > 0.0)
+        & (aligned_h >= aligned_l)
+    )
+    if not np.any(spot_valid):
+        return None
+
+    # Build strict segment IDs breaking on: invalid spot row, source segment break,
+    # market segment break, or any skipped spot session between t-1 and t.
+    base_spot_seg = _build_aligned_segments(spot_valid, aligned_src_seg)
+    spot_seg = np.zeros(n_mkt, dtype=np.int64)
+    cur_seg = 0
+    for i in range(1, n_mkt):
+        broke = (base_spot_seg[i] != base_spot_seg[i - 1]) or (market_seg_ids[i] != market_seg_ids[i - 1])
+        if (
+            not broke
+            and aligned_spot_ord is not None
+            and spot_valid[i]
+            and spot_valid[i - 1]
+            and aligned_spot_ord[i] != aligned_spot_ord[i - 1] + 1
+        ):
+            broke = True
+        if broke:
+            cur_seg += 1
+        spot_seg[i] = cur_seg
+
+    return (
+        pd.Series(aligned_o, index=market_df.index, dtype="float64"),
+        pd.Series(aligned_h, index=market_df.index, dtype="float64"),
+        pd.Series(aligned_l, index=market_df.index, dtype="float64"),
+        pd.Series(aligned_c, index=market_df.index, dtype="float64"),
+        spot_valid,
+        spot_seg,
+    )
+
+
 def build_intraday_proxy_features(
     market_df: pd.DataFrame,
-    *,
     peer_frames: dict[str, pd.DataFrame] | None = None,
+    *,
+    spot_ndx_df: pd.DataFrame | None = None,
+    spot_session_verified_regular: bool = False,
 ) -> pd.DataFrame:
     """Build strictly causal, roll-safe Overnight vs RTH behavioral decomposition features.
 
@@ -570,6 +829,20 @@ def build_intraday_proxy_features(
         When both ``market_df`` and a peer frame carry ``available_at``, strictly
         enforces ``peer.available_at <= market_df.available_at`` on exact session
         dates and respects each peer frame's ``segment`` column.
+    spot_ndx_df:
+        Optional US cash-equity ``NASDAQ:NDX`` daily OHLC DataFrame. When supplied,
+        computes the 8 base overnight/RTH features from true regular-session cash
+        OHLC on dates where both ``t`` and consecutive prior session ``t-1`` are
+        PIT-known, seamlessly falling back to segment-safe ``market_df`` futures
+        OHLC on unavailable/gated/splice dates without ever mixing instruments
+        across a ratio.
+    spot_session_verified_regular:
+        Defaults to ``False``, strictly enforcing raw ``spot.available_at <= market.available_at``.
+        Set ``True`` only when the caller verifies that ``spot_ndx_df`` contains regular
+        09:30–16:00 ET cash-session bars whose vendor metadata stamped an extended
+        dissemination window (e.g., 17:16/19:00 ET + delay); same-ET-session timestamps
+        are then evaluated at the 16:00 ET regular cash close while later-date revisions
+        and intraday pre-close lookahead remain strictly blocked.
 
     Returns
     -------
@@ -595,7 +868,7 @@ def build_intraday_proxy_features(
     seg_ids = _segment_run_ids(market_df)
     n = len(market_df)
 
-    # Compute base features strictly inside each contiguous segment run.
+    # Compute futures base features strictly inside each contiguous segment run.
     splits = np.flatnonzero(seg_ids[1:] != seg_ids[:-1]) + 1
     starts = np.concatenate(([0], splits))
     ends = np.concatenate((splits, [n]))
@@ -613,7 +886,53 @@ def build_intraday_proxy_features(
     out = pd.concat(base_parts, axis=0)
     out.index = market_df.index
 
-    nq_ov = out["overnight_ret_1"].to_numpy(dtype=np.float64)
+    # Preserve futures NQ overnight returns for apples-to-apples CME Globex peer spreads (ES / RTY).
+    fut_nq_ov = out["overnight_ret_1"].to_numpy(dtype=np.float64).copy()
+
+    # Optional true US cash-equity NDX overnight vs RTH decomposition spliced cleanly over futures fallback.
+    if spot_ndx_df is not None and not spot_ndx_df.empty:
+        aligned_spot = _align_spot_ndx_ohlc(
+            market_df,
+            spot_ndx_df,
+            market_dates_iso,
+            market_avail_ns,
+            seg_ids,
+            spot_session_verified_regular=spot_session_verified_regular,
+        )
+        if aligned_spot is not None:
+            so, sh, sl, sc, spot_valid, spot_seg = aligned_spot
+            s_splits = np.flatnonzero(spot_seg[1:] != spot_seg[:-1]) + 1
+            s_starts = np.concatenate(([0], s_splits))
+            s_ends = np.concatenate((s_splits, [n]))
+
+            spot_parts: list[pd.DataFrame] = []
+            for s, e in zip(s_starts, s_ends):
+                spot_parts.append(
+                    _compute_base_section(
+                        so.iloc[s:e],
+                        sh.iloc[s:e],
+                        sl.iloc[s:e],
+                        sc.iloc[s:e],
+                    )
+                )
+            spot_base = pd.concat(spot_parts, axis=0)
+            spot_base.index = market_df.index
+
+            # Only substitute spot NDX features on rows with both valid spot OHLC at t
+            # and a consecutive valid prior-session spot close at t-1 (never mixing
+            # instruments across a splice boundary).
+            has_valid_spot_pair = np.zeros(n, dtype=bool)
+            if n > 1:
+                has_valid_spot_pair[1:] = (
+                    spot_valid[1:]
+                    & spot_valid[:-1]
+                    & (spot_seg[1:] == spot_seg[:-1])
+                )
+            for col in INTRADAY_PROXY_BASE_FEATURES:
+                spot_col = spot_base[col].to_numpy(dtype=np.float64)
+                fut_col = out[col].to_numpy(dtype=np.float64)
+                use_spot = has_valid_spot_pair & np.isfinite(spot_col)
+                out[col] = np.where(use_spot, spot_col, fut_col)
 
     for peer_key, col_name, clip_abs in _PEER_SPREAD_SPECS:
         peer_df = _resolve_peer_frame(peer_frames, peer_key)
@@ -627,7 +946,7 @@ def build_intraday_proxy_features(
             market_avail_ns,
         )
         out[col_name] = _compute_segmented_rolling_spread_sum(
-            nq_ov,
+            fut_nq_ov,
             peer_ov,
             seg_ids,
             peer_seg,
