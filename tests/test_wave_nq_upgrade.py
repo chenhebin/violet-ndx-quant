@@ -1482,3 +1482,7 @@ def test_review_fixes_checklist_chronology_meta_edge_guardrail_and_barrier_hones
 
     assert "2026-12-31～2027-01-05" in term and "2027-01-05～2026-12-31" not in term
     assert "近期区分度偏弱" in term and "近期区分度偏弱" in md and "近期区分度偏弱" in html_out
+    # Ambiguous "看错线 / 看错止损线" wording removed in favor of structural wave invalidation labels
+    assert "看错线" not in html_out and "看错止损线" not in html_out
+    assert "波浪结构失效位" in html_out and "浪型失效位" in md
+    assert "bind('daily-svg', DATA.daily, 8);" in html_out

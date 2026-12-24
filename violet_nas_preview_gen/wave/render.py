@@ -506,18 +506,25 @@ def _build_svg_panel(
                 f'<text x="{xp:.1f}" y="{yp + dy:.1f}" fill="#fef08a" font-size="10.5" font-weight="700" text-anchor="middle">{html.escape(p["label"])}</text>'
             )
 
-    # Invalidation red dashed line
+    # Wave-structure invalidation reference line (NOT a short-term trading stop-loss)
     inv_p = wave_primary.get("invalidation_raw_price")
     if inv_p is not None and math.isfinite(inv_p):
+        cur_c = float(bars[-1]["close"]) if bars else inv_p
+        far_structural = cur_c > 0.0 and abs(inv_p - cur_c) / cur_c > 0.08
         yi = y_of(inv_p)
+        line_col = "#94a3b8" if far_structural else "#fb7185"
+        line_op = "0.65" if far_structural else "0.90"
+        badge_bg = "#334155" if far_structural else "#881337"
+        badge_fg = "#e2e8f0" if far_structural else "#fecdd3"
+        badge_lbl = f"浪型作废 {inv_p:,.0f}" if far_structural else f"浪型失效 {inv_p:,.0f}"
         elems.append(
-            f'<line x1="{PL}" y1="{yi:.1f}" x2="{W - PR}" y2="{yi:.1f}" stroke="#f87171" stroke-dasharray="6,4" stroke-width="1.5"/>'
+            f'<line x1="{PL}" y1="{yi:.1f}" x2="{W - PR}" y2="{yi:.1f}" stroke="{line_col}" stroke-dasharray="6,4" stroke-width="1.3" opacity="{line_op}"/>'
         )
         elems.append(
-            f'<rect x="{W - PR + 4}" y="{yi - 9:.1f}" width="90" height="18" rx="4" fill="#7f1d1d"/>'
+            f'<rect x="{W - PR + 3}" y="{yi - 9:.1f}" width="92" height="18" rx="4" fill="{badge_bg}"/>'
         )
         elems.append(
-            f'<text x="{W - PR + 49}" y="{yi + 4:.1f}" fill="#fecaca" font-size="10.5" font-weight="600" text-anchor="middle">看错线 {inv_p:,.0f}</text>'
+            f'<text x="{W - PR + 49}" y="{yi + 4:.1f}" fill="{badge_fg}" font-size="10" font-weight="600" text-anchor="middle">{badge_lbl}</text>'
         )
 
     # 5th-wave extension reference lines (when active)
@@ -603,15 +610,14 @@ def render_html_chart(
 
     anchor_close = float(payload["anchor_close"])
     h1, h5, h21 = payload["horizons"]["1"], payload["horizons"]["5"], payload["horizons"]["21"]
+    # Daily panel focuses strictly on 1d–1w (5 trading days); weekly panel owns the 1m (21d) horizon
     daily_fan = [
         {"offset": 0, "q10": anchor_close, "q50": anchor_close, "q90": anchor_close},
         {"offset": 1, "q10": h1["q10_price"], "q50": h1["q50_price"], "q90": h1["q90_price"]},
         {"offset": 5, "q10": h5["q10_price"], "q50": h5["q50_price"], "q90": h5["q90_price"]},
-        {"offset": 21, "q10": h21["q10_price"], "q50": h21["q50_price"], "q90": h21["q90_price"]},
     ]
-    # Combine 1-week primary path + 1-month endpoint on daily canvas
-    d_primary_path = list(h5["projected_path"]["primary"]) + [h21["projected_path"]["primary"][-1]]
-    d_alt_path = list(h5["projected_path"]["alternate"]) + [h21["projected_path"]["alternate"][-1]]
+    d_primary_path = list(h5["projected_path"]["primary"])
+    d_alt_path = list(h5["projected_path"]["alternate"])
 
     # Weekly canvas projects +1w (~5d) to +4.2w (~21d)
     weekly_fan = [
@@ -641,7 +647,7 @@ def render_html_chart(
         daily_fan,
         d_primary_path,
         d_alt_path,
-        future_count=23,
+        future_count=8,
         log_scale=False,
         ext_radar=radar,
     )
@@ -684,6 +690,19 @@ def render_html_chart(
                 f'<div class="card-row" style="color:#fcd34d;margin-top:4px">'
                 f'⚡ <b>量价与数浪分歧：</b>{html.escape(div_note)}</div>'
             )
+        inv_val = item.get("invalidation_raw_price")
+        far_inv = (
+            inv_val is not None
+            and math.isfinite(inv_val)
+            and anchor_close > 0.0
+            and abs(float(inv_val) - anchor_close) / anchor_close > 0.08
+        )
+        inv_hint = (
+            ' <span style="color:#94a3b8;font-size:11px">（远期浪型起点，非短线止损）</span>'
+            if far_inv
+            else ' <span style="color:#94a3b8;font-size:11px">（浪型作废边界）</span>'
+        )
+        inv_col = "#cbd5e1" if far_inv else "#fb7185"
         return (
             f'<div class="card" style="border-top:3px solid {accent}">'
             f'<div class="card-title">{html.escape(title)} · 到 {html.escape(item["target_date"])}</div>'
@@ -691,7 +710,7 @@ def render_html_chart(
             f'<div class="card-row">涨 <b>{_fmt_pct(item["p_up"])}</b> / 跌 <b>{_fmt_pct(item["p_down"])}</b></div>'
             f'{extra_rows}'
             f'<div class="card-row">八成落在这个范围：<b>{_fmt_price(item["q10_price"])}</b> ～ <b>{_fmt_price(item["q90_price"])}</b></div>'
-            f'<div class="card-row">看错止损线：<b style="color:#f87171">{_fmt_price(item.get("invalidation_raw_price"))}</b></div>'
+            f'<div class="card-row">波浪结构失效位：<b style="color:{inv_col}">{_fmt_price(inv_val)}</b>{inv_hint}</div>'
             f'<div class="card-sub">{html.escape(ho_txt)}</div>'
             f"</div>"
         )
@@ -796,7 +815,7 @@ def render_html_chart(
     <span><i class="dot" style="background:#38bdf8"></i>浅蓝带：价格上下轨道（压力 / 支撑）</span>
     <span><i class="dot" style="background:#22d3ee"></i>青色实线与阴影：剧本 A 主走法 + 八成区间</span>
     <span><i class="dot" style="background:#fb923c"></i>橙色虚线：剧本 B 切换走法</span>
-    <span><i class="dot" style="background:#f87171"></i>红色虚线：看错止损线</span>
+    <span><i class="dot" style="background:#fb7185"></i>水平虚线：波浪结构失效位（整套浪型作废边界，非短线交易止损）</span>
     <span><i class="dot" style="background:#fbbf24"></i>金色竖线：变盘验收日</span>
   </div>
   <div class="panel">{daily_svg}</div>
@@ -839,7 +858,7 @@ def render_html_chart(
       tip.style.display = 'none';
     }});
   }}
-  bind('daily-svg', DATA.daily, 23);
+  bind('daily-svg', DATA.daily, 8);
   bind('weekly-svg', DATA.weekly, 6);
 }})();
 </script>

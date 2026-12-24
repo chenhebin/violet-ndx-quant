@@ -453,8 +453,8 @@ def _build_strategy_playbooks(
                 floor_p = inv if (inv is not None and inv < close) else q10
                 tgt_hi = tz[1] if (tz and tz[1] > up_step) else up_cap
                 plan_a_title = f"剧本 A：回调企稳，准备开启上涨第 {next_w} 浪"
-                normal_cond = f"守住 {_fp(q10)}（红线 {_fp(floor_p)}）不创新低，并重新站上 {_fp(up_step)} → 回调结束，上看 {_fp(max(tgt_hi, up_cap))}"
-                switch_cond = f"没企稳反而收盘跌破 {_fp(q10)}（破红线 {_fp(floor_p)} 则上涨浪彻底失效）"
+                normal_cond = f"守住 {_fp(q10)}（波浪结构失效位 {_fp(floor_p)}）不创新低，并重新站上 {_fp(up_step)} → 回调结束，上看 {_fp(max(tgt_hi, up_cap))}"
+                switch_cond = f"没企稳反而收盘跌破 {_fp(q10)}（跌破浪型失效位 {_fp(floor_p)} 则整套上涨浪结构作废）"
                 plan_b_title = "剧本 B：回调失控，切防守/看跌"
                 plan_b_action = f"不再抄底，按破位转弱处理，下看 {_fp(min(q10, floor_p))} 一带"
             else:
@@ -464,9 +464,9 @@ def _build_strategy_playbooks(
                     ch_note = "（已冲出下降通道上沿，重点盯剧本 B 切换）"
                 plan_a_title = f"剧本 A：反弹遇阻后掉头，走下跌第 {next_w} 浪"
                 normal_cond = f"反弹受阻在 {_fp(q90)} 下方，并跌回 {_fp(q10)} 以下 → 反弹结束确认，按防守/看跌应对"
-                switch_cond = f"跌不下去反而收盘站稳 {_fp(q90)} 以上（冲破红线 {_fp(ceil_p)} 则下跌浪彻底失效）"
+                switch_cond = f"跌不下去反而收盘站稳 {_fp(q90)} 以上（若远期冲破浪型失效位 {_fp(ceil_p)} 则整套下跌浪结构作废）"
                 plan_b_title = "剧本 B：反弹太猛，下跌浪提前结束（切看涨）"
-                plan_b_action = f"停止按反弹看空，切换顺势偏多，上看 {_fp(max(q90, ceil_p))}"
+                plan_b_action = f"停止按反弹看空，切换顺势偏多，先看 {_fp(q90)} 上方延续（远期大结构失效位 {_fp(ceil_p)}）"
         elif phase in ("in_w3", "in_w5", "w5_done"):
             w_num = 3 if phase == "in_w3" else 5
             tail_hint = "（末段防冲高滞涨）" if w_num == 5 else ""
@@ -475,17 +475,17 @@ def _build_strategy_playbooks(
                 floor_p = inv if (inv is not None and inv < close) else q10
                 plan_a_title = f"剧本 A：顺势继续往上推（第 {w_num} 浪）"
                 normal_cond = f"收盘守在 {_fp(q10)} 上方，并推向 {_fp(up_step)}～{_fp(up_cap)}{tail_hint} → 走势正常，顺多头拿住/逢高分批止盈"
-                switch_cond = f"冲不过 {_fp(up_step)} 反而收盘跌破 {_fp(q10)}（破红线 {_fp(floor_p)} 则这波上涨彻底失效）"
+                switch_cond = f"冲不过 {_fp(up_step)} 反而收盘跌破 {_fp(q10)}（跌破浪型失效位 {_fp(floor_p)} 则整套上涨浪结构作废）"
                 plan_b_title = "剧本 B：上涨熄火，提前转回调"
-                plan_b_action = f"停止追涨、切防守减仓，下方先看红线 {_fp(floor_p)} 支撑"
+                plan_b_action = f"停止追涨、切防守减仓，下方先看浪型支撑/失效位 {_fp(floor_p)}"
             else:
                 plan_a_bias = -1
                 ceil_p = inv if (inv is not None and inv > close) else q90
                 plan_a_title = f"剧本 A：惯性继续往下探（下跌第 {w_num} 浪）"
                 normal_cond = f"收盘压在 {_fp(q90)} 下方，并跌向 {_fp(down_step)}～{_fp(down_cap)}{tail_hint} → 跌势延续，保持防守/偏空"
-                switch_cond = f"跌不下去反而收盘站上 {_fp(q90)}（冲破红线 {_fp(ceil_p)} 则这波下跌彻底失效）"
+                switch_cond = f"跌不下去反而收盘站上 {_fp(q90)}（冲破浪型失效位 {_fp(ceil_p)} 则整套下跌浪结构作废）"
                 plan_b_title = "剧本 B：下跌提前见底，切反弹看涨"
-                plan_b_action = f"停止杀跌，切换反弹思路，上看红线 {_fp(ceil_p)} 方向"
+                plan_b_action = f"停止杀跌，切换反弹思路，上方先看 {_fp(q90)} 一带（远期结构失效位 {_fp(ceil_p)}）"
         elif phase in ("abc_a", "abc_b", "abc_c", "post_ext_a"):
             if active_dir >= 0:
                 plan_a_bias = 1
@@ -500,9 +500,9 @@ def _build_strategy_playbooks(
                 ceil_p = inv if (inv is not None and inv > close) else q90
                 plan_a_title = "剧本 A：调整浪继续回落（等待企稳）"
                 normal_cond = f"受压于 {_fp(q90)} 下方并回踩 {_fp(down_step)}～{_fp(q10)} → 正常回落消化"
-                switch_cond = f"提前企稳并收盘站上 {_fp(q90)}（冲破红线 {_fp(ceil_p)} 则调整结束失效）"
+                switch_cond = f"提前企稳并收盘站上 {_fp(q90)}（冲破浪型失效位 {_fp(ceil_p)} 则调整浪结构作废）"
                 plan_b_title = "剧本 B：调整提前结束，转强看涨"
-                plan_b_action = f"切换顺势看涨，上看 {_fp(max(q90, ceil_p))}"
+                plan_b_action = f"切换顺势看涨，上方先看 {_fp(q90)} 一带（结构失效位 {_fp(ceil_p)}）"
         else:
             plan_a_bias = 0
             plan_a_title = "剧本 A：横盘向上选方向"
@@ -525,12 +525,12 @@ def _build_strategy_playbooks(
         if quant_wave_divergence:
             if quant_bias > 0:
                 divergence_note = (
-                    "量化模型已提前翻多，但传统数浪的旧下跌结构尚未涨破红线失效——"
+                    "量化模型已提前翻多，但传统数浪的旧下跌结构尚未冲破浪型失效位作废——"
                     "别急着按剧本 A 做空，重点盯能否站稳上方切换位转入剧本 B（多头反转）。"
                 )
             else:
                 divergence_note = (
-                    "量化模型已提前转空预警，但传统数浪的旧上涨结构尚未跌破红线失效——"
+                    "量化模型已提前转空预警，但传统数浪的旧上涨结构尚未跌破浪型失效位作废——"
                     "别盲目按剧本 A 追涨，严防冲高回落跌破下方切换位转入剧本 B（空头回调）。"
                 )
 
@@ -922,7 +922,7 @@ def forecast_wave(
         honesty_note = (
             "实话实说：在过去 2 年真题闭卷测试里，这个周期的波浪判断确实比「闭眼一直猜涨」更准、更稳，可以重点参考。"
             if holdout_verified
-            else "实话实说：如果天天都按它猜涨跌，近 2 年整体成绩还没稳定跑赢「闭眼一直猜涨」；所以别把涨跌概率当必中秘籍，重点看它的「八成波动范围」「看错止损线」，以及把握较大的少数日子。"
+            else "实话实说：如果天天都按它猜涨跌，近 2 年整体成绩还没稳定跑赢「闭眼一直猜涨」；所以别把涨跌概率当必中秘籍，重点看它的「八成波动范围」「剧本切换边界」，以及把握较大的少数日子。"
         )
         if bt_h is not None:
             bt_compact = {
