@@ -9,16 +9,33 @@ import pandas as pd
 
 from pathlib import Path
 
+from ..barrier_risk import (
+    BARRIER_CORE_FEATURES,
+    build_barrier_risk_features,
+    compute_support_breach_labels,
+)
 from ..calibration import compute_segmented_stress_prob
+from ..intraday_proxy import (
+    INTRADAY_PROXY_BASE_FEATURES,
+    INTRADAY_PROXY_FEATURES,
+    INTRADAY_PROXY_PEER_FEATURES,
+    build_intraday_proxy_features,
+)
 from ..nq_context import (
     NQ_CONTEXT_FEATURES,
+    NQ_MACRO_BREADTH_FEATURES,
+    OPTIONAL_MICRO_DEALER_FEATURES,
     PANEL_FEATURES,
     PURE_NQ_EXTRA_FEATURES,
     build_nq_context_features,
+    build_nq_macro_breadth_features,
     build_panel_feature_matrix,
+    build_peer_panel_frames,
     get_lagged_implied_daily_vol,
+    load_optional_micro_dealer_features,
 )
 from ..project import Project, ROOT
+from ..regime import JUMP_MODEL_FEATURE_COLUMNS, build_jump_model_features
 from .parser import analyze_snapshot
 from .swings import MultiDegreeEngine, sanitize_volume
 
@@ -74,8 +91,20 @@ WAVE_PURE_EXTRA_NEW: tuple[str, ...] = tuple(
     c for c in PURE_NQ_EXTRA_FEATURES if c not in ALL_WAVE_FEATURES
 ) + ("p_stress",)
 
-WAVE_PURE_FEATURES: tuple[str, ...] = ALL_WAVE_FEATURES + WAVE_PURE_EXTRA_NEW
-WAVE_MACRO_FEATURES: tuple[str, ...] = WAVE_PURE_FEATURES + NQ_CONTEXT_FEATURES
+WAVE_PURE_FEATURES: tuple[str, ...] = (
+    ALL_WAVE_FEATURES
+    + WAVE_PURE_EXTRA_NEW
+    + JUMP_MODEL_FEATURE_COLUMNS
+    + INTRADAY_PROXY_BASE_FEATURES
+    + BARRIER_CORE_FEATURES
+)
+WAVE_MACRO_FEATURES: tuple[str, ...] = (
+    WAVE_PURE_FEATURES
+    + NQ_CONTEXT_FEATURES
+    + INTRADAY_PROXY_PEER_FEATURES
+    + NQ_MACRO_BREADTH_FEATURES
+    + OPTIONAL_MICRO_DEALER_FEATURES
+)
 
 CORE_PURE_WAVE_COLS: tuple[str, ...] = (
     "gk_vol_20",
@@ -364,7 +393,7 @@ def build_enriched_wave_features(
     context_dir: Path | str | None = None,
     base_wave: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Attach strictly causal pure-NQ extra, Jump-Regime stress, and Lag-1 NQ context features."""
+    """Attach strictly causal pure-NQ extra, Jump-Model regime, Overnight/RTH proxy, Lag-1 context, macro/breadth, and optional Phase-3 features."""
     df = market.reset_index(drop=True)
     wave_df = (
         base_wave.reset_index(drop=True).copy()
@@ -373,7 +402,20 @@ def build_enriched_wave_features(
     )
     new_panel_cols = [c for c in PANEL_FEATURES if c not in ALL_WAVE_FEATURES]
     if df.empty:
-        for col in (*new_panel_cols, "p_stress", *NQ_CONTEXT_FEATURES, "vxn_daily_vol_l1"):
+        for col in (
+            *new_panel_cols,
+            "p_stress",
+            *JUMP_MODEL_FEATURE_COLUMNS,
+            *INTRADAY_PROXY_FEATURES,
+            *BARRIER_CORE_FEATURES,
+            *NQ_CONTEXT_FEATURES,
+            *NQ_MACRO_BREADTH_FEATURES,
+            *OPTIONAL_MICRO_DEALER_FEATURES,
+            "vxn_daily_vol_l1",
+            "support_stop_ret_h1",
+            "support_stop_ret_h5",
+            "support_stop_ret_h21",
+        ):
             if col not in wave_df.columns:
                 wave_df[col] = pd.Series(dtype=float)
         return wave_df
@@ -381,16 +423,53 @@ def build_enriched_wave_features(
     panel_df = build_panel_feature_matrix(df)
     p_stress = compute_segmented_stress_prob(df)
     ctx_df = build_nq_context_features(df, context_dir=context_dir)
+    macro_breadth_df = build_nq_macro_breadth_features(df, context_dir=context_dir)
+    opt_micro_dealer_df = load_optional_micro_dealer_features(df, context_dir=context_dir)
+    jm_df = build_jump_model_features(df, context_df=ctx_df)
+    peer_frames = build_peer_panel_frames(df, context_dir=context_dir)
+    intraday_df = build_intraday_proxy_features(df, peer_frames=peer_frames)
+    barrier_df = build_barrier_risk_features(
+        df,
+        context_df=ctx_df,
+        macro_breadth_df=macro_breadth_df,
+        jm_df=jm_df,
+        intraday_df=intraday_df,
+    )
     iv_daily = get_lagged_implied_daily_vol(df, context_dir=context_dir)
+
+    c_col, l_col = (
+        ("index_close", "index_low")
+        if {"index_close", "index_low"}.issubset(df.columns)
+        else ("close", "low")
+    )
+    seg_arr = df["segment"].to_numpy() if "segment" in df.columns else None
+    support_stop_cols: dict[str, np.ndarray] = {}
+    for h_stop in (1, 5, 21):
+        sb = compute_support_breach_labels(
+            df[c_col].to_numpy(dtype=float),
+            df[l_col].to_numpy(dtype=float),
+            h_stop,
+            segments=seg_arr,
+            fit_idx=len(df) - 1,
+        )
+        support_stop_cols[f"support_stop_ret_h{h_stop}"] = sb["stop_return"]
 
     extra_block = pd.concat(
         [
             panel_df[new_panel_cols].reset_index(drop=True),
             pd.DataFrame({"p_stress": p_stress}),
+            jm_df[list(JUMP_MODEL_FEATURE_COLUMNS)].reset_index(drop=True),
+            intraday_df[list(INTRADAY_PROXY_FEATURES)].reset_index(drop=True),
+            barrier_df[list(BARRIER_CORE_FEATURES)].reset_index(drop=True),
             ctx_df[list(NQ_CONTEXT_FEATURES)].reset_index(drop=True),
-            pd.DataFrame({"vxn_daily_vol_l1": iv_daily}),
+            macro_breadth_df[list(NQ_MACRO_BREADTH_FEATURES)].reset_index(drop=True),
+            opt_micro_dealer_df[list(OPTIONAL_MICRO_DEALER_FEATURES)].reset_index(drop=True),
+            pd.DataFrame({"vxn_daily_vol_l1": iv_daily, **support_stop_cols}),
         ],
         axis=1,
     )
     extra_block = extra_block.replace([np.inf, -np.inf], np.nan)
+    dup_cols = [c for c in extra_block.columns if c in wave_df.columns]
+    if dup_cols:
+        extra_block = extra_block.drop(columns=dup_cols)
     return pd.concat([wave_df, extra_block], axis=1)

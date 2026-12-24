@@ -1486,3 +1486,411 @@ def test_review_fixes_checklist_chronology_meta_edge_guardrail_and_barrier_hones
     assert "看错线" not in html_out and "看错止损线" not in html_out
     assert "波浪结构失效位" in html_out and "浪型失效位" in md
     assert "bind('daily-svg', DATA.daily, 8);" in html_out
+
+
+def test_phase2_m2_support_breach_and_m3_overnight_activation_contract(tmp_path) -> None:
+    """Verify M2 AsymmetricBarrierRiskModel (h=1,5,21), M3 overnight_rth (h=1 only), and 0-ULP single-vs-batch identity."""
+    from violet_nas_preview_gen.barrier_risk import AsymmetricBarrierRiskModel, BARRIER_CORE_FEATURES
+    from violet_nas_preview_gen.intraday_proxy import INTRADAY_PROXY_FEATURES
+    from violet_nas_preview_gen.nq_context import NQ_MACRO_BREADTH_FEATURES, OPTIONAL_MICRO_DEALER_FEATURES
+    from violet_nas_preview_gen.regime import JUMP_MODEL_FEATURE_COLUMNS
+    from violet_nas_preview_gen.wave.backtest import _predict_batch
+    from violet_nas_preview_gen.wave.features import ALL_WAVE_FEATURES
+    from violet_nas_preview_gen.wave.nq_arms import _OrthoRszExpert, compute_nq_vol_scale
+
+    market = synthetic_ohlcv(520, seed=911)
+    ctx_dir = tmp_path / "ctx"
+    _write_synthetic_context(ctx_dir, market["date"], seed=911)
+    feats = build_enriched_wave_features(market, context_dir=ctx_dir)
+    pc = nq_arms.build_peer_panel_cache(market, horizons=(1, 5, 21), context_dir=ctx_dir)
+
+    for col in (
+        *BARRIER_CORE_FEATURES,
+        *JUMP_MODEL_FEATURE_COLUMNS,
+        *INTRADAY_PROXY_FEATURES,
+        *NQ_MACRO_BREADTH_FEATURES,
+        *OPTIONAL_MICRO_DEALER_FEATURES,
+        "support_stop_ret_h1",
+        "support_stop_ret_h5",
+        "support_stop_ret_h21",
+    ):
+        assert col in feats.columns
+
+    for h in (1, 5, 21):
+        fitted = fit_wave_arm(
+            market,
+            feats,
+            h,
+            "nq_macro_wave",
+            training_sessions=80,
+            calibration_sessions=30,
+            fit_intervals=True,
+            _peer_cache=pc,
+            context_dir=ctx_dir,
+        )
+        bm = fitted.classifier.barrier_model
+        assert isinstance(bm, AsymmetricBarrierRiskModel)
+        assert bm.target_mode == "support_breach"
+
+        ortho_experts = [e for e in fitted.classifier.experts if isinstance(e, _OrthoRszExpert)]
+        if h == 1:
+            assert len(ortho_experts) == 1  # M3 overnight_rth active at h=1 only (Phase-3 absent)
+        else:
+            assert len(ortho_experts) == 0  # M3 excluded at h=5, 21 per strict positive-gain gate
+
+        row_idx = len(market) - 1
+        pred_single = predict_wave_arm(fitted, feats.iloc[row_idx], float(market["close"].iloc[row_idx]))
+        assert pred_single["barrier_target_mode"] == "support_breach"
+        assert 0.0 < pred_single["p_downside_breach"] < 1.0
+        assert pred_single["barrier_stop_return"] < 0.0
+        assert pred_single["barrier_stop_price"] < float(market["close"].iloc[row_idx])
+
+        # Verify 0.0-ULP single-row vs multi-row batch identity
+        b_idx = np.array([row_idx - 3, row_idx - 1, row_idx], dtype=int)
+        sc_full = compute_nq_vol_scale(
+            feats["atr_frac"].to_numpy(dtype=float),
+            feats["gk_vol_20"].to_numpy(dtype=float),
+            feats["vol_ratio_5_20"].to_numpy(dtype=float),
+            feats["vxn_daily_vol_l1"].to_numpy(dtype=float),
+            h,
+            use_implied_vol=True,
+        )
+        batch_rows = _predict_batch(
+            fitted,
+            feats[list(fitted.columns)].to_numpy(dtype=float)[b_idx],
+            feats[list(ALL_WAVE_FEATURES)].to_numpy(dtype=float)[b_idx],
+            feats["atr_frac"].to_numpy(dtype=float)[b_idx],
+            market["close"].to_numpy(dtype=float)[b_idx],
+            market["date"].to_numpy()[b_idx],
+            market["available_at"].to_numpy()[b_idx],
+            batch_indices=b_idx,
+            x_panel_batch=pc.nq_panel[b_idx],
+            nq_scale_batch=sc_full[b_idx],
+            support_stop_ret_batch=feats[f"support_stop_ret_h{h}"].to_numpy(dtype=float)[b_idx],
+        )
+        last_b = batch_rows[-1]
+        assert last_b["p_up"] == pred_single["p_up"]
+        assert last_b["p_downside_breach"] == pred_single["p_downside_breach"]
+        assert last_b["barrier_stop_return"] == pred_single["barrier_stop_return"]
+        assert last_b["barrier_target_mode"] == pred_single["barrier_target_mode"]
+
+    # Pure offline arm never activates M3 overnight_rth (eliminated per positive-gain gate)
+    fitted_pure_h1 = fit_wave_arm(
+        market, feats, 1, "nq_pure_wave", training_sessions=80, calibration_sessions=30, context_dir=ctx_dir
+    )
+    assert not any(isinstance(e, _OrthoRszExpert) for e in fitted_pure_h1.classifier.experts)
+    assert isinstance(fitted_pure_h1.classifier.barrier_model, AsymmetricBarrierRiskModel)
+
+
+def test_phase2_phase3_optional_micro_dealer_offline_di_plug_and_play(tmp_path) -> None:
+    """Verify Phase-3 optional microstructure & dealer-GEX slots activate seamlessly offline and enforce Lag-1 PIT."""
+    from violet_nas_preview_gen.wave.backtest import _context_fingerprint
+    from violet_nas_preview_gen.wave.nq_arms import _OrthoRszExpert
+
+    market = synthetic_ohlcv(520, seed=929)
+    cutoff_idx = 470
+    ctx_base = tmp_path / "ctx_base"
+    ctx_p3 = tmp_path / "ctx_p3"
+    ctx_p3_mut = tmp_path / "ctx_p3_mut"
+    _write_synthetic_context(ctx_base, market["date"], seed=929)
+    _write_synthetic_context(ctx_p3, market["date"], seed=929)
+    _write_synthetic_context(ctx_p3_mut, market["date"], seed=929)
+
+    rng = np.random.default_rng(929)
+    n = len(market)
+    intraday_df = pd.DataFrame(
+        {
+            "date": market["date"],
+            "overnight_ret": rng.normal(0.0, 0.005, n),
+            "rth_ret": rng.normal(0.0, 0.008, n),
+            "first30m_ret": rng.normal(0.0, 0.004, n),
+            "last60m_ret": rng.normal(0.0, 0.004, n),
+            "ofi_ratio": np.clip(rng.normal(0.0, 0.3, n), -1.0, 1.0),
+            "volume_imbalance": np.clip(rng.normal(0.0, 0.25, n), -1.0, 1.0),
+        }
+    )
+    gex_vals = rng.normal(1.5e9, 2.0e9, n)
+    dealer_df = pd.DataFrame(
+        {
+            "date": market["date"],
+            "net_gex": gex_vals,
+            "gex_sign": np.sign(gex_vals),
+            "zero_dte_skew": rng.normal(0.02, 0.01, n),
+            "dealer_vanna": rng.normal(0.0, 1e8, n),
+        }
+    )
+    intraday_df.to_csv(ctx_p3 / "intraday_summary.csv", index=False)
+    dealer_df.to_csv(ctx_p3 / "dealer_flow.csv", index=False)
+
+    # Mutate Phase-3 feeds ON cutoff_idx and AFTER (Lag-1 PIT must ignore >= cutoff_idx!)
+    intraday_mut = intraday_df.copy()
+    dealer_mut = dealer_df.copy()
+    intraday_mut.loc[cutoff_idx:, "ofi_ratio"] = -0.99
+    intraday_mut.loc[cutoff_idx:, "last60m_ret"] = -0.15
+    dealer_mut.loc[cutoff_idx:, "net_gex"] = -9.9e10
+    dealer_mut.loc[cutoff_idx:, "gex_sign"] = -1.0
+    dealer_mut.loc[cutoff_idx:, "zero_dte_skew"] = 5.0
+    intraday_mut.to_csv(ctx_p3_mut / "intraday_summary.csv", index=False)
+    dealer_mut.to_csv(ctx_p3_mut / "dealer_flow.csv", index=False)
+
+    assert _context_fingerprint(ctx_p3) != _context_fingerprint(ctx_base)
+
+    feats_base = build_enriched_wave_features(market, context_dir=ctx_base)
+    feats_p3 = build_enriched_wave_features(market, context_dir=ctx_p3)
+    feats_p3_mut = build_enriched_wave_features(market, context_dir=ctx_p3_mut)
+
+    assert feats_base["micro_ofi_l1"].isna().all()
+    assert feats_p3["micro_ofi_l1"].notna().sum() > 400
+    assert feats_p3["dealer_net_gex_l1"].notna().sum() > 400
+
+    pc = nq_arms.build_peer_panel_cache(market, horizons=(1, 5), context_dir=ctx_p3)
+    fit_h1_base = fit_wave_arm(
+        market.iloc[: cutoff_idx + 1],
+        feats_base.iloc[: cutoff_idx + 1],
+        1,
+        "nq_macro_wave",
+        training_sessions=80,
+        calibration_sessions=30,
+        _peer_cache=pc,
+        context_dir=ctx_base,
+    )
+    fit_h1_p3 = fit_wave_arm(
+        market.iloc[: cutoff_idx + 1],
+        feats_p3.iloc[: cutoff_idx + 1],
+        1,
+        "nq_macro_wave",
+        training_sessions=80,
+        calibration_sessions=30,
+        _peer_cache=pc,
+        context_dir=ctx_p3,
+    )
+    fit_h1_p3_mut = fit_wave_arm(
+        market.iloc[: cutoff_idx + 1],
+        feats_p3_mut.iloc[: cutoff_idx + 1],
+        1,
+        "nq_macro_wave",
+        training_sessions=80,
+        calibration_sessions=30,
+        _peer_cache=pc,
+        context_dir=ctx_p3_mut,
+    )
+    assert sum(isinstance(e, _OrthoRszExpert) for e in fit_h1_base.classifier.experts) == 1
+    assert sum(isinstance(e, _OrthoRszExpert) for e in fit_h1_p3.classifier.experts) == 2
+
+    fit_h5_p3 = fit_wave_arm(
+        market.iloc[: cutoff_idx + 1],
+        feats_p3.iloc[: cutoff_idx + 1],
+        5,
+        "nq_macro_wave",
+        training_sessions=80,
+        calibration_sessions=30,
+        _peer_cache=pc,
+        context_dir=ctx_p3,
+    )
+    assert sum(isinstance(e, _OrthoRszExpert) for e in fit_h5_p3.classifier.experts) == 1
+
+    pred_clean = predict_wave_arm(fit_h1_p3, feats_p3.iloc[cutoff_idx], float(market["close"].iloc[cutoff_idx]))
+    pred_mut = predict_wave_arm(fit_h1_p3_mut, feats_p3_mut.iloc[cutoff_idx], float(market["close"].iloc[cutoff_idx]))
+    assert pred_clean["p_up"] == pred_mut["p_up"]
+    assert pred_clean["p_downside_breach"] == pred_mut["p_downside_breach"]
+
+
+def test_phase2_weekly_macro_and_breadth_zero_ulp_future_invariance(tmp_path) -> None:
+    """Verify weekly Fed liquidity (PIT release lag) & NDX/NDXE/SOX breadth features are 0.0-ULP future-invariant."""
+    market = synthetic_ohlcv(520, seed=941)
+    cutoff_idx = 465
+    ctx_clean = tmp_path / "ctx_macro_clean"
+    ctx_mut = tmp_path / "ctx_macro_mut"
+    _write_synthetic_context(ctx_clean, market["date"], seed=941)
+    _write_synthetic_context(ctx_mut, market["date"], seed=941)
+
+    rng = np.random.default_rng(941)
+    n = len(market)
+    dates = market["date"]
+
+    # Weekly Fed series (every 5th trading day) + daily RRP + NDX/NDXE/SOX parquets
+    wk_dates = dates.iloc[::5].reset_index(drop=True)
+    m_wk = len(wk_dates)
+    walcl = pd.DataFrame({"observation_date": wk_dates, "WALCL": 7_000_000.0 + np.cumsum(rng.normal(0.0, 25_000.0, m_wk))})
+    tga = pd.DataFrame({"observation_date": wk_dates, "WTREGEN": 600_000.0 + np.cumsum(rng.normal(0.0, 15_000.0, m_wk))})
+    rrp = pd.DataFrame({"observation_date": dates, "RRPONTSYD": np.clip(500.0 + np.cumsum(rng.normal(0.0, 15.0, n)), 5.0, 2500.0)})
+
+    series_frames: dict[str, pd.DataFrame] = {}
+    for fname, px0 in (("tv_ndx.parquet", 15000.0), ("tv_ndxe.parquet", 7000.0), ("tv_sox.parquet", 4000.0)):
+        px = px0 * np.exp(np.cumsum(rng.normal(0.0003, 0.012, n)))
+        series_frames[fname] = pd.DataFrame(
+            {
+                "date": dates,
+                "open": px * 0.998,
+                "high": px * 1.007,
+                "low": px * 0.993,
+                "close": px,
+                "volume": np.ones(n),
+                "complete": np.ones(n, dtype=bool),
+            }
+        )
+
+    for d in (ctx_clean, ctx_mut):
+        walcl.to_csv(d / "fed_walcl.csv", index=False)
+        tga.to_csv(d / "fed_tga.csv", index=False)
+        rrp.to_csv(d / "fed_rrp.csv", index=False)
+        for fname, frame in series_frames.items():
+            frame.to_parquet(d / fname, index=False)
+
+    # Mutate all macro/breadth files ON cutoff_idx and AFTER (weekly Fed + Lag-1 breadth must ignore!)
+    cutoff_date = str(dates.iloc[cutoff_idx])
+    walcl_mut = walcl.copy()
+    walcl_mut.loc[walcl_mut["observation_date"] >= cutoff_date, "WALCL"] *= 5.0
+    walcl_mut.to_csv(ctx_mut / "fed_walcl.csv", index=False)
+    tga_mut = tga.copy()
+    tga_mut.loc[tga_mut["observation_date"] >= cutoff_date, "WTREGEN"] *= 5.0
+    tga_mut.to_csv(ctx_mut / "fed_tga.csv", index=False)
+    rrp_mut = rrp.copy()
+    rrp_mut.loc[cutoff_idx:, "RRPONTSYD"] = 99_999.0
+    rrp_mut.to_csv(ctx_mut / "fed_rrp.csv", index=False)
+    for fname in ("tv_ndx.parquet", "tv_ndxe.parquet", "tv_sox.parquet"):
+        df_s = pd.read_parquet(ctx_mut / fname)
+        df_s.loc[cutoff_idx:, ["open", "high", "low", "close"]] *= 8.0
+        df_s.to_parquet(ctx_mut / fname, index=False)
+
+    feats_clean = build_enriched_wave_features(market, context_dir=ctx_clean)
+    feats_mut = build_enriched_wave_features(market, context_dir=ctx_mut)
+
+    for col in (
+        "net_liq_chg20_l1",
+        "net_liq_accel20_l1",
+        "net_liq_z252_l1",
+        "breadth_eq_cap_ret20_l1",
+        "semi_lead_ret20_l1",
+        "jm_p_bear",
+        "support_stop_ret_h5",
+    ):
+        a = feats_clean[col].iloc[: cutoff_idx + 1].to_numpy(dtype=float)
+        b = feats_mut[col].iloc[: cutoff_idx + 1].to_numpy(dtype=float)
+        np.testing.assert_array_equal(a, b, err_msg=f"0-ULP mismatch on {col}")
+
+
+def test_phase2_forecast_barrier_verified_reads_downside_barrier_key(tmp_path, monkeypatch) -> None:
+    """Regression test: forecast_wave reads holdout['downside_barrier'] (not stale 'barrier' key) to set barrier_verified."""
+    from violet_nas_preview_gen import cli
+
+    market = synthetic_ohlcv(520, seed=977)
+    market_path = tmp_path / "continuous.parquet"
+    market.to_parquet(market_path, index=False)
+    monkeypatch.setattr(cli, "load_market", lambda _proj: market_path)
+
+    ctx_dir = tmp_path / "ctx"
+    dates = market["date"]
+    _write_synthetic_context(ctx_dir, dates, seed=977)
+    pd.DataFrame({"DATE": dates, "BAMLH0A0HYM2": np.full(len(dates), 3.8)}).to_csv(ctx_dir / "hy_oas.csv", index=False)
+    pd.DataFrame(
+        {
+            "date": dates,
+            "open": np.full(len(dates), 35000.0),
+            "high": np.full(len(dates), 35200.0),
+            "low": np.full(len(dates), 34800.0),
+            "close": np.full(len(dates), 35100.0),
+            "volume": np.full(len(dates), 150_000.0),
+            "complete": np.ones(len(dates), dtype=bool),
+        }
+    ).to_parquet(ctx_dir / "tv_ym.parquet", index=False)
+    pd.DataFrame(
+        {
+            "date": dates,
+            "open": np.full(len(dates), 4.2),
+            "high": np.full(len(dates), 4.3),
+            "low": np.full(len(dates), 4.1),
+            "close": np.full(len(dates), 4.25),
+            "volume": np.ones(len(dates)),
+            "complete": np.ones(len(dates), dtype=bool),
+        }
+    ).to_parquet(ctx_dir / "tv_us02y.parquet", index=False)
+
+    project = Project(tmp_path / "proj_bv")
+    out = forecast_wave(
+        project,
+        as_of=str(dates.iloc[-1]),
+        sync_first=False,
+        run_backtest=True,
+        training_sessions=80,
+        calibration_sessions=30,
+        holdout_sessions=25,
+        context_dir=ctx_dir,
+    )
+    bt = out["backtest_summary"]
+    assert bt is not None
+    for h_str in ("1", "5", "21"):
+        for nq_arm in ("nq_pure_wave", "nq_macro_wave"):
+            nq_db = bt["horizons"][h_str]["holdout"][nq_arm].get("downside_barrier")
+            assert nq_db is not None and nq_db["target_mode"] == "support_breach"
+
+    # Deterministically verify forecast_wave reads holdout[chosen]['downside_barrier'] for both True (h=5) and False (h=21)
+    from violet_nas_preview_gen.wave import forecast as wave_forecast_mod
+
+    mocked_bt = {
+        "study_id": "mock_bt_db",
+        "report_path": str(tmp_path / "mock_report.md"),
+        "summary": {
+            "study_id": "mock_bt_db",
+            "horizons": {
+                "1": {
+                    "selected_wave_arm": "nq_macro_wave",
+                    "development": {"nq_macro_wave": {"accuracy": 0.55, "down_recall": 0.13}},
+                    "holdout": {
+                        "always_up": {"accuracy": 0.53},
+                        "frequency": {"accuracy": 0.53, "brier": 0.249},
+                        "nq_macro_wave": {
+                            "accuracy": 0.55,
+                            "brier": 0.247,
+                            "down_recall": 0.11,
+                            "downside_barrier": {"roc_auc": 0.80, "brier": 0.12, "baseline_brier": 0.15},
+                        },
+                    },
+                },
+                "5": {
+                    "selected_wave_arm": "nq_macro_wave",
+                    "development": {"nq_macro_wave": {"accuracy": 0.58, "down_recall": 0.08}},
+                    "holdout": {
+                        "always_up": {"accuracy": 0.55},
+                        "frequency": {"accuracy": 0.55, "brier": 0.246},
+                        "nq_macro_wave": {
+                            "accuracy": 0.59,
+                            "brier": 0.240,
+                            "down_recall": 0.21,
+                            "downside_barrier": {"roc_auc": 0.65, "brier": 0.21, "baseline_brier": 0.23},
+                        },
+                    },
+                },
+                "21": {
+                    "selected_wave_arm": "nq_macro_wave",
+                    "development": {"nq_macro_wave": {"accuracy": 0.62, "down_recall": 0.16}},
+                    "holdout": {
+                        "always_up": {"accuracy": 0.57},
+                        "frequency": {"accuracy": 0.57, "brier": 0.249},
+                        "nq_macro_wave": {
+                            "accuracy": 0.57,
+                            "brier": 0.249,
+                            "down_recall": 0.0,
+                            "downside_barrier": {"roc_auc": 0.50, "brier": 0.25, "baseline_brier": 0.24},
+                        },
+                    },
+                },
+            },
+        },
+        "event_stats": {},
+    }
+    monkeypatch.setattr(wave_forecast_mod, "backtest_wave", lambda *_a, **_kw: mocked_bt)
+    out_ver = forecast_wave(
+        project,
+        as_of=str(dates.iloc[-1]),
+        sync_first=False,
+        run_backtest=True,
+        training_sessions=80,
+        calibration_sessions=30,
+        holdout_sessions=25,
+        context_dir=ctx_dir,
+    )
+    assert out_ver["horizons"]["1"]["barrier_verified"] is True
+    assert out_ver["horizons"]["5"]["barrier_verified"] is True
+    assert out_ver["horizons"]["21"]["barrier_verified"] is False
+    assert out_ver["horizons"]["5"]["barrier_target_mode"] == "support_breach"

@@ -894,7 +894,7 @@ def forecast_wave(
         analogs = _historical_analogs(market, features, di_primary.phase, di_primary.direction, h)
 
         bt_compact = None
-        barrier_verified = h == 1
+        barrier_verified = pred_wave.get("barrier_target_mode") == "support_breach" or h == 1
         selective_verified = h <= 5
         if bt_h is not None:
             ho_w = bt_h["holdout"][chosen_arm]
@@ -907,12 +907,14 @@ def forecast_wave(
                 and ho_w["brier"] < ho_f["brier"]
                 and ho_w.get("accuracy", 0.0) > ho_u.get("accuracy", 0.0)
             )
-            bar_ho = ho_w.get("barrier") or {}
+            bar_ho = ho_w.get("downside_barrier") or ho_w.get("barrier") or {}
             bar_auc = bar_ho.get("roc_auc")
             bar_br = bar_ho.get("brier")
-            bar_base = bar_ho.get("base_brier")
+            bar_base = bar_ho.get("baseline_brier")
+            if bar_base is None:
+                bar_base = bar_ho.get("base_brier")
             if bar_auc is not None and bar_br is not None and bar_base is not None:
-                barrier_verified = bool(float(bar_auc) >= 0.52 and float(bar_br) <= float(bar_base))
+                barrier_verified = bool(float(bar_auc) >= 0.55 and float(bar_br) < float(bar_base))
             sel50 = ((ho_w.get("selective") or {}).get("buckets") or {}).get("50%") or {}
             sel_gain = sel50.get("gain_vs_always_up")
             if sel_gain is not None:
@@ -963,6 +965,7 @@ def forecast_wave(
             "p_downside_breach": _clean_float(pred_wave.get("p_downside_breach")),
             "barrier_stop_return": _clean_float(pred_wave.get("barrier_stop_return")),
             "barrier_stop_price": _clean_float(pred_wave.get("barrier_stop_price")),
+            "barrier_target_mode": pred_wave.get("barrier_target_mode"),
             "barrier_verified": barrier_verified,
             "selective_verified": selective_verified,
             "q10_price": _clean_float(pred_wave["q10_price"]),

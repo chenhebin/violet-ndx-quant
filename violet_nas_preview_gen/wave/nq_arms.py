@@ -13,6 +13,12 @@ import pandas as pd
 from scipy.special import expit, logit
 from sklearn.ensemble import HistGradientBoostingClassifier
 
+from ..barrier_risk import (
+    AsymmetricBarrierRiskModel,
+    BARRIER_CORE_FEATURES,
+    BARRIER_EXTRA_FEATURES,
+    fit_asymmetric_barrier_model,
+)
 from ..calibration import (
     MonotonicShrinkageCalibrator,
     NAT_NS,
@@ -27,10 +33,12 @@ from ..calibration import (
     weighted_quantiles,
 )
 from ..nq_context import (
+    OPTIONAL_MICRO_DEALER_FEATURES,
     PANEL_FEATURES,
     build_panel_feature_matrix,
     build_peer_panel_frames,
 )
+from ..regime import OnlineOrthogonalizer
 from .features import (
     ALL_WAVE_FEATURES,
     CORE_CTX_WAVE_COLS,
@@ -56,6 +64,20 @@ _H1_MICRO_COLS: tuple[str, ...] = (
     "vxn_chg5_l1",
     "nq_es_ret5",
 )
+
+# Short-horizon full-27y Overnight/RTH behavioral proxy subset verified positive on h=1 Dev+Holdout.
+_H1_OVERNIGHT_RTH_COLS: tuple[str, ...] = (
+    "overnight_ret_1",
+    "rth_ret_1",
+    "ov_rth_tug_5",
+    "gap_fade_quadrant",
+    "gap_fade_5",
+    "rth_body_efficiency",
+    "overnight_var_share_20",
+    "nq_es_ov_spread_5",
+)
+
+_ORTHO_RIDGE_LAM: float = 25.0
 
 _BARRIER_RISK_COLS: tuple[str, ...] = (
     "p_stress",
@@ -401,6 +423,65 @@ def _rsz_sign_constraints(columns: tuple[str, ...], cols: tuple[int, ...], horiz
 
 
 @dataclass
+class _OrthoRszExpert:
+    """Strictly causal orthogonalized RSZ expert (projects extra block orthogonal to base block)."""
+
+    base_cols: tuple[int, ...]
+    extra_cols: tuple[int, ...]
+    ortho: OnlineOrthogonalizer
+    inner: _RszExpert
+
+    def predict_z(self, x: np.ndarray) -> np.ndarray:
+        xb = x[:, self.base_cols]
+        xe = x[:, self.extra_cols]
+        ortho_xe = self.ortho.transform(xb, xe)
+        ortho_xe = np.where(np.isfinite(xe), ortho_xe, np.nan)
+        return self.inner.predict_z(ortho_xe)
+
+
+def _fit_ortho_rsz_expert(
+    x_arm: np.ndarray,
+    base_cols: tuple[int, ...],
+    extra_cols: tuple[int, ...],
+    tr_idx: np.ndarray,
+    y_tr: np.ndarray,
+    sw: np.ndarray,
+    eval_idx: np.ndarray,
+    shrink_lam: float,
+    *,
+    ortho_lam: float = _ORTHO_RIDGE_LAM,
+    sign_constraints: Sequence[int] | None = None,
+    min_finite_rows: int = 60,
+) -> tuple[_OrthoRszExpert | None, np.ndarray | None]:
+    if not extra_cols or not base_cols or len(tr_idx) == 0:
+        return None, None
+    xe_tr = x_arm[tr_idx][:, extra_cols]
+    if int(np.max(np.sum(np.isfinite(xe_tr), axis=0), initial=0)) < min_finite_rows:
+        return None, None
+    xb_tr = x_arm[tr_idx][:, base_cols]
+    ortho = OnlineOrthogonalizer().fit(xb_tr, xe_tr, sample_weight=sw, ridge_lam=ortho_lam)
+    res_tr = np.where(np.isfinite(xe_tr), ortho.transform(xb_tr, xe_tr), np.nan)
+    xb_ev = x_arm[eval_idx][:, base_cols]
+    xe_ev = x_arm[eval_idx][:, extra_cols]
+    res_ev = np.where(np.isfinite(xe_ev), ortho.transform(xb_ev, xe_ev), np.nan)
+    n_tr = len(tr_idx)
+    n_ev = len(eval_idx)
+    stacked = np.vstack([res_tr, res_ev])
+    local_cols = tuple(range(len(extra_cols)))
+    inner, z_ev = _fit_rsz_expert(
+        stacked,
+        local_cols,
+        np.arange(n_tr),
+        y_tr,
+        sw,
+        np.arange(n_tr, n_tr + n_ev),
+        shrink_lam,
+        sign_constraints=sign_constraints,
+    )
+    return _OrthoRszExpert(base_cols, extra_cols, ortho, inner), z_ev
+
+
+@dataclass
 class NqBarrierRiskModel:
     """Strictly causal downside stop-barrier breach probability model."""
 
@@ -503,7 +584,7 @@ class NqWaveEnsembleClassifier:
     expert_weights: tuple[float, ...] = ()
     regime_prior: tuple[float, float, int] | None = None
     regime_base_prior: float | None = None
-    barrier_model: NqBarrierRiskModel | None = None
+    barrier_model: NqBarrierRiskModel | AsymmetricBarrierRiskModel | None = None
     meta_model: NqMetaFilterModel | None = None
 
     def score_z_and_disagreement(
@@ -634,6 +715,8 @@ def _fit_arm_experts(
     wave_idx: tuple[int, ...],
     ctx_idx: tuple[int, ...],
     micro_idx: tuple[int, ...],
+    overnight_idx: tuple[int, ...] = (),
+    phase3_idx: tuple[int, ...] = (),
     stress_col: int,
     hl: float,
     lam_r: float,
@@ -857,6 +940,47 @@ def _fit_arm_experts(
             z_eval_parts.append(z_rw)
             base_rates.append(w_base_exp)
 
+        # M3: Orthogonalized Overnight/RTH Behavioral Proxy expert (strictly h == 1 verified positive)
+        if horizon == 1 and len(overnight_idx) > 0:
+            exp_ov, z_ov = _fit_ortho_rsz_expert(
+                x_arm,
+                pure_idx,
+                overnight_idx,
+                tr_exp_dir,
+                y_tr_exp,
+                sw_exp,
+                eval_idx,
+                lam_r * 1.8,
+                ortho_lam=_ORTHO_RIDGE_LAM,
+                min_finite_rows=min_peer_obs,
+            )
+            if exp_ov is not None and z_ov is not None:
+                names.append("overnight_rth")
+                experts.append(exp_ov)
+                z_eval_parts.append(z_ov)
+                base_rates.append(w_base_exp)
+
+        # Phase-3 plug-and-play optional intraday microstructure & options dealer-GEX expert
+        # Activates automatically only when external Phase-3 feeds supply >= min_peer_obs finite rows.
+        if horizon <= 5 and len(phase3_idx) > 0:
+            exp_p3, z_p3 = _fit_ortho_rsz_expert(
+                x_arm,
+                pure_idx,
+                phase3_idx,
+                tr_exp_dir,
+                y_tr_exp,
+                sw_exp,
+                eval_idx,
+                lam_r * 1.8,
+                ortho_lam=_ORTHO_RIDGE_LAM,
+                min_finite_rows=min_peer_obs,
+            )
+            if exp_p3 is not None and z_p3 is not None:
+                names.append("micro_dealer")
+                experts.append(exp_p3)
+                z_eval_parts.append(z_p3)
+                base_rates.append(w_base_exp)
+
         # Cross-index panel expert (NQ + ES + YM + RTY when available) appended LAST to match score_z_and_disagreement
         if peer_cache is not None and len(peer_cache.nq_panel) > int(eval_idx[-1]):
             x_nq_p = peer_cache.nq_panel
@@ -940,8 +1064,32 @@ def _fit_barrier_risk_model(
     fit_idx: int,
     hl: float,
     lam_r: float,
-) -> NqBarrierRiskModel | None:
+) -> NqBarrierRiskModel | AsymmetricBarrierRiskModel | None:
     col_idx = {name: i for i, name in enumerate(columns)}
+    if any(c in col_idx for c in BARRIER_CORE_FEATURES):
+        asym = fit_asymmetric_barrier_model(
+            horizon=horizon,
+            columns=columns,
+            x_matrix=x_arm,
+            market_close=market_close,
+            market_high=market_high,
+            market_low=market_low,
+            eligible=eligible,
+            calibration=calibration,
+            scale_full=scale_full,
+            market_segments=market_segments,
+            avail_prefix=avail_prefix,
+            fit_idx=fit_idx,
+            sl_mult=_BARRIER_SL_MULT,
+            pt_mult=_BARRIER_PT_MULT,
+            target_mode="support_breach",
+            feature_names=BARRIER_EXTRA_FEATURES,
+            use_orthogonalizer=True,
+            model_type="l2_logistic",
+        )
+        if asym is not None:
+            return asym
+
     risk_cols = tuple(col_idx[c] for c in _BARRIER_RISK_COLS if c in col_idx)
     if not risk_cols:
         return None
@@ -1101,6 +1249,8 @@ def fit_nq_wave_components(
     wave_idx = tuple(col_idx[c] for c in ALL_WAVE_FEATURES if c in col_idx)
     ctx_idx = tuple(col_idx[c] for c in CORE_CTX_WAVE_COLS if c in col_idx)
     micro_idx = tuple(col_idx[c] for c in _H1_MICRO_COLS if c in col_idx)
+    overnight_idx = tuple(col_idx[c] for c in _H1_OVERNIGHT_RTH_COLS if c in col_idx)
+    phase3_idx = tuple(col_idx[c] for c in OPTIONAL_MICRO_DEALER_FEATURES if c in col_idx)
     stress_col = col_idx["p_stress"]
 
     hl = _AFML_HALF_LIFE.get(horizon, 1260.0)
@@ -1127,6 +1277,8 @@ def fit_nq_wave_components(
         wave_idx=wave_idx,
         ctx_idx=ctx_idx,
         micro_idx=micro_idx,
+        overnight_idx=overnight_idx,
+        phase3_idx=phase3_idx,
         stress_col=stress_col,
         hl=hl,
         lam_r=lam_r,
@@ -1175,6 +1327,8 @@ def fit_nq_wave_components(
                     wave_idx=wave_idx,
                     ctx_idx=ctx_idx,
                     micro_idx=micro_idx,
+                    overnight_idx=overnight_idx,
+                    phase3_idx=phase3_idx,
                     stress_col=stress_col,
                     hl=hl,
                     lam_r=lam_r,
@@ -1272,8 +1426,8 @@ def fit_nq_wave_components(
             use_implied_vol=use_iv,
         )
 
-    # 6. Causal triple-barrier downside risk model (when OHLC provided)
-    barrier_model: NqBarrierRiskModel | None = None
+    # 6. Causal asymmetric left-tail / triple-barrier downside risk model (when OHLC provided)
+    barrier_model: NqBarrierRiskModel | AsymmetricBarrierRiskModel | None = None
     if (
         market_close is not None
         and market_high is not None

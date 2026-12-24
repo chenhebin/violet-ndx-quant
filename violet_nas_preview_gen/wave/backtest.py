@@ -31,6 +31,7 @@ from violet_nas_preview_gen.evaluation import (
 from violet_nas_preview_gen.features import matured_labels
 from violet_nas_preview_gen.project import Project, content_digest, digest, frame_digest, now, write_json
 
+from ..barrier_risk import compute_support_breach_labels
 from ..calibration import (
     AdaptiveConformalInterval,
     MonotonicShrinkageCalibrator,
@@ -40,7 +41,15 @@ from ..calibration import (
     parse_avail_ns,
     validate_market_timeline,
 )
-from ..nq_context import PANEL_FEATURES, _CSV_SERIES_SPECS, _TV_SERIES_SPECS, _resolve_file
+from ..nq_context import (
+    DEALER_FLOW_FILENAMES,
+    INTRADAY_SUMMARY_FILENAMES,
+    PANEL_FEATURES,
+    TV_SYMBOLS,
+    _CSV_SERIES_SPECS,
+    _TV_SERIES_SPECS,
+    _resolve_file,
+)
 from .features import (
     ALL_WAVE_FEATURES,
     BASIC_WAVE,
@@ -121,7 +130,15 @@ _MODEL_FILES: tuple[str, ...] = (
     "backtest.py",
     "forecast.py",
 )
-_PARENT_MODEL_FILES: tuple[str, ...] = ("calibration.py", "nq_context.py", "features.py", "evaluation.py")
+_PARENT_MODEL_FILES: tuple[str, ...] = (
+    "calibration.py",
+    "nq_context.py",
+    "features.py",
+    "evaluation.py",
+    "regime.py",
+    "intraday_proxy.py",
+    "barrier_risk.py",
+)
 
 
 def wave_code_digest() -> str:
@@ -153,8 +170,19 @@ def arm_feature_columns(arm: str) -> tuple[str, ...]:
 def _context_fingerprint(context_dir: Path | str | None) -> str:
     from ..nq_context import _AUX_CSV_SERIES_SPECS
 
-    entries: list[str] = []
+    seen: set[str] = set()
+    filenames: list[str] = []
     for _, fname, *_ in (*_CSV_SERIES_SPECS, *_AUX_CSV_SERIES_SPECS, *_TV_SERIES_SPECS):
+        if fname not in seen:
+            seen.add(fname)
+            filenames.append(fname)
+    for fname in (*TV_SYMBOLS.keys(), *INTRADAY_SUMMARY_FILENAMES, *DEALER_FLOW_FILENAMES):
+        if fname not in seen:
+            seen.add(fname)
+            filenames.append(fname)
+
+    entries: list[str] = []
+    for fname in filenames:
         path = _resolve_file(fname, context_dir=context_dir)
         if path is not None:
             entries.append(f"{fname}:{hashlib.sha256(path.read_bytes()).hexdigest()}")
@@ -526,11 +554,25 @@ def predict_wave_arm(
             if fitted.classifier.barrier_model is not None:
                 bm = fitted.classifier.barrier_model
                 p_breach_arr = bm.predict_proba(nq_x)
-                sc_eff = max(nq_sc if (nq_sc is not None and np.isfinite(nq_sc)) else 0.01 * np.sqrt(fitted.horizon), 0.002)
-                stop_ret = -float(bm.sl_mult) * sc_eff
+                bm_mode = getattr(bm, "target_mode", "triple_barrier")
+                stop_ret_raw = (
+                    float(feature_row.get(f"support_stop_ret_h{fitted.horizon}", np.nan))
+                    if bm_mode == "support_breach"
+                    else float("nan")
+                )
+                if np.isfinite(stop_ret_raw) and stop_ret_raw < 0.0:
+                    stop_ret = stop_ret_raw
+                else:
+                    sc_eff = max(
+                        nq_sc if (nq_sc is not None and np.isfinite(nq_sc)) else 0.01 * np.sqrt(fitted.horizon),
+                        0.002,
+                    )
+                    stop_ret = -float(bm.sl_mult) * sc_eff
+                    bm_mode = "triple_barrier"
                 result["p_downside_breach"] = float(p_breach_arr[0])
                 result["barrier_stop_return"] = float(stop_ret)
                 result["barrier_stop_price"] = float(anchor_close) * (1.0 + stop_ret)
+                result["barrier_target_mode"] = bm_mode
             if fitted.classifier.meta_model is not None and nq_dis is not None:
                 mm = fitted.classifier.meta_model
                 meta_conf, sel_actions, conf_tiers = mm.predict_meta(
@@ -594,6 +636,7 @@ def _predict_batch(
     batch_indices: np.ndarray | None = None,
     x_panel_batch: np.ndarray | None = None,
     nq_scale_batch: np.ndarray | None = None,
+    support_stop_ret_batch: np.ndarray | None = None,
     aci: AdaptiveConformalInterval | None = None,
     full_labels: np.ndarray | None = None,
     avail_ns: np.ndarray | None = None,
@@ -627,6 +670,7 @@ def _predict_batch(
 
     p_breach_batch: np.ndarray | None = None
     stop_ret_batch: np.ndarray | None = None
+    barrier_mode_batch: list[str] | None = None
     meta_conf_batch: np.ndarray | None = None
     sel_actions_batch: list[str] | None = None
     conf_tiers_batch: list[str] | None = None
@@ -644,7 +688,15 @@ def _predict_batch(
                     np.where(np.isfinite(atr_batch), atr_batch, 0.01) * np.sqrt(fitted.horizon),
                     0.002,
                 )
-            stop_ret_batch = -float(bm.sl_mult) * sc_arr
+            fallback_stop_ret = -float(bm.sl_mult) * sc_arr
+            bm_mode = getattr(bm, "target_mode", "triple_barrier")
+            if bm_mode == "support_breach" and support_stop_ret_batch is not None:
+                valid_sup = np.isfinite(support_stop_ret_batch) & (support_stop_ret_batch < 0.0)
+                stop_ret_batch = np.where(valid_sup, support_stop_ret_batch, fallback_stop_ret)
+                barrier_mode_batch = ["support_breach" if bool(v) else "triple_barrier" for v in valid_sup]
+            else:
+                stop_ret_batch = fallback_stop_ret
+                barrier_mode_batch = ["triple_barrier"] * n
         if fitted.classifier.meta_model is not None and nq_dis is not None:
             meta_conf_batch, sel_actions_batch, conf_tiers_batch = fitted.classifier.meta_model.predict_meta(
                 p_up,
@@ -707,6 +759,8 @@ def _predict_batch(
             row["p_downside_breach"] = float(p_breach_batch[k])
             row["barrier_stop_return"] = sr
             row["barrier_stop_price"] = c_val * (1.0 + sr)
+            if barrier_mode_batch is not None:
+                row["barrier_target_mode"] = barrier_mode_batch[k]
         if q_mat is not None:
             for qi, qname in enumerate(("q10", "q50", "q90")):
                 rv = float(q_mat[k, qi])
@@ -812,6 +866,10 @@ def _walk_forward_arm(
     else:
         mkt_close_full = mkt_high_full = mkt_low_full = None
     mkt_seg_full = market["segment"].to_numpy() if (is_nq_arm and "segment" in market.columns) else None
+    sup_col = f"support_stop_ret_h{horizon}"
+    support_stop_ret_full = (
+        features[sup_col].to_numpy(dtype=float) if (is_nq_arm and sup_col in features.columns) else None
+    )
 
     x_panel_full = (
         peer_cache.nq_panel
@@ -885,6 +943,9 @@ def _walk_forward_arm(
                     batch_indices=batch_idx,
                     x_panel_batch=x_panel_full[batch_idx] if x_panel_full is not None else None,
                     nq_scale_batch=nq_scale_full[batch_idx] if nq_scale_full is not None else None,
+                    support_stop_ret_batch=(
+                        support_stop_ret_full[batch_idx] if support_stop_ret_full is not None else None
+                    ),
                     aci=aci_state,
                     full_labels=full_labels,
                     avail_ns=avail_ns,
@@ -1057,34 +1118,56 @@ def _score_arm(
             c_col, h_col, l_col = "index_close", "index_high", "index_low"
         else:
             c_col, h_col, l_col = "close", "high", "low"
-        if "barrier_stop_return" in predictions.columns and predictions["barrier_stop_return"].notna().any():
-            stop_map = pd.Series(
-                -predictions["barrier_stop_return"].to_numpy(dtype=float) / 1.10,
-                index=predictions["date"].to_numpy(),
-            )
-            vol_scale_mkt = mkt_reset["date"].map(stop_map).to_numpy(dtype=float)
-        else:
-            close_s = mkt_reset[c_col].astype(float)
-            high_s = mkt_reset[h_col].astype(float)
-            low_s = mkt_reset[l_col].astype(float)
-            prev_s = close_s.shift(1)
-            tr_s = pd.concat([high_s - low_s, (high_s - prev_s).abs(), (low_s - prev_s).abs()], axis=1).max(axis=1)
-            vol_scale_mkt = (tr_s.rolling(14, min_periods=14).mean() / close_s).to_numpy(dtype=float) * np.sqrt(float(horizon))
         seg_arr = mkt_reset["segment"].to_numpy() if "segment" in mkt_reset.columns else None
         avail_ns_mkt = parse_avail_ns(mkt_reset["available_at"]) if "available_at" in mkt_reset.columns else None
-        tb = compute_triple_barrier_labels(
-            mkt_reset[c_col].to_numpy(dtype=float),
-            mkt_reset[h_col].to_numpy(dtype=float),
-            mkt_reset[l_col].to_numpy(dtype=float),
-            vol_scale_mkt,
-            horizon,
-            pt_mult=1.35,
-            sl_mult=1.10,
-            segments=seg_arr,
-            avail_ns=avail_ns_mkt,
-            fit_idx=len(mkt_reset) - 1,
+        use_support_breach = (
+            "barrier_target_mode" in predictions.columns
+            and bool((predictions["barrier_target_mode"] == "support_breach").any())
         )
-        tb_df = pd.DataFrame({"date": mkt_reset["date"], "downside_breach": tb["downside_breach"]})
+        if use_support_breach:
+            sb = compute_support_breach_labels(
+                mkt_reset[c_col].to_numpy(dtype=float),
+                mkt_reset[l_col].to_numpy(dtype=float),
+                horizon,
+                sl_mult=1.10,
+                segments=seg_arr,
+                avail_ns=avail_ns_mkt,
+                fit_idx=len(mkt_reset) - 1,
+            )
+            tb_df = pd.DataFrame({"date": mkt_reset["date"], "downside_breach": sb["support_breach"]})
+            barrier_mode_label = "support_breach"
+        else:
+            if "barrier_stop_return" in predictions.columns and predictions["barrier_stop_return"].notna().any():
+                stop_map = pd.Series(
+                    -predictions["barrier_stop_return"].to_numpy(dtype=float) / 1.10,
+                    index=predictions["date"].to_numpy(),
+                )
+                vol_scale_mkt = mkt_reset["date"].map(stop_map).to_numpy(dtype=float)
+            else:
+                close_s = mkt_reset[c_col].astype(float)
+                high_s = mkt_reset[h_col].astype(float)
+                low_s = mkt_reset[l_col].astype(float)
+                prev_s = close_s.shift(1)
+                tr_s = pd.concat(
+                    [high_s - low_s, (high_s - prev_s).abs(), (low_s - prev_s).abs()], axis=1
+                ).max(axis=1)
+                vol_scale_mkt = (tr_s.rolling(14, min_periods=14).mean() / close_s).to_numpy(dtype=float) * np.sqrt(
+                    float(horizon)
+                )
+            tb = compute_triple_barrier_labels(
+                mkt_reset[c_col].to_numpy(dtype=float),
+                mkt_reset[h_col].to_numpy(dtype=float),
+                mkt_reset[l_col].to_numpy(dtype=float),
+                vol_scale_mkt,
+                horizon,
+                pt_mult=1.35,
+                sl_mult=1.10,
+                segments=seg_arr,
+                avail_ns=avail_ns_mkt,
+                fit_idx=len(mkt_reset) - 1,
+            )
+            tb_df = pd.DataFrame({"date": mkt_reset["date"], "downside_breach": tb["downside_breach"]})
+            barrier_mode_label = "triple_barrier"
         br_merged = predictions[["date", "p_downside_breach"]].merge(tb_df, on="date", validate="one_to_one")
         br_valid = br_merged[
             br_merged["p_downside_breach"].notna() & br_merged["downside_breach"].notna()
@@ -1097,15 +1180,19 @@ def _score_arm(
             base_brier = float(np.mean((ev_rate - y_b) ** 2))
             auc_b = float(roc_auc_score(y_b > 0.5, p_b)) if np.unique(y_b > 0.5).size == 2 else None
             breach_mask = y_b > 0.5
-            high_risk_thr = float(np.clip(1.15 * ev_rate, 0.20, 0.40))
-            high_risk_recall = float(np.mean(p_b[breach_mask] >= high_risk_thr)) if np.any(breach_mask) else None
+            high_risk_thr = float(np.clip(1.15 * ev_rate, 0.20, 0.45))
+            flagged = p_b >= high_risk_thr
+            high_risk_recall = float(np.mean(flagged[breach_mask])) if np.any(breach_mask) else None
+            high_risk_precision = float(np.mean(breach_mask[flagged])) if np.any(flagged) else None
             summary["downside_barrier"] = {
                 "n": int(len(br_valid)),
+                "target_mode": barrier_mode_label,
                 "event_rate": ev_rate,
                 "brier": brier_b,
                 "baseline_brier": base_brier,
                 "roc_auc": auc_b,
                 "high_risk_recall": high_risk_recall,
+                "high_risk_precision": high_risk_precision,
             }
     return summary, merged
 
@@ -1422,10 +1509,20 @@ def render_backtest_markdown(summary: dict[str, Any], event_stats: dict[str, Any
         if db_stat and db_stat.get("n", 0) > 0:
             auc_txt = f"{db_stat['roc_auc']:.3f}" if db_stat.get("roc_auc") is not None else "—"
             rec_txt = f"{db_stat['high_risk_recall']:.1%}" if db_stat.get("high_risk_recall") is not None else "—"
+            prec_txt = (
+                f"，高危精确率 {db_stat['high_risk_precision']:.1%}"
+                if db_stat.get("high_risk_precision") is not None
+                else ""
+            )
+            mode_zh = (
+                "结构支撑+非对称左尾"
+                if db_stat.get("target_mode") == "support_breach"
+                else "三重障碍"
+            )
             lines.append(
-                f"- **路径防暴跌破位预警（三重障碍）**：近 2 年路径跌破止损轨频率 {db_stat['event_rate']:.1%}，"
+                f"- **路径防暴跌破位预警（{mode_zh}）**：近 2 年路径跌破支撑破位轨频率 {db_stat['event_rate']:.1%}，"
                 f"预警 Brier = **{db_stat['brier']:.4f}**（基准 {db_stat['baseline_brier']:.4f}），"
-                f"区分度 ROC-AUC = `{auc_txt}`，高危预警命中率 {rec_txt}。"
+                f"区分度 ROC-AUC = `{auc_txt}`，高危预警召回率 {rec_txt}{prec_txt}。"
             )
 
         ev = event_stats[h_str]["development"]
