@@ -26,6 +26,7 @@ __all__ = [
     "parse_session_dates_ns",
     "validate_market_timeline",
     "compute_afml_sample_weights",
+    "compute_holding_period_low_returns",
     "compute_segmented_stress_prob",
     "compute_triple_barrier_labels",
     "confidence_tier",
@@ -1672,6 +1673,104 @@ def compute_triple_barrier_labels(
         "stop_return": stop_return,
         "target_return": target_return,
     }
+
+
+def compute_holding_period_low_returns(
+    close: ArrayLike,
+    low: ArrayLike,
+    horizon: int,
+    *,
+    segments: ArrayLike | None = None,
+    avail_ns: np.ndarray | None = None,
+    fit_idx: int | None = None,
+) -> np.ndarray:
+    """Compute strictly causal holding-period minimum low return min_{1<=k<=h} low[t+k] / close[t] - 1.
+
+    Respects continuous ``segments`` and full-path maturity gating up to ``fit_idx``
+    so origins with unmatured paths or segment transitions return ``NaN`` with zero lookahead.
+    """
+    c = np.asarray(close, dtype=np.float64).reshape(-1)
+    l_arr = np.asarray(low, dtype=np.float64).reshape(-1)
+    n = c.size
+    if l_arr.size != n:
+        raise ValueError("close and low must have identical lengths")
+
+    h = int(horizon)
+    if h < 1:
+        raise ValueError("horizon must be >= 1")
+
+    seg_arr: np.ndarray | None = None
+    if segments is not None:
+        seg_arr = np.asarray(segments).reshape(-1)
+        if seg_arr.size != n:
+            raise ValueError("segments must match the length of close")
+
+    avail_arr: np.ndarray | None = None
+    if avail_ns is not None:
+        avail_arr = np.asarray(avail_ns, dtype=np.int64).reshape(-1)
+        if avail_arr.size != n:
+            raise ValueError("avail_ns must match the length of close")
+
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n == 0:
+        return out
+
+    eff_fit_idx = (n - 1) if fit_idx is None else int(fit_idx)
+    max_origin = min(n - 1, eff_fit_idx) - h
+    if max_origin < 0 or eff_fit_idx < 0:
+        return out
+    if avail_arr is not None and (eff_fit_idx >= n or avail_arr[eff_fit_idx] == NAT_NS):
+        return out
+
+    m = max_origin + 1
+    valid_origin = matured_label_mask(n, h, eff_fit_idx, avail_arr)[:m].copy()
+
+    # Gate 1: full path availability t .. t + h <= avail_ns[eff_fit_idx].
+    if avail_arr is not None:
+        cutoff = int(avail_arr[eff_fit_idx])
+        bad_avail = (avail_arr == NAT_NS) | (avail_arr > cutoff)
+        bad_avail_cs = np.empty(n + 1, dtype=np.int64)
+        bad_avail_cs[0] = 0
+        np.cumsum(bad_avail, out=bad_avail_cs[1:])
+        valid_origin &= (bad_avail_cs[h + 1 : m + h + 1] - bad_avail_cs[:m]) == 0
+
+    # Gate 2: finite positive close[t] and low[t + 1 .. t + h].
+    valid_origin &= np.isfinite(c[:m]) & (c[:m] > 0.0)
+    bad_low = ~(np.isfinite(l_arr) & (l_arr > 0.0))
+    bad_low_cs = np.empty(n + 1, dtype=np.int64)
+    bad_low_cs[0] = 0
+    np.cumsum(bad_low, out=bad_low_cs[1:])
+    valid_origin &= (bad_low_cs[h + 1 : m + h + 1] - bad_low_cs[1 : m + 1]) == 0
+
+    # Gate 3: identical contiguous segment across t .. t + h.
+    if seg_arr is not None:
+        if seg_arr.dtype == object:
+            seg_list = seg_arr.tolist()
+            seg_change = np.fromiter(
+                (not _segments_equal(seg_list[i], seg_list[i + 1]) for i in range(n - 1)),
+                dtype=bool,
+                count=n - 1,
+            )
+        else:
+            seg_na = pd.isna(seg_arr)
+            seg_change = (seg_arr[1:] != seg_arr[:-1]) | seg_na[1:] | seg_na[:-1]
+        seg_cs = np.empty(n, dtype=np.int64)
+        seg_cs[0] = 0
+        np.cumsum(seg_change, out=seg_cs[1:])
+        valid_origin &= (seg_cs[h : m + h] - seg_cs[:m]) == 0
+
+    origins = np.flatnonzero(valid_origin)
+    if origins.size == 0:
+        return out
+
+    lo_wins = np.lib.stride_tricks.sliding_window_view(l_arr, h)[1:]
+    chunk_rows = max(1, 262_144 // h)
+    for start in range(0, origins.size, chunk_rows):
+        idx = origins[start : start + chunk_rows]
+        min_low = np.min(lo_wins[idx], axis=1)
+        out[idx] = min_low / c[idx] - 1.0
+
+    return out
 
 
 def confidence_tier(p_up: float, thresholds: tuple[float, float] = (0.04, 0.08)) -> str:

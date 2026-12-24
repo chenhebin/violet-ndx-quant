@@ -595,8 +595,10 @@ class AsymmetricBarrierRiskModel:
     """Strictly causal asymmetric left-tail & support-distance breach risk model.
 
     Drop-in compatible with ``NqBarrierRiskModel`` (exposes ``horizon``,
-    ``sl_mult``, ``pt_mult``, ``prior_breach``, ``elevated_threshold``,
-    ``risk_cols``, ``calibrator``, and ``.predict_proba(x)``).
+    ``sl_mult``, ``pt_mult``, ``prior_breach``, ``moderate_threshold``,
+    ``elevated_threshold``, ``cal_elevated_precision``, ``cal_elevated_recall``,
+    ``cal_alert_rate``, ``risk_cols``, ``calibrator``, ``.predict_proba(x)``,
+    and ``.classify_risk_tier(prob)``).
     """
 
     horizon: int
@@ -618,6 +620,21 @@ class AsymmetricBarrierRiskModel:
     elevated_threshold: float = 0.30
     orthogonalizer: OnlineOrthogonalizer | None = None
     target_mode: str = "triple_barrier"
+    moderate_threshold: float = 0.15
+    cal_elevated_precision: float | None = None
+    cal_elevated_recall: float | None = None
+    cal_alert_rate: float | None = None
+
+    def classify_risk_tier(self, prob: float) -> str:
+        """Classify a downside breach probability into 'low', 'moderate', or 'high'."""
+        p = float(prob)
+        if not math.isfinite(p):
+            return "low"
+        if p >= self.elevated_threshold:
+            return "high"
+        if p >= self.moderate_threshold:
+            return "moderate"
+        return "low"
 
     def _transform_features(self, x_mat: np.ndarray) -> np.ndarray:
         sub = x_mat[:, self.risk_cols]
@@ -964,7 +981,32 @@ def fit_asymmetric_barrier_model(
     # Principled effective-sample-size shrinkage weight between MonotonicShrinkageCalibrator
     # and full-history prior-anchored L2-logistic probabilities.
     cal_blend_weight = eff_n_b / (eff_n_b + 60.0)
-    elevated_thr = float(np.clip(1.15 * prior_breach, 0.20, 0.45))
+    w_cal = float(np.clip(cal_blend_weight, 0.0, 1.0))
+    p_cal_raw = cal_model.predict_proba(p_raw_ca)
+    p_blend_ca = w_cal * p_cal_raw + (1.0 - w_cal) * p_raw_ca
+    p_cal_final = np.clip(
+        np.where(np.isfinite(p_blend_ca), p_blend_ca, prior_breach),
+        1e-6,
+        1.0 - 1e-6,
+    )
+
+    elevated_thr = float(
+        np.clip(max(1.15 * prior_breach, float(np.quantile(p_cal_final, 0.70))), 0.18, 0.48)
+    )
+    moderate_thr = float(
+        np.clip(min(0.75 * elevated_thr, float(np.quantile(p_cal_final, 0.40))), 0.08, elevated_thr - 0.03)
+    )
+
+    flagged_ca = p_cal_final >= elevated_thr
+    n_flag = int(np.sum(flagged_ca))
+    hits = float(np.sum(y_ca_b[flagged_ca] > 0.5)) if n_flag > 0 else 0.0
+    if n_flag >= 5:
+        cal_elevated_precision = float((hits + 2.0 * prior_breach) / (float(n_flag) + 2.0))
+    else:
+        cal_elevated_precision = float(prior_breach)
+    total_pos = float(np.sum(y_ca_b > 0.5))
+    cal_elevated_recall = float((hits + 1.0) / (total_pos + 2.0)) if total_pos > 0.0 else 0.0
+    cal_alert_rate = float(np.mean(flagged_ca))
 
     return AsymmetricBarrierRiskModel(
         horizon=h,
@@ -986,4 +1028,8 @@ def fit_asymmetric_barrier_model(
         elevated_threshold=elevated_thr,
         orthogonalizer=ortho,
         target_mode=target_mode,
+        moderate_threshold=moderate_thr,
+        cal_elevated_precision=cal_elevated_precision,
+        cal_elevated_recall=cal_elevated_recall,
+        cal_alert_rate=cal_alert_rate,
     )

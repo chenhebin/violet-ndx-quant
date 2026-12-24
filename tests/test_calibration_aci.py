@@ -16,6 +16,7 @@ from violet_nas_preview_gen.calibration import (
     CausalJumpRegimeFilter,
     MonotonicShrinkageCalibrator,
     compute_afml_sample_weights,
+    compute_holding_period_low_returns,
     compute_segmented_stress_prob,
     compute_triple_barrier_labels,
     confidence_tier,
@@ -1368,3 +1369,266 @@ class TestSelectiveClassificationDiagnostics:
         assert sel["n"] == scored["n"]
         assert "100%" in sel["buckets"] and "20%" in sel["buckets"]
         assert sel["buckets"]["100%"]["accuracy"] == pytest.approx(scored["accuracy"], abs=1e-12)
+
+
+class TestV3Wave1BIntervalsPathLowAndMetaFilter:
+    def test_holding_period_low_returns_export_causality_and_segment_isolation(self) -> None:
+        assert "compute_holding_period_low_returns" in cal_mod.__all__
+
+        # Exact manual check on deterministic OHLC path (h=3)
+        close = np.array([100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0])
+        low = np.array([99.0, 98.0, 97.0, 99.5, 95.0, 102.0, 101.0, 103.0])
+        res = compute_holding_period_low_returns(close, low, horizon=3)
+        # t=0: min(98, 97, 99.5) / 100 - 1 = -0.03
+        # t=1: min(97, 99.5, 95) / 101 - 1 = 95/101 - 1
+        # t=2: min(99.5, 95, 102) / 102 - 1 = 95/102 - 1
+        # t=3: min(95, 102, 101) / 103 - 1 = 95/103 - 1
+        # t=4: min(102, 101, 103) / 104 - 1 = 101/104 - 1
+        assert res[0] == pytest.approx(97.0 / 100.0 - 1.0, abs=1e-12)
+        assert res[1] == pytest.approx(95.0 / 101.0 - 1.0, abs=1e-12)
+        assert res[2] == pytest.approx(95.0 / 102.0 - 1.0, abs=1e-12)
+        assert res[3] == pytest.approx(95.0 / 103.0 - 1.0, abs=1e-12)
+        assert res[4] == pytest.approx(101.0 / 104.0 - 1.0, abs=1e-12)
+        assert np.all(np.isnan(res[5:]))
+
+        # Segment boundary isolation: change at index 4 masks t=1,2,3 (paths spanning 3->4)
+        segments = np.array(["s0", "s0", "s0", "s0", "s1", "s1", "s1", "s1"])
+        res_seg = compute_holding_period_low_returns(close, low, horizon=3, segments=segments)
+        assert res_seg[0] == pytest.approx(97.0 / 100.0 - 1.0, abs=1e-12)
+        assert np.all(np.isnan(res_seg[1:4]))
+        assert res_seg[4] == pytest.approx(101.0 / 104.0 - 1.0, abs=1e-12)
+        assert np.all(np.isnan(res_seg[5:]))
+
+        # 0-ULP future perturbation invariance beyond t + h and strict fit_idx gating
+        t0, h = 2, 3
+        close_mut = close.copy()
+        low_mut = low.copy()
+        close_mut[t0 + h + 1 :] *= 9.0
+        low_mut[t0 + h + 1 :] *= 0.1
+        res_mut = compute_holding_period_low_returns(close_mut, low_mut, horizon=h)
+        assert np.array_equal(res[: t0 + 1], res_mut[: t0 + 1], equal_nan=True)
+
+        res_fit = compute_holding_period_low_returns(close, low, horizon=h, fit_idx=t0 + h)
+        assert np.array_equal(res[: t0 + 1], res_fit[: t0 + 1], equal_nan=True)
+        assert np.all(np.isnan(res_fit[t0 + 1 :]))
+
+        # Delayed intermediate bar in avail_ns masks any origin whose path covers that bar
+        avail = np.array([10, 20, 999, 40, 50, 60, 70, 80], dtype=np.int64)
+        res_av = compute_holding_period_low_returns(close, low, horizon=h, avail_ns=avail, fit_idx=7)
+        assert np.all(np.isnan(res_av[:3]))
+        assert res_av[3] == pytest.approx(95.0 / 103.0 - 1.0, abs=1e-12)
+        assert res_av[4] == pytest.approx(101.0 / 104.0 - 1.0, abs=1e-12)
+
+    def test_v3_04_and_v3_08_conditional_median_coherence_and_path_low_coverage(self) -> None:
+        from violet_nas_preview_gen.wave.nq_arms import (
+            NqIntervalModel,
+            compute_nq_vol_scale,
+            fit_nq_wave_components,
+        )
+
+        rng = np.random.default_rng(SEED + 304)
+        n_total = 1350
+        horizon = 5
+        fit_end = 800
+
+        # Synthetic OHLC with strong positive secular drift (+0.18%/bar so unconditional q50_norm > 0)
+        # plus predictable latent signal so directional model has real discrimination.
+        vol_daily = np.where((np.arange(n_total) % 180) < 120, 0.010, 0.018)
+        sig = rng.normal(0.0, 1.0, size=n_total)
+        # Forward daily return has secular bull drift + modest signal loading
+        r1 = 0.0018 + 0.0025 * np.roll(sig, 1) + rng.normal(0.0, vol_daily)
+        r1[0] = 0.0
+        close = 10_000.0 * np.exp(np.cumsum(r1))
+        up_wick = np.abs(rng.normal(0.0, vol_daily * 0.55)) + 0.0008
+        dn_wick = np.abs(rng.normal(0.0, vol_daily * 0.65)) + 0.0008
+        high = close * np.exp(up_wick)
+        low = close * np.exp(-dn_wick)
+        segments = np.zeros(n_total, dtype=np.int64)
+
+        y_ret = np.full(n_total, np.nan, dtype=float)
+        y_ret[:-horizon] = close[horizon:] / close[:-horizon] - 1.0
+
+        cols = (
+            "ret_1",
+            "ret_5",
+            "ret_20",
+            "vol_ratio_5_20",
+            "downside_vol_20",
+            "p_stress",
+            "degree_alignment",
+            "gk_vol_20",
+            "atr_frac",
+        )
+        x_mat = np.column_stack(
+            [
+                sig,
+                sig * 0.6 + rng.normal(0.0, 0.4, n_total),
+                rng.normal(0.0, 1.0, n_total),
+                np.clip(1.0 + rng.normal(0.0, 0.2, n_total), 0.6, 1.8),
+                vol_daily,
+                np.where(vol_daily > 0.014, 0.75, 0.15),
+                rng.normal(0.0, 0.5, n_total),
+                vol_daily,
+                vol_daily * 1.1,
+            ]
+        )
+        atr_frac = x_mat[:, 8]
+        gk_vol = x_mat[:, 7]
+        vol_ratio = x_mat[:, 3]
+        eligible = np.arange(n_total) >= 20
+
+        clf, cal, _, iv_model = fit_nq_wave_components(
+            arm="nq_pure_wave",
+            horizon=horizon,
+            columns=cols,
+            x_arm=x_mat[:fit_end],
+            atr_frac=atr_frac[:fit_end],
+            gk_vol_20=gk_vol[:fit_end],
+            vol_ratio_5_20=vol_ratio[:fit_end],
+            vxn_daily_vol_l1=None,
+            y=y_ret[:fit_end],
+            eligible=eligible[:fit_end],
+            training_roll=np.arange(20, 560),
+            calibration=np.arange(575, fit_end - horizon),
+            fit_intervals=True,
+            seed=SEED,
+            market_close=close[:fit_end],
+            market_high=high[:fit_end],
+            market_low=low[:fit_end],
+            market_segments=segments[:fit_end],
+        )
+        assert isinstance(iv_model, NqIntervalModel)
+        # Unconditional median is strictly positive due to bull drift
+        assert iv_model.q50_norm > 0.0
+        assert iv_model.q20_low_norm is not None
+        assert iv_model.cal_scores_path_low is not None and len(iv_model.cal_scores_path_low) >= 20
+
+        # 1. Direction coherence across random p_up in [0.25, 0.75] + exact 0.50 and bearish 0.429
+        p_rand = rng.uniform(0.25, 0.75, size=200)
+        p_test = np.concatenate([[0.429, 0.50], p_rand])
+        scale_fixed = np.full_like(p_test, 0.025)
+        q10_r, q50_r, q90_r = iv_model.predict_interval_returns(scale_fixed, p_up=p_test)
+
+        assert float(q50_r[0]) < 0.0  # bearish p_up=0.429 MUST give negative q50_ret!
+        assert float(q50_r[1]) == 0.0  # neutral p_up=0.50 MUST give exact 0.0!
+        assert np.all(q50_r[p_test < 0.5] < 0.0)
+        assert np.all(q50_r[p_test > 0.5] > 0.0)
+        assert np.all(q10_r <= q50_r)
+        assert np.all(q50_r <= q90_r)
+
+        # Monotonicity holds even with strongly negative conformal pad
+        q10_neg, q50_neg, q90_neg = iv_model.predict_interval_returns(scale_fixed, p_up=p_test, pad_norm=-5.0)
+        assert np.all(q10_neg <= q50_neg)
+        assert np.all(q50_neg <= q90_neg)
+
+        # Legacy fallback when p_up is None uses unconditional q50_norm
+        _, q50_uncond, _ = iv_model.predict_interval_returns(0.025, p_up=None)
+        assert float(q50_uncond) == pytest.approx(iv_model.q50_norm * 0.025, abs=1e-12)
+
+        # 2. Out-of-sample ~80% terminal coverage AND ~80% holding-period path-low coverage
+        oos_idx = np.arange(fit_end + horizon, n_total - horizon)
+        scale_full = compute_nq_vol_scale(atr_frac, gk_vol, vol_ratio, None, horizon, use_implied_vol=False)
+        scale_oos = scale_full[oos_idx]
+        p_raw_oos = clf.predict_proba(x_mat[oos_idx])[:, 1]
+        p_cal_oos = cal.predict_proba(p_raw_oos)
+
+        q10_oos, q50_oos, q90_oos = iv_model.predict_interval_returns(scale_oos, p_up=p_cal_oos)
+        y_oos = y_ret[oos_idx]
+        term_cov = float(np.mean((y_oos >= q10_oos) & (y_oos <= q90_oos)))
+        assert 0.72 <= term_cov <= 0.88, f"Expected ~80% terminal coverage, got {term_cov:.3f}"
+
+        y_low_all = compute_holding_period_low_returns(close, low, horizon, segments=segments)
+        y_low_oos = y_low_all[oos_idx]
+        raw_path_low_oos = iv_model.predict_path_low_return(scale_oos, q10_terminal_return=None, alpha=0.20)
+        path_low_oos = iv_model.predict_path_low_return(scale_oos, q10_terminal_return=q10_oos, alpha=0.20)
+
+        # 100% monotonicity: intraday worst path-low bound <= terminal q10 bound and >= -0.95
+        assert np.all(path_low_oos <= q10_oos + 1e-15)
+        assert np.all(path_low_oos >= -0.95)
+
+        raw_low_cov = float(np.mean(y_low_oos >= raw_path_low_oos))
+        low_cov = float(np.mean(y_low_oos >= path_low_oos))
+        assert 0.72 <= raw_low_cov <= 0.88, f"Expected ~80% raw path-low coverage, got {raw_low_cov:.3f}"
+        assert 0.74 <= low_cov <= 0.92, f"Expected >=74% monotonic path-low coverage, got {low_cov:.3f}"
+
+    def test_v3_05_meta_filter_zero_collapse_on_coin_flip_noise(self) -> None:
+        from violet_nas_preview_gen.wave.nq_arms import NqMetaFilterModel, fit_nq_wave_components
+
+        rng = np.random.default_rng(SEED + 305)
+        n_total = 620
+        horizon = 1
+
+        # Pure 50/50 independent coin-flip noise labels where Stage-2 meta calibrator collapses (slope == 0)
+        y_noise = np.where(rng.random(n_total) < 0.5, 0.01, -0.01)
+        cols = (
+            "ret_1",
+            "ret_5",
+            "vol_ratio_5_20",
+            "downside_vol_20",
+            "p_stress",
+            "degree_alignment",
+            "gk_vol_20",
+            "atr_frac",
+        )
+        x_mat = rng.normal(0.0, 1.0, size=(n_total, len(cols)))
+        x_mat[:, 2] = np.clip(1.0 + 0.2 * x_mat[:, 2], 0.5, 1.8)
+        x_mat[:, 3] = 0.012
+        x_mat[:, 4] = np.clip(0.2 + 0.1 * x_mat[:, 4], 0.0, 1.0)
+        x_mat[:, 6] = 0.012
+        x_mat[:, 7] = 0.012
+        eligible = np.arange(n_total) >= 20
+
+        clf, _, _, _ = fit_nq_wave_components(
+            arm="nq_pure_wave",
+            horizon=horizon,
+            columns=cols,
+            x_arm=x_mat,
+            atr_frac=x_mat[:, 7],
+            gk_vol_20=x_mat[:, 6],
+            vol_ratio_5_20=x_mat[:, 2],
+            vxn_daily_vol_l1=None,
+            y=y_noise,
+            eligible=eligible,
+            training_roll=np.arange(20, 420),
+            calibration=np.arange(430, n_total - horizon),
+            fit_intervals=False,
+            seed=SEED,
+        )
+        mm = clf.meta_model
+        assert isinstance(mm, NqMetaFilterModel)
+        assert mm.q70_conf > mm.q50_conf
+
+        probs_q = np.array([0.462, 0.500, 0.515, 0.538, 0.590])
+        z_std_q = np.zeros_like(probs_q)
+        x_q = np.zeros((len(probs_q), len(cols)), dtype=float)
+        mc, actions, tiers, rank_tiers = mm.predict_meta_with_tiers(probs_q, z_std_q, x_q)
+        mc3, actions3, tiers3 = mm.predict_meta(probs_q, z_std_q, x_q)
+        assert np.array_equal(mc, mc3)
+        assert actions == actions3
+        assert tiers == tiers3
+        # Mild p_up=0.462 signal is NEVER falsely labeled top30
+        assert rank_tiers[0] != "top30"
+        assert rank_tiers[1] == "bottom50" and actions[1] == "abstain"
+        assert rank_tiers[2] == "bottom50" and actions[2] == "abstain"
+
+        # Explicitly construct a worst-case collapsed calibrator (slope == 0.0, q50 == q70 == 0.39803)
+        collapsed_cal = MonotonicShrinkageCalibrator(inputs_are_logits=True)
+        collapsed_cal.fit(np.zeros(40), np.tile([0.0, 1.0], 20), prior_prob=0.39803, effective_n=20.0)
+        assert collapsed_cal.slope == 0.0
+        mm_collapsed = NqMetaFilterModel(
+            calibrator=collapsed_cal,
+            q50_conf=0.39803,
+            q70_conf=0.39803,
+            barrier_hedge_threshold=0.35,
+        )
+        mc_c, act_c, _, rt_c = mm_collapsed.predict_meta_with_tiers(
+            np.array([0.4615, 0.50, 0.55, 0.585]),
+            np.zeros(4),
+            np.zeros((4, 2)),
+            barrier_probs=np.array([0.10, 0.45, 0.10, 0.10]),
+        )
+        assert mc_c[0] == pytest.approx(0.5385, abs=1e-12)
+        assert rt_c[0] == "top50"  # edge=0.0385 >= 0.03, < 0.05 -> NEVER top30!
+        assert act_c[1] == "hedge_downside_risk" and rt_c[1] == "bottom50"
+        assert rt_c[2] == "top50"  # tie at mc == 0.55 does NOT earn top30 (strict >)
+        assert rt_c[3] == "top30" and act_c[3] == "act_long"

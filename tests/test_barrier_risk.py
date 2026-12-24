@@ -312,7 +312,10 @@ def test_probability_bounds_nan_degradation_and_interface_compatibility() -> Non
     assert model.sl_mult == pytest.approx(1.10)
     assert model.pt_mult == pytest.approx(1.35)
     assert 0.0 < model.prior_breach < 1.0
-    assert 0.20 <= model.elevated_threshold <= 0.45
+    assert 0.18 <= model.elevated_threshold <= 0.48
+    assert 0.08 <= model.moderate_threshold <= model.elevated_threshold - 0.03
+    assert model.cal_elevated_precision is not None
+    assert 0.0 < model.cal_elevated_precision < 1.0
 
     # Query with all-NaN rows, partial NaNs, and normal rows
     q_mat = np.vstack([
@@ -514,3 +517,115 @@ def test_review_m4_l5_ortho_nan_masking_and_vol_stop_floor() -> None:
             fit_idx=390,
             y_breach_override=np.zeros(100),
         )
+
+
+@pytest.mark.parametrize("horizon", [1, 5, 21])
+@pytest.mark.parametrize("target_mode", ["triple_barrier", "support_breach"])
+def test_v3_03_causal_barrier_thresholds_precision_and_classify_tier(
+    horizon: int, target_mode: str
+) -> None:
+    """Verify V3-03 causal moderate/elevated thresholds, Laplace precision, tiering, and duck-typing."""
+    from violet_nas_preview_gen.wave.nq_arms import NqBarrierRiskModel, _fit_barrier_risk_model
+
+    market, ctx, macro, jm, intra = _make_synthetic_market(n=620, seed=903 + horizon, regime_shocks=True)
+    feats = build_barrier_risk_features(
+        market, context_df=ctx, macro_breadth_df=macro, jm_df=jm, intraday_df=intra
+    )
+    x_mat = feats.to_numpy(dtype=np.float64)
+    avail_ns = parse_avail_ns(market["available_at"])
+    eligible = np.arange(len(market)) >= 70
+    scale_full = np.full(len(market), 0.012 * np.sqrt(float(horizon)), dtype=np.float64)
+    fit_idx = 520
+
+    model = fit_asymmetric_barrier_model(
+        horizon=horizon,
+        columns=BARRIER_EXTRA_FEATURES,
+        x_matrix=x_mat,
+        market_close=market["index_close"].to_numpy(dtype=np.float64),
+        market_high=market["index_high"].to_numpy(dtype=np.float64),
+        market_low=market["index_low"].to_numpy(dtype=np.float64),
+        eligible=eligible,
+        scale_full=scale_full if target_mode == "triple_barrier" else None,
+        market_segments=market["segment"].to_numpy(),
+        avail_prefix=avail_ns,
+        fit_idx=fit_idx,
+        target_mode=target_mode,
+        use_orthogonalizer=True,
+    )
+    assert isinstance(model, AsymmetricBarrierRiskModel)
+    assert 0.18 <= model.elevated_threshold <= 0.48
+    assert 0.08 <= model.moderate_threshold <= model.elevated_threshold - 0.03
+    assert model.moderate_threshold < model.elevated_threshold
+    assert model.cal_elevated_precision is not None
+    assert np.isfinite(model.cal_elevated_precision)
+    assert 0.0 < model.cal_elevated_precision < 1.0
+    assert model.cal_elevated_recall is not None
+    assert 0.0 <= model.cal_elevated_recall <= 1.0
+    assert model.cal_alert_rate is not None
+    assert 0.0 <= model.cal_alert_rate <= 1.0
+
+    # Boundary classification tests
+    assert model.classify_risk_tier(model.moderate_threshold - 1e-4) == "low"
+    assert model.classify_risk_tier(model.moderate_threshold) == "moderate"
+    assert model.classify_risk_tier(0.5 * (model.moderate_threshold + model.elevated_threshold)) == "moderate"
+    assert model.classify_risk_tier(model.elevated_threshold) == "high"
+    assert model.classify_risk_tier(model.elevated_threshold + 0.05) == "high"
+    assert model.classify_risk_tier(float("nan")) == "low"
+
+    # Strict causality: mutating future prices after fit_idx cannot alter thresholds or precision
+    m_mut = market.copy()
+    m_mut.loc[fit_idx + 1 :, ["index_close", "index_high", "index_low"]] *= 0.2
+    f_mut = build_barrier_risk_features(
+        m_mut, context_df=ctx, macro_breadth_df=macro, jm_df=jm, intraday_df=intra
+    )
+    model_mut = fit_asymmetric_barrier_model(
+        horizon=horizon,
+        columns=BARRIER_EXTRA_FEATURES,
+        x_matrix=f_mut.to_numpy(dtype=np.float64),
+        market_close=m_mut["index_close"].to_numpy(dtype=np.float64),
+        market_high=m_mut["index_high"].to_numpy(dtype=np.float64),
+        market_low=m_mut["index_low"].to_numpy(dtype=np.float64),
+        eligible=eligible,
+        scale_full=scale_full if target_mode == "triple_barrier" else None,
+        market_segments=m_mut["segment"].to_numpy(),
+        avail_prefix=avail_ns,
+        fit_idx=fit_idx,
+        target_mode=target_mode,
+        use_orthogonalizer=True,
+    )
+    assert model_mut is not None
+    assert model.moderate_threshold == model_mut.moderate_threshold
+    assert model.elevated_threshold == model_mut.elevated_threshold
+    assert model.cal_elevated_precision == model_mut.cal_elevated_precision
+    assert model.cal_elevated_recall == model_mut.cal_elevated_recall
+    assert model.cal_alert_rate == model_mut.cal_alert_rate
+
+    # Verify legacy NqBarrierRiskModel exposes the exact same duck-typed interface
+    if horizon == 5 and target_mode == "triple_barrier":
+        legacy_cols = ("p_stress", "gk_vol_20", "vol_ratio_5_20", "downside_vol_20")
+        rng = np.random.default_rng(909)
+        x_leg = rng.normal(0.0, 1.0, size=(len(market), len(legacy_cols)))
+        cal_idx = np.arange(380, 500)
+        legacy = _fit_barrier_risk_model(
+            horizon=5,
+            columns=legacy_cols,
+            x_arm=x_leg,
+            scale_full=scale_full,
+            market_close=market["index_close"].to_numpy(dtype=np.float64),
+            market_high=market["index_high"].to_numpy(dtype=np.float64),
+            market_low=market["index_low"].to_numpy(dtype=np.float64),
+            market_segments=market["segment"].to_numpy(),
+            eligible=eligible,
+            calibration=cal_idx,
+            avail_prefix=avail_ns,
+            fit_idx=fit_idx,
+            hl=1260.0,
+            lam_r=180.0,
+            use_asymmetric=False,
+        )
+        assert isinstance(legacy, NqBarrierRiskModel)
+        assert legacy.moderate_threshold < legacy.elevated_threshold
+        assert legacy.cal_elevated_precision is not None and 0.0 < legacy.cal_elevated_precision < 1.0
+        assert legacy.classify_risk_tier(legacy.elevated_threshold + 0.01) == "high"
+        assert legacy.classify_risk_tier(legacy.moderate_threshold) == "moderate"
+        assert legacy.classify_risk_tier(0.0) == "low"
