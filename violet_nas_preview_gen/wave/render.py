@@ -507,7 +507,7 @@ def _build_svg_panel(
     elems.append(f'<rect x="0" y="0" width="{W}" height="{H}" rx="12" fill="#070d1a" stroke="rgba(148,163,184,0.16)" stroke-width="1"/>')
     elems.append(f'<text x="{PL}" y="27" fill="#f1f5f9" font-size="14.5" font-weight="600">{html.escape(title)}</text>')
 
-    # Shaded forecast zone background
+    # Shaded forecast zone background (header placed cleanly above plot top edge to avoid colliding with time windows)
     split_x = x_of(n_hist - 1)
     elems.append(
         f'<rect x="{split_x:.1f}" y="{PT}" width="{W - PR - split_x:.1f}" height="{plot_h}" fill="#1e293b" opacity="0.55"/>'
@@ -516,7 +516,7 @@ def _build_svg_panel(
         f'<line x1="{split_x:.1f}" y1="{PT}" x2="{split_x:.1f}" y2="{H - PB}" stroke="#475569" stroke-dasharray="4,4" stroke-width="1"/>'
     )
     elems.append(
-        f'<text x="{split_x + 6:.1f}" y="{PT + 14}" fill="#94a3b8" font-size="10.5">未来预测区 →</text>'
+        f'<text x="{W - PR:.1f}" y="{PT - 9}" fill="#94a3b8" font-size="10.5" text-anchor="end">未来预测区 →</text>'
     )
 
     # Horizontal grid & price labels
@@ -698,36 +698,43 @@ def _build_svg_panel(
                     )
             elems.append("</g>")
 
-    # Upcoming Fib / Lucas vertical time window markers (clamped safely inside plot; never collides with badges)
-    last_win_x = -1e9
-    win_row = 0
-    for win in wave_primary.get("upcoming_time_windows", [])[:4]:
+    # Upcoming Fib / Lucas vertical time window markers (strictly chronological left-to-right, zero inversion or overlap)
+    vis_wins = sorted(
+        (w for w in wave_primary.get("upcoming_time_windows", []) if 1 <= w.get("offset_bars", 0) <= future_count),
+        key=lambda w: float(w["offset_bars"]),
+    )[:4]
+    row_right_edges = [-1e9, -1e9, -1e9]
+    for win in vis_wins:
         bar_off = win["offset_bars"]
-        if 1 <= bar_off <= future_count:
-            xw = x_of(n_hist - 1 + bar_off)
-            if xw - last_win_x < 56.0:
-                win_row = (win_row + 1) % 3
-            else:
-                win_row = 0
-            last_win_x = xw
-            yw = PT + 34 + win_row * 14
-            elems.append(
-                f'<line x1="{xw:.1f}" y1="{PT}" x2="{xw:.1f}" y2="{H - PB}" stroke="#fbbf24" stroke-dasharray="2,3" stroke-width="1.1" opacity="0.75"/>'
-            )
-            w_lbl = win.get("plain_tag") or win["tag"]
-            # Keep text inside [split_x + 24, W - PR - 4] so it never spills into right-margin badges
-            if xw > W - PR - 30:
-                tx_anchor = "end"
-                tx_pos = min(xw - 3.0, W - PR - 4.0)
-            elif xw < split_x + 26:
-                tx_anchor = "start"
-                tx_pos = max(xw + 3.0, split_x + 4.0)
-            else:
-                tx_anchor = "middle"
-                tx_pos = xw
-            elems.append(
-                f'<text x="{tx_pos:.1f}" y="{yw}" fill="#fbbf24" font-size="10" text-anchor="{tx_anchor}">{html.escape(w_lbl)}</text>'
-            )
+        xw = x_of(n_hist - 1 + bar_off)
+        elems.append(
+            f'<line x1="{xw:.1f}" y1="{PT}" x2="{xw:.1f}" y2="{H - PB}" stroke="#fbbf24" stroke-dasharray="2,3" stroke-width="1.1" opacity="0.72"/>'
+        )
+        raw_lbl = str(win.get("plain_tag") or win["tag"])
+        dt_short = str(win.get("date") or "")[5:]
+        w_lbl = f"{dt_short} {raw_lbl}" if dt_short else raw_lbl
+        pill_w = max(46.0, len(w_lbl) * 6.4 + 10.0)
+        # Keep centered pill strictly inside [split_x + 2, W - PR - 2] without flipping left/right order
+        cx = max(split_x + pill_w / 2.0 + 2.0, min(W - PR - pill_w / 2.0 - 2.0, xw))
+        left_e = cx - pill_w / 2.0
+        chosen_row = 0
+        for r_idx in range(3):
+            if left_e >= row_right_edges[r_idx] + 4.0:
+                chosen_row = r_idx
+                break
+            chosen_row = r_idx
+        row_right_edges[chosen_row] = max(row_right_edges[chosen_row], cx + pill_w / 2.0)
+        yw = PT + 14.0 + chosen_row * 16.0
+        elems.append(
+            f'<circle cx="{xw:.1f}" cy="{yw - 3.5:.1f}" r="2.2" fill="#fbbf24" opacity="0.95"/>'
+        )
+        elems.append(
+            f'<rect x="{cx - pill_w / 2.0:.1f}" y="{yw - 10.5:.1f}" width="{pill_w:.1f}" height="13.5" '
+            f'rx="3" fill="#070d1a" fill-opacity="0.88" stroke="#fbbf24" stroke-opacity="0.42" stroke-width="0.7"/>'
+        )
+        elems.append(
+            f'<text x="{cx:.1f}" y="{yw - 0.5:.1f}" fill="#fde68a" font-size="9.2" text-anchor="middle">{html.escape(w_lbl)}</text>'
+        )
 
     # 80% Forecast Fan polygon (q10 - q90) + crisp upper/lower borders & calibrated q50 median line
     if len(forecast_fan) >= 2:
@@ -872,17 +879,6 @@ def _build_svg_panel(
         p_coords = [(x_of(n_hist - 1 + pt["offset"]), y_of(pt["price"])) for pt in primary_path if pt.get("price")]
         p_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in p_coords)
         elems.append(f'<polyline points="{p_str}" fill="none" stroke="#22d3ee" stroke-width="2.4" opacity="0.95"/>')
-        # Mark genuine non-collinear intermediate inflection waypoints (e.g. Fib/Lucas turning windows)
-        if len(p_coords) >= 3:
-            x0, y0 = p_coords[0]
-            xe, ye = p_coords[-1]
-            dx_all = max(xe - x0, 1e-6)
-            for xi, yi in p_coords[1:-1]:
-                y_lin = y0 + ((xi - x0) / dx_all) * (ye - y0)
-                if abs(yi - y_lin) >= 3.0:
-                    elems.append(
-                        f'<circle cx="{xi:.1f}" cy="{yi:.1f}" r="3.2" fill="#0f172a" stroke="#22d3ee" stroke-width="1.8"/>'
-                    )
         last_p = primary_path[-1]
         if last_p.get("price"):
             xl, yl = x_of(n_hist - 1 + last_p["offset"]), y_of(last_p["price"])
@@ -960,9 +956,9 @@ def render_html_chart(
 ) -> str:
     """Render self-contained offline dual-panel HTML/SVG interactive Elliott Wave workbench."""
     scale = float(payload["price_scale"])
-    # Prepare last 120 daily bars in rebased roll-free raw NQ1! coordinates (preserving exact bar_index)
+    # Prepare focused recent windows (84 daily / 68 weekly) so bars, channels, and the right forecast zone all breathe cleanly
     d_full = daily_bars.reset_index(drop=True)
-    d_start_idx = max(0, len(d_full) - 120)
+    d_start_idx = max(0, len(d_full) - 84)
     d_tail = d_full.iloc[d_start_idx:].reset_index(drop=True)
     d_list = [
         {
@@ -977,7 +973,7 @@ def render_html_chart(
     ]
 
     w_full = weekly_bars.reset_index(drop=True)
-    w_start_idx = max(0, len(w_full) - 104)
+    w_start_idx = max(0, len(w_full) - 68)
     w_tail = w_full.iloc[w_start_idx:].reset_index(drop=True)
     w_list = [
         {
@@ -1038,14 +1034,25 @@ def render_html_chart(
         {"offset": 1, "q10": h5["q10_price"], "q50": h5["q50_price"], "q90": h5["q90_price"]},
         {"offset": 4.2, "q10": h21["q10_price"], "q50": h21["q50_price"], "q90": h21["q90_price"]},
     ]
-    w_primary_path = [
-        {"offset": pt["offset"] / 5.0, "date": pt["date"], "price": pt["price"]}
-        for pt in h21["projected_path"]["primary"]
-    ]
-    w_alt_path = [
-        {"offset": pt["offset"] / 5.0, "date": pt["date"], "price": pt["price"]}
-        for pt in h21["projected_path"]["alternate"]
-    ]
+    # Weekly panel focuses on the 1-month target rays cleanly (without conflicting intermediate 1w spline kinks)
+    w_primary_raw = h21["projected_path"]["primary"]
+    w_alt_raw = h21["projected_path"]["alternate"]
+    w_primary_path = (
+        [
+            {"offset": w_primary_raw[0]["offset"] / 5.0, "date": w_primary_raw[0]["date"], "price": w_primary_raw[0]["price"]},
+            {"offset": w_primary_raw[-1]["offset"] / 5.0, "date": w_primary_raw[-1]["date"], "price": w_primary_raw[-1]["price"]},
+        ]
+        if len(w_primary_raw) >= 2
+        else []
+    )
+    w_alt_path = (
+        [
+            {"offset": w_alt_raw[0]["offset"] / 5.0, "date": w_alt_raw[0]["date"], "price": w_alt_raw[0]["price"]},
+            {"offset": w_alt_raw[-1]["offset"] / 5.0, "date": w_alt_raw[-1]["date"], "price": w_alt_raw[-1]["price"]},
+        ]
+        if len(w_alt_raw) >= 2
+        else []
+    )
     weekly_horizons = [
         _horizon_tip(h5, 1.0, "1周", include_targets=False),
         _horizon_tip(h21, 4.2, "1月", include_targets=True),
@@ -1084,7 +1091,7 @@ def render_html_chart(
         log_scale=True,
         ext_radar=None,
         forecast_horizons=weekly_horizons,
-        support_stop_price=None,
+        support_stop_price=h21.get("barrier_stop_price"),
         target_prefix="1月",
     )
 
@@ -1097,8 +1104,11 @@ def render_html_chart(
 
         bt_study_id = _Path(str(payload["backtest_report_path"])).parent.name
 
-    def _plain_action_badge(item: dict[str, Any]) -> tuple[str, str]:
+    def _plain_action_badge(item: dict[str, Any], *, is_month: bool = False) -> tuple[str, str]:
         """Return crisp, non-slangy (label, tone) badge for Inspira UI cards."""
+        bt = item.get("backtest")
+        if is_month and isinstance(bt, dict) and bt.get("holdout_verified") is False:
+            return "侧重区间 · 方向参考", "neutral"
         act = item.get("selective_action")
         p_up = float(item.get("p_up") if item.get("p_up") is not None else 0.5)
         edge = abs(p_up - 0.5)
@@ -1184,43 +1194,16 @@ def render_html_chart(
         alt_txt = f"收盘跌破 {q10:,.0f} 下方则转弱防守，未突破边界前不提前预判方向。"
         return main_txt, alt_txt
 
-    def _exec_line(tag: str, role: str, item: dict[str, Any], pb: dict[str, Any], *, is_month: bool = False) -> str:
-        dir_w, tone = _plain_direction_word(item)
-        lo_s, hi_s = f"{item['q10_price']:,.0f}", f"{item['q90_price']:,.0f}"
-        bp = item.get("p_downside_breach")
-        sp = item.get("barrier_stop_price")
-        risk_lbl, _ = _breach_level_zh(bp)
-        stop_part = f"，防守支撑 {sp:,.0f}（破位{_fmt_pct(bp, 0)}·{risk_lbl}）" if (bp is not None and sp is not None) else ""
-        if is_month:
-            desc = f"大框架偏向<b>{html.escape(dir_w)}</b>，预计大范围在 <b>{lo_s}～{hi_s}</b> 运行{stop_part}；月度侧重把握大区间与破位风控。"
-        else:
-            div_hint = "；<span class='tone-warn'>量价与数浪存在分歧，以关键位突破为准</span>" if item.get("quant_wave_divergence") else ""
-            desc = f"倾向<b>{html.escape(dir_w)}</b>，预计在 <b>{lo_s}～{hi_s}</b> 区间波动{stop_part}{div_hint}。"
-        return (
-            f'<div class="summary-item">'
-            f'<div class="summary-head"><span class="dot-tone tone-bg-{tone}"></span>'
-            f'<b>{html.escape(tag)}</b><span class="summary-role">{html.escape(role)}</span></div>'
-            f'<div class="summary-text">{desc}</div>'
-            f"</div>"
-        )
-
-    summary_html = "".join(
-        [
-            _exec_line("未来 1 天", "短线择时防雷", h1, playbooks.get("1", {})),
-            _exec_line("未来 1 周", "核心方向参考", h5, playbooks.get("5", {})),
-            _exec_line("未来 1 个月", "月度区间格局", h21, playbooks.get("21", {}), is_month=True),
-        ]
-    )
-
     def _kpi_card(
         title: str,
-        subtitle: str,
+        role_hint: str,
         item: dict[str, Any],
         *,
         featured: bool = False,
+        is_month: bool = False,
     ) -> str:
         dir_w, tone = _plain_direction_word(item)
-        act_lbl, act_tone = _plain_action_badge(item)
+        act_lbl, act_tone = _plain_action_badge(item, is_month=is_month)
         p_up = float(item.get("p_up") if item.get("p_up") is not None else 0.5)
         p_dn = float(item.get("p_down") if item.get("p_down") is not None else (1.0 - p_up))
         up_pct = max(0.0, min(100.0, p_up * 100.0))
@@ -1252,11 +1235,15 @@ def render_html_chart(
         )
         inv_tag = "远期大浪作废线（非短线止损）" if far_inv else "当前浪型作废边界"
         div_short = _concise_divergence(item)
-        div_html = (
-            f'<div class="div-callout"><span>⚡ 量价与数浪分歧：</span>{html.escape(div_short)}</div>'
-            if div_short
-            else ""
-        )
+        if div_short:
+            note_html = f'<div class="div-callout"><span>⚡ 量价与数浪分歧：</span>{html.escape(div_short)}</div>'
+        elif is_month:
+            note_html = '<div class="role-callout">月度侧重把握大区间边界与破位风控，方向仅作大框架参考。</div>'
+        elif featured:
+            note_html = '<div class="role-callout">主力参考周期：方向与波段节奏结合，重点盯上下边界切换。</div>'
+        else:
+            note_html = '<div class="role-callout">短线择时周期：用于防隔夜急跌与微调入场节奏。</div>'
+
         feat_cls = " spotlight-card border-beam-card" if featured else " spotlight-card"
         feat_pill = '<span class="feat-tag">主力周期</span>' if featured else ""
         beam_dom = '<div class="border-beam" aria-hidden="true"></div>' if featured else ""
@@ -1266,7 +1253,7 @@ def render_html_chart(
             f'{beam_dom}'
             f'<div class="card-top">'
             f'<div><div class="card-kicker">{html.escape(title)} {feat_pill}</div>'
-            f'<div class="card-date">{html.escape(subtitle)} · 截至 {html.escape(item["target_date"])}</div></div>'
+            f'<div class="card-date">{html.escape(role_hint)} · 截至 {html.escape(item["target_date"])}</div></div>'
             f'<span class="action-pill tone-pill-{act_tone}">{html.escape(act_lbl)}</span>'
             f'</div>'
             f'<div class="card-verdict tone-{tone}">{html.escape(dir_w)}</div>'
@@ -1286,7 +1273,7 @@ def render_html_chart(
             f'<div class="metric-sub">{html.escape(stop_sub)}</div>'
             f'</div>'
             f'</div>'
-            f'{div_html}'
+            f'{note_html}'
             f'<div class="card-foot">'
             f'<span>波浪结构失效位 <b class="mono">{_fmt_price(inv_val)}</b></span>'
             f'<span class="foot-hint">{html.escape(inv_tag)}</span>'
@@ -1296,9 +1283,9 @@ def render_html_chart(
 
     cards_html = "".join(
         [
-            _kpi_card("未来 1 天", "短线择时", h1),
-            _kpi_card("未来 1 周", "5 个交易日", h5, featured=True),
-            _kpi_card("未来 1 个月", "21 个交易日", h21),
+            _kpi_card("未来 1 天", "短线择时防雷", h1),
+            _kpi_card("未来 1 周", "核心方向参考", h5, featured=True),
+            _kpi_card("未来 1 个月", "月度区间格局", h21, is_month=True),
         ]
     )
 
@@ -1620,77 +1607,6 @@ def render_html_chart(
     background: rgba(244, 63, 94, 0.12);
     color: #fecdd3;
   }}
-  /* Inspira BorderBeam Hero Executive Summary */
-  .hero-summary {{
-    position: relative;
-    overflow: hidden;
-    border-radius: 16px;
-    padding: 1px;
-    margin-bottom: 16px;
-    background: rgba(148, 163, 184, 0.14);
-  }}
-  .hero-summary::before {{
-    content: "";
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    width: 160%;
-    aspect-ratio: 1 / 1;
-    background: conic-gradient(from 0deg, transparent 0deg, transparent 275deg, rgba(56, 189, 248, 0.85) 315deg, rgba(129, 140, 248, 0.75) 345deg, transparent 360deg);
-    animation: borderBeamSpin 9s linear infinite;
-    z-index: 0;
-  }}
-  .hero-inner {{
-    position: relative;
-    z-index: 1;
-    background: linear-gradient(180deg, rgba(12, 20, 38, 0.96), rgba(7, 13, 26, 0.96));
-    border-radius: 15px;
-    padding: 15px 18px;
-    backdrop-filter: blur(16px);
-  }}
-  .hero-kicker {{
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 10px;
-    font-size: 12px;
-    color: var(--muted);
-  }}
-  .hero-kicker b {{
-    color: #e0f2fe;
-    font-size: 13px;
-    letter-spacing: 0.02em;
-  }}
-  .summary-grid {{
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 12px;
-  }}
-  .summary-item {{
-    background: rgba(15, 23, 42, 0.56);
-    border: 1px solid rgba(148, 163, 184, 0.11);
-    border-radius: 11px;
-    padding: 10px 12px;
-  }}
-  .summary-head {{
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 12.5px;
-    margin-bottom: 5px;
-    color: #f8fafc;
-  }}
-  .summary-role {{
-    color: var(--dim);
-    font-size: 11.5px;
-    margin-left: auto;
-  }}
-  .summary-text {{
-    font-size: 12.5px;
-    line-height: 1.55;
-    color: #cbd5e1;
-  }}
-  .summary-text b {{ color: #f8fafc; }}
   /* Inspira Bento Grid + CardSpotlight */
   .bento-grid {{
     display: grid;
@@ -1846,6 +1762,15 @@ def render_html_chart(
     padding: 7px 10px;
   }}
   .div-callout span {{ font-weight: 600; }}
+  .role-callout {{
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--muted);
+    background: rgba(15, 23, 42, 0.45);
+    border: 1px solid rgba(148, 163, 184, 0.10);
+    border-radius: 9px;
+    padding: 7px 10px;
+  }}
   .card-foot {{
     margin-top: auto;
     padding-top: 9px;
@@ -2064,7 +1989,7 @@ def render_html_chart(
     backdrop-filter: blur(12px);
   }}
   @media (max-width: 920px) {{
-    .summary-grid, .bento-grid {{ grid-template-columns: 1fr; }}
+    .bento-grid {{ grid-template-columns: 1fr; }}
   }}
 </style>
 </head>
@@ -2083,16 +2008,6 @@ def render_html_chart(
 
   {radar_banner}
   {(f'<div class="alert-strip"><b>离线降级模式：</b>{html.escape(payload["context_warning"])}</div>' if payload.get("context_warning") else "")}
-
-  <section class="hero-summary" aria-label="今日核心提要">
-    <div class="hero-inner">
-      <div class="hero-kicker">
-        <b>今日核心提要</b>
-        <span>短线看择时防雷 · 1 周看核心方向 · 1 月看大区间</span>
-      </div>
-      <div class="summary-grid">{summary_html}</div>
-    </div>
-  </section>
 
   <section class="bento-grid" aria-label="多周期预判卡片">{cards_html}</section>
 

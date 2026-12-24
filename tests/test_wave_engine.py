@@ -391,7 +391,7 @@ def test_backtest_purge_cache_tamper_and_end_to_end_forecast_chart(tmp_path):
 
     html_text = Path(res["chart_path"]).read_text(encoding="utf-8")
     assert "<svg" in html_text and "daily-svg" in html_text and "weekly-svg" in html_text
-    assert "今日核心提要" in html_text and "关键节点与应对方案" in html_text and "预计波动范围" in html_text
+    assert "关键节点与应对方案" in html_text and "预计波动范围" in html_text and "今日核心提要" not in html_text
     visible_html = html_text.split('<details class="audit-drawer"', 1)[0]
     assert "八成" not in visible_html
     # Embedded DOM audit trail for future programmatic back-tracking
