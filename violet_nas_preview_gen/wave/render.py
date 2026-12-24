@@ -549,28 +549,29 @@ def _build_svg_panel(
     date_to_x = {b["date"]: idx for idx, b in enumerate(bars)}
     bar_idx_to_x = {int(b["bar_index"]): idx for idx, b in enumerate(bars) if b.get("bar_index") is not None}
 
-    # Exact progressive parallel channel polygon (zero slope distortion, starts at true stage anchor pivot)
+    # Exact progressive parallel channel polygon (zero slope distortion, extended seamlessly for intuitive visual framing)
     ch = wave_primary.get("channel")
     if ch and ch.get("now_base_raw") and ch.get("now_target_raw"):
         pivs = wave_primary.get("pivots", [])
         stage = str(ch.get("stage") or "")
         stage_anchor_idx = 1 if stage == "1-3||2" else (2 if stage == "2-4||3" else 0)
+        anchor_piv_indices = (
+            (1, 2, 3) if stage == "1-3||2" else ((2, 3, 4) if stage == "2-4||3" else (0, 1, 2))
+        )
 
-        x_start: int | None = None
+        x_anchor: int | None = None
         if ch.get("start_bar_index") is not None and int(ch["start_bar_index"]) in bar_idx_to_x:
-            # Verify serialized start_bar_index isn't older than stage's true anchor pivot (for legacy payloads)
             cand_x = bar_idx_to_x[int(ch["start_bar_index"])]
             if len(pivs) > stage_anchor_idx:
                 anc_x = _resolve_pivot_x(pivs[stage_anchor_idx], bars, date_to_x, bar_idx_to_x)
-                x_start = max(cand_x, anc_x) if anc_x is not None else cand_x
+                x_anchor = max(cand_x, anc_x) if anc_x is not None else cand_x
             else:
-                x_start = cand_x
+                x_anchor = cand_x
         elif len(pivs) > stage_anchor_idx:
-            x_start = _resolve_pivot_x(pivs[stage_anchor_idx], bars, date_to_x, bar_idx_to_x)
-        if x_start is None:
-            # If true stage anchor is before the visible window left edge, clamp cleanly to x=0
+            x_anchor = _resolve_pivot_x(pivs[stage_anchor_idx], bars, date_to_x, bar_idx_to_x)
+        if x_anchor is None:
             if len(pivs) > stage_anchor_idx and pivs[stage_anchor_idx].get("date", "") < (bars[0]["date"] if bars else ""):
-                x_start = 0
+                x_anchor = 0
             else:
                 first_vis = next(
                     (
@@ -580,7 +581,14 @@ def _build_svg_panel(
                     ),
                     0,
                 )
-                x_start = first_vis
+                x_anchor = first_vis
+
+        # Extend leftward smoothly across the whole wave (past Pivot 0) so the channel reads as a long continuous guide
+        p0_x = _resolve_pivot_x(pivs[0], bars, date_to_x, bar_idx_to_x) if pivs else None
+        if p0_x is None and pivs and pivs[0].get("date", "") < (bars[0]["date"] if bars else ""):
+            p0_x = 0
+        left_target = min(p0_x - 24, x_anchor - 34) if p0_x is not None else (x_anchor - 34)
+        x_start = max(0, left_target)
 
         x_now = n_hist - 1
         x_end_idx = min(x_now + future_count, total_x - 1)
@@ -593,24 +601,38 @@ def _build_svg_panel(
                 f"{x_of(x_end_idx):.1f},{y_of(b_end):.1f} "
                 f"{x_of(x_start):.1f},{y_of(b_start):.1f}"
             )
+            span_x = max(1.0, float(x_end_idx - x_start))
+            anchor_stop_pct = max(8.0, min(55.0, 100.0 * float(max(0, x_anchor - x_start)) / span_x))
+            grad_id = f"{panel_id}-ch-grad"
+            elems.append(
+                f'<defs><linearGradient id="{grad_id}" x1="0%" y1="0%" x2="100%" y2="0%">'
+                f'<stop offset="0%" stop-color="#38bdf8" stop-opacity="0.03"/>'
+                f'<stop offset="{anchor_stop_pct:.1f}%" stop-color="#38bdf8" stop-opacity="0.12"/>'
+                f'<stop offset="100%" stop-color="#38bdf8" stop-opacity="0.13"/>'
+                f'</linearGradient></defs>'
+            )
             elems.append(f'<g clip-path="url(#{panel_id}-clip)">')
-            elems.append(f'<polygon points="{pts_poly}" fill="#38bdf8" opacity="0.11"/>')
+            elems.append(f'<polygon points="{pts_poly}" fill="url(#{grad_id})"/>')
             elems.append(
                 f'<line x1="{x_of(x_start):.1f}" y1="{y_of(t_start):.1f}" x2="{x_of(x_end_idx):.1f}" y2="{y_of(t_end):.1f}" '
-                f'stroke="#38bdf8" stroke-width="1.35" stroke-dasharray="5,3" opacity="0.88"/>'
+                f'stroke="#38bdf8" stroke-width="1.4" stroke-dasharray="5,3" opacity="0.88"/>'
             )
             elems.append(
                 f'<line x1="{x_of(x_start):.1f}" y1="{y_of(b_start):.1f}" x2="{x_of(x_end_idx):.1f}" y2="{y_of(b_end):.1f}" '
-                f'stroke="#38bdf8" stroke-width="1.35" stroke-dasharray="5,3" opacity="0.88"/>'
+                f'stroke="#38bdf8" stroke-width="1.4" stroke-dasharray="5,3" opacity="0.88"/>'
             )
-            # Subtle channel tag placed cleanly away from candles & pivot labels with dark backdrop pill
-            anchor_frac = 0.25 if int(ch.get("direction") or 0) < 0 else 0.72
-            tag_x_idx = float(x_start) + anchor_frac * (float(x_now) - float(x_start))
-            tag_rails = _eval_channel_rails_exact(ch, tag_x_idx, tag_x_idx, float(x_now), log_scale=log_scale)
-            if tag_rails is not None and stage:
-                mb, mt, _, _ = tag_rails
-                y_top_rail = min(y_of(mb), y_of(mt))
-                y_bot_rail = max(y_of(mb), y_of(mt))
+            # Subtle blue anchor rings on the exact channel-defining pivots so the user sees what defines the slope
+            for a_idx in anchor_piv_indices:
+                if 0 <= a_idx < len(pivs) and pivs[a_idx].get("raw_price") is not None:
+                    ax_i = _resolve_pivot_x(pivs[a_idx], bars, date_to_x, bar_idx_to_x)
+                    if ax_i is not None:
+                        elems.append(
+                            f'<circle cx="{x_of(ax_i):.1f}" cy="{y_of(pivs[a_idx]["raw_price"]):.1f}" '
+                            f'r="6.2" fill="none" stroke="#38bdf8" stroke-width="1.2" opacity="0.85"/>'
+                        )
+
+            # Place channel tag along a visible unobstructed rail segment maximally clear of pivot labels
+            if stage:
                 stage_disp = stage.replace("||", "∥")
                 brkd = float(ch.get("channel_breakdown") or 0.0)
                 thro = float(ch.get("throw_over") or 0.0)
@@ -622,22 +644,59 @@ def _build_svg_panel(
                     ch_state = ""
                 tag_txt = stage_disp + "通道" + ch_state
                 pill_tag_w = max(62.0, len(tag_txt) * 8.6 + 12.0)
-                lbl_x = max(PL + pill_tag_w / 2 + 6.0, min(split_x - pill_tag_w / 2 - 6.0, x_of(tag_x_idx)))
-                if brkd > 0.15 and int(ch.get("direction") or 0) < 0:
-                    # Place cleanly below lower rail (clear of candles above the broken channel)
-                    lbl_y = max(PT + 20.0, min(H - PB - 10.0, y_bot_rail + 15.0))
-                else:
-                    # Place cleanly above upper rail when unobstructed, else below lower rail
-                    cand_y = y_top_rail - 10.0
-                    lbl_y = cand_y if cand_y >= PT + 22.0 else min(H - PB - 10.0, y_bot_rail + 15.0)
-                elems.append(
-                    f'<rect x="{lbl_x - pill_tag_w / 2:.1f}" y="{lbl_y - 11:.1f}" width="{pill_tag_w:.1f}" height="15" '
-                    f'rx="3" fill="#0f172a" fill-opacity="0.82" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="0.7"/>'
-                )
-                elems.append(
-                    f'<text x="{lbl_x:.1f}" y="{lbl_y:.1f}" fill="#7dd3fc" font-size="9.8" '
-                    f'text-anchor="middle">{html.escape(tag_txt)}</text>'
-                )
+
+                piv_screen_pts: list[tuple[float, float]] = []
+                for pv in pivs:
+                    if pv.get("raw_price") is None:
+                        continue
+                    px_i = _resolve_pivot_x(pv, bars, date_to_x, bar_idx_to_x)
+                    if px_i is not None:
+                        piv_screen_pts.append((x_of(px_i), y_of(pv["raw_price"])))
+
+                best_tag: tuple[float, float, float] | None = None  # (score, lbl_x, lbl_y)
+                half_w = pill_tag_w / 2.0 + 4.0
+                for frac in (0.16, 0.24, 0.32, 0.40, 0.48, 0.56, 0.64, 0.72, 0.80, 0.88):
+                    tx_idx = float(x_start) + frac * (float(x_now) - float(x_start))
+                    tr = _eval_channel_rails_exact(ch, tx_idx, tx_idx, float(x_now), log_scale=log_scale)
+                    if tr is None:
+                        continue
+                    mb, mt, _, _ = tr
+                    y_top_rail = min(y_of(mb), y_of(mt))
+                    y_bot_rail = max(y_of(mb), y_of(mt))
+                    lx = max(PL + pill_tag_w / 2 + 8.0, min(split_x - pill_tag_w / 2 - 8.0, x_of(tx_idx)))
+                    cands: list[float] = []
+                    if PT + 26.0 <= y_top_rail - 10.0 <= H - PB - 14.0:
+                        cands.append(y_top_rail - 10.0)
+                    if PT + 26.0 <= y_bot_rail + 15.0 <= H - PB - 12.0:
+                        cands.append(y_bot_rail + 15.0)
+                    for ly in cands:
+                        min_d = min(
+                            (math.hypot(lx - px_s, ly - py_s) for px_s, py_s in piv_screen_pts),
+                            default=200.0,
+                        )
+                        # Count candlestick & wick overlaps with the label pill bounding box [lx-half_w, lx+half_w] x [ly-13, ly+5]
+                        candle_hits = 0
+                        for ci, cb in enumerate(bars):
+                            cx = x_of(ci)
+                            if abs(cx - lx) <= half_w:
+                                cy_top = y_of(cb["high"])
+                                cy_bot = y_of(cb["low"])
+                                if not (ly + 6.0 < cy_top or ly - 14.0 > cy_bot):
+                                    candle_hits += 1
+                        score = min(min_d, 100.0) - 45.0 * candle_hits + 10.0 * frac
+                        if best_tag is None or score > best_tag[0]:
+                            best_tag = (score, lx, ly)
+
+                if best_tag is not None:
+                    _, lbl_x, lbl_y = best_tag
+                    elems.append(
+                        f'<rect x="{lbl_x - pill_tag_w / 2:.1f}" y="{lbl_y - 11:.1f}" width="{pill_tag_w:.1f}" height="15" '
+                        f'rx="3" fill="#0f172a" fill-opacity="0.86" stroke="#38bdf8" stroke-opacity="0.50" stroke-width="0.75"/>'
+                    )
+                    elems.append(
+                        f'<text x="{lbl_x:.1f}" y="{lbl_y:.1f}" fill="#7dd3fc" font-size="9.8" '
+                        f'text-anchor="middle">{html.escape(tag_txt)}</text>'
+                    )
             elems.append("</g>")
 
     # Upcoming Fib / Lucas vertical time window markers (clamped safely inside plot; never collides with badges)
@@ -1239,8 +1298,14 @@ def render_html_chart(
         tip.innerHTML = '<b>' + dtHdr + '</b><br>开: ' + fmtP(b.open) + ' · 高: ' + fmtP(b.high) +
           '<br>低: ' + fmtP(b.low) + ' · 收: ' + fmtP(b.close);
         tip.style.display = 'block';
-        tip.style.left = Math.min(window.innerWidth - 260, e.clientX + 14) + 'px';
-        tip.style.top = Math.max(10, e.clientY - 20) + 'px';
+        const tw = tip.offsetWidth || 240;
+        const th = tip.offsetHeight || 90;
+        let lx = e.clientX + 14;
+        if (lx + tw > window.innerWidth - 12) lx = Math.max(10, e.clientX - tw - 14);
+        let ty = e.clientY - 20;
+        if (ty + th > window.innerHeight - 10) ty = Math.max(10, window.innerHeight - th - 10);
+        tip.style.left = lx + 'px';
+        tip.style.top = Math.max(10, ty) + 'px';
       }} else if (rawIdx >= series.length - 0.5 && fItems.length) {{
         const relOff = rawIdx - (series.length - 1);
         let best = fItems[0], bestDist = Math.abs(relOff - fItems[0].offset);
@@ -1264,8 +1329,14 @@ def render_html_chart(
         }}
         tip.innerHTML = htmlTip;
         tip.style.display = 'block';
-        tip.style.left = Math.min(window.innerWidth - 300, e.clientX + 14) + 'px';
-        tip.style.top = Math.max(10, e.clientY - 20) + 'px';
+        const tw = tip.offsetWidth || 290;
+        const th = tip.offsetHeight || 135;
+        let lx = e.clientX + 14;
+        if (lx + tw > window.innerWidth - 12) lx = Math.max(10, e.clientX - tw - 14);
+        let ty = e.clientY - 20;
+        if (ty + th > window.innerHeight - 10) ty = Math.max(10, window.innerHeight - th - 10);
+        tip.style.left = lx + 'px';
+        tip.style.top = Math.max(10, ty) + 'px';
       }} else {{
         xh.setAttribute('visibility', 'hidden');
         tip.style.display = 'none';

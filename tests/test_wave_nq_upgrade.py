@@ -2059,15 +2059,16 @@ def test_chart_channel_zero_slope_distortion_weekly_live_pivot_and_label_layout(
         x1, y1, x2, y2 = map(float, line_tuple)
         return y1 + ((x_q - x1) / (x2 - x1)) * (y2 - y1)
 
+    p0_x, _p0_y = map(float, piv_circles[0])
     p1_x, p1_y = map(float, piv_circles[1])
     p2_x, p2_y = map(float, piv_circles[2])
     p3_x, p3_y = map(float, piv_circles[3])
-    # Channel MUST start at Pivot 1 (NOT Pivot 0!)
-    assert abs(float(ch_lines[0][0]) - p1_x) < 0.2
-    # Target rail (ch_lines[0]) passes through Pivot 1 AND Pivot 3 within 0.5 px; Base rail (ch_lines[1]) passes through Pivot 2!
+    # Channel extends smoothly left past Pivot 0/1 for visual intuition while keeping exact anchor rings & <0.5px pivot alignment!
+    assert float(ch_lines[0][0]) < p0_x
     assert abs(_y_on_line(ch_lines[0], p1_x) - p1_y) < 0.5
     assert abs(_y_on_line(ch_lines[0], p3_x) - p3_y) < 0.5
     assert abs(_y_on_line(ch_lines[1], p2_x) - p2_y) < 0.5
+    assert 'r="6.2" fill="none" stroke="#38bdf8"' in svg_d
     assert "支撑轨 26,500" in svg_d and "1周主看 27,100" in svg_d and "1周备选 29,500" in svg_d
 
     # 2) Log-scale weekly 2-4||3 channel + live in-progress week pivot 5* (whose date is start_date, not end_date!)
@@ -2137,10 +2138,11 @@ def test_chart_channel_zero_slope_distortion_weekly_live_pivot_and_label_layout(
     piv_w = re.findall(r'<circle cx="([\d.-]+)" cy="([\d.-]+)" r="3\.5" fill="#facc15"', svg_w)
     assert len(piv_w) == 6  # Live weekly pivot 5* MUST be rendered!
     assert ">5*<" in svg_w
+    wp0_x, _wp0_y = map(float, piv_w[0])
     wp2_x, wp2_y = map(float, piv_w[2])
     wp3_x, wp3_y = map(float, piv_w[3])
     wp4_x, wp4_y = map(float, piv_w[4])
-    assert abs(float(ch_w[0][0]) - wp2_x) < 0.2  # Starts at Pivot 2 (NOT Pivot 0!)
+    assert float(ch_w[0][0]) < wp0_x  # Extended cleanly left past Pivot 0/2 while preserving exact log rails!
     assert abs(_y_on_line(ch_w[0], wp3_x) - wp3_y) < 0.5  # Target rail hits Pivot 3 on log scale!
     assert abs(_y_on_line(ch_w[1], wp2_x) - wp2_y) < 0.5  # Base rail hits Pivot 2 on log scale!
     assert abs(_y_on_line(ch_w[1], wp4_x) - wp4_y) < 0.5  # Base rail hits Pivot 4 on log scale!
