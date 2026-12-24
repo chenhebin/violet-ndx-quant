@@ -15,7 +15,7 @@ import pandas as pd
 
 from violet_nas_preview_gen.calibration import matured_label_mask, parse_avail_ns, validate_market_timeline
 from violet_nas_preview_gen.features import matured_labels
-from violet_nas_preview_gen.market import check_market_staleness, exchange_today, update_market
+from violet_nas_preview_gen.market import check_market_staleness, exchange_today, pre_forecast_sync
 from violet_nas_preview_gen.project import Project, digest, now, write_json
 from violet_nas_preview_gen.providers import (
     ContextDataProvider,
@@ -698,7 +698,7 @@ def forecast_wave(
     as_of: str = "latest",
     *,
     market_override: pd.DataFrame | None = None,
-    sync_first: bool = False,
+    sync_first: bool | None = None,
     offline_context: bool = False,
     run_backtest: bool = True,
     training_sessions: int = TRAINING_SESSIONS,
@@ -710,16 +710,23 @@ def forecast_wave(
     context_provider: ContextDataProvider | None = None,
     provider_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Generate 1-day, 1-week (5d), and 1-month (21d) Elliott Wave forecasts, report, and HTML/SVG chart."""
-    sync_info: dict[str, Any] | None = None
-    if sync_first and market_override is None:
-        sync_info = update_market(
-            project,
-            sync_context=not offline_context,
-            provider=provider,
-            context_provider=context_provider,
-            provider_dir=provider_dir,
-        )
+    """Generate 1-day, 1-week (5d), and 1-month (21d) Elliott Wave forecasts, report, and HTML/SVG chart.
+
+    Executes ``pre_forecast_sync`` as a Stage-0 prerequisite by default (``sync_first=None``)
+    so live ``as_of='latest'`` runs and under-covered historical ``as_of`` dates always
+    synchronize market and external context data before forecasting. Pass ``sync_first=False``
+    (CLI ``--no-sync``) to disable automatic network synchronization explicitly.
+    """
+    sync_info = pre_forecast_sync(
+        project,
+        as_of=as_of,
+        enabled=sync_first,
+        offline_context=offline_context,
+        market_override=market_override,
+        provider=provider,
+        context_provider=context_provider,
+        provider_dir=provider_dir,
+    )
 
     if market_override is not None:
         full_market = market_override.reset_index(drop=True)

@@ -109,6 +109,12 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
         f"纳指 100（NQ1!）波浪策略与变盘验收清单 | {eff} 收盘 {close} | 防雷：{_radar_badge(radar['stage'])}",
         "=" * 78,
     ]
+    sync_note = (payload.get("sync_info") or {}).get("status_note_zh")
+    if sync_note:
+        lines += [
+            f"🔄 {sync_note}",
+            "-" * 78,
+        ]
     if payload.get("context_warning"):
         lines += [
             f"⚠️  [离线降级告警] {payload['context_warning']}",
@@ -185,6 +191,9 @@ def render_markdown(payload: dict[str, Any]) -> str:
         f"- **基准收盘**：`{close}` ｜ **防见顶陷阱雷达**：**{_radar_badge(radar['stage'])}**（{radar['stage_zh']}）",
         "- **判断铁律**：不赌单边预测。到了变盘时间——**符合正常特征 → 按剧本 A**；**没达标/破线 → 剧本 A 不成立，立刻切剧本 B**；**夹在中间两边都没碰 → 继续观望不动**。",
     ]
+    sync_note = (payload.get("sync_info") or {}).get("status_note_zh")
+    if sync_note:
+        lines.append(f"- **前置数据同步**：{sync_note}")
     if payload.get("volume_warning"):
         lines.append(f"- **成交量小注**：{payload['volume_warning']}")
 
@@ -752,6 +761,7 @@ def render_html_chart(
     <h1>纳指 100 期货（NQ1!）波浪策略与变盘图</h1>
     <div class="meta">数据截止：{eff} · 最新收盘：{close_txt}（已去掉换合约假跳空）</div>
   </div>
+  {(f'<div class="card" style="border-left:4px solid #38bdf8;margin-bottom:14px;color:#bae6fd;font-size:13px"><b>🔄 前置数据同步：</b>{html.escape((payload.get("sync_info") or {}).get("status_note_zh") or "")}</div>' if (payload.get("sync_info") or {}).get("status_note_zh") else "")}
   {(f'<div class="card" style="border-left:4px solid #f59e0b;margin-bottom:14px;color:#fde68a"><b>⚠️ 离线降级告警：</b>{html.escape(payload["context_warning"])}</div>' if payload.get("context_warning") else "")}
   <div class="grid">{cards_html}</div>
   {checklist_block}

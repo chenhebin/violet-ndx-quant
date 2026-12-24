@@ -13,7 +13,16 @@ import joblib
 import pandas as pd
 
 from .features import build_features_for_config, resolve_project_context_dir
-from .market import check_market_staleness, download_contracts, prepare_market, sync, update_market, validate_bars
+from .market import (
+    check_market_staleness,
+    download_contracts,
+    exchange_today,
+    pre_forecast_sync,
+    prepare_market,
+    sync,
+    update_market,
+    validate_bars,
+)
 from .models import ModelConfig
 from .engine import default_start, scheduled_forecast
 from .project import Project, ROOT, code_digest, digest, now, write_json
@@ -55,25 +64,34 @@ def predict_or_train(
     study=None,
     training_only=False,
     *,
-    sync_first=False,
+    sync_first=None,
     offline_context=False,
     provider=None,
     provider_dir=None,
 ):
-    if sync_first:
-        update_market(
-            project,
-            sync_context=not offline_context,
-            provider=provider,
-            provider_dir=provider_dir,
-        )
+    sync_info = pre_forecast_sync(
+        project,
+        as_of=as_of,
+        enabled=sync_first,
+        offline_context=offline_context,
+        frozen_study=(study is not None),
+        provider=provider,
+        provider_dir=provider_dir,
+    )
     with project.lock("forecast"):
-        return _predict_or_train(project, as_of, study, training_only, offline_context=offline_context)
+        return _predict_or_train(
+            project,
+            as_of,
+            study,
+            training_only,
+            offline_context=offline_context,
+            sync_info=sync_info,
+        )
 
 
-def _predict_or_train(project, as_of, study=None, training_only=False, *, offline_context=False):
+def _predict_or_train(project, as_of, study=None, training_only=False, *, offline_context=False, sync_info=None):
     handle = open_study(project, study, require_selection=True) if study is not None else None
-    today = datetime.now(ZoneInfo("America/Chicago")).date().isoformat()
+    today = exchange_today()
     requested = today if as_of == "latest" else as_of
     datetime.strptime(requested, "%Y-%m-%d")
     if requested > today:
@@ -146,7 +164,7 @@ def _predict_or_train(project, as_of, study=None, training_only=False, *, offlin
             results.append(result)
     payload = {"id": run_id, "created_at": now(), "requested_as_of": as_of, "effective_date": effective,
                "data_available_at": market.available_at.iloc[-1], "data_vintage": "retrospective_provider_snapshot",
-               "context_mode": context_mode, "context_warning": context_warning,
+               "context_mode": context_mode, "context_warning": context_warning, "sync_info": sync_info,
                "models": models, "forecasts": results, "market_sha256": digest(path), "code_sha256": code_digest(),
                "selection_sha256": handle.selection_sha256 if handle else None,
                "validation_status": "unvalidated_configuration" if handle is None else "frozen_study_configuration"}
@@ -155,6 +173,9 @@ def _predict_or_train(project, as_of, study=None, training_only=False, *, offlin
     write_json(directory / "prediction.json", payload)
     lines = ["# 纳指期货走势概率", "", f"有效数据截止交易日 {effective}。", "",
              "概率以非零收益为条件，价格区间使用剔除换月价差的连续分析口径。", ""]
+    sync_note = (sync_info or {}).get("status_note_zh")
+    if sync_note:
+        lines += [f"> 🔄 **{sync_note}**", ""]
     if context_warning:
         lines += [f"> ⚠️ **{context_warning}**", ""]
     if payload["validation_status"] == "research_only_no_independent_forward_validation":
@@ -223,16 +244,32 @@ def parser():
     for name in ("backtest", "holdout", "report"):
         entry = sub.add_parser(name)
         entry.add_argument("--study", type=Path, required=True)
+    def _add_pre_sync_flags(target) -> None:
+        sync_grp = target.add_mutually_exclusive_group()
+        sync_grp.add_argument(
+            "--sync",
+            dest="sync",
+            action="store_true",
+            default=None,
+            help="Run pre-forecast data sync before execution (enabled automatically by default on live forecasts)",
+        )
+        sync_grp.add_argument(
+            "--no-sync",
+            dest="sync",
+            action="store_false",
+            help="Skip automatic pre-forecast data sync and run strictly on existing local snapshots",
+        )
+
     for name in ("train", "predict"):
         entry = sub.add_parser(name)
         entry.add_argument("--as-of", default="latest")
         entry.add_argument("--study", type=Path)
-        entry.add_argument("--sync", action="store_true", help="Sync latest market and context data before running")
+        _add_pre_sync_flags(entry)
         entry.add_argument("--offline-context", action="store_true", help="Degrade explicitly to pure-NQ mode without external context")
         _add_provider_flags(entry)
     wf = sub.add_parser("wave-forecast", help="Run 1-day, 1-week (5d), and 1-month (21d) Elliott Wave forecast and HTML chart")
     wf.add_argument("--as-of", default="latest", help="Analysis cutoff date YYYY-MM-DD or latest")
-    wf.add_argument("--sync", action="store_true", help="Sync latest TradingView NQ1! and external context data before forecasting")
+    _add_pre_sync_flags(wf)
     wf.add_argument("--offline-context", action="store_true", help="Degrade explicitly to pure-NQ wave mode without external context")
     wf.add_argument("--skip-backtest", action="store_true", help="Skip 27-year historical accuracy verification")
     wf.add_argument("--keep-forecasts", type=int, default=60, help="Number of recent wave-forecasts folders to retain (0 disables pruning)")
@@ -241,6 +278,7 @@ def parser():
     wf.add_argument("--json", dest="as_json", action="store_true", help="Print JSON payload instead of Chinese summary")
     wb = sub.add_parser("wave-backtest", help="Run 27-year strictly causal walk-forward accuracy test for 1d, 1w, and 1m")
     wb.add_argument("--as-of", default="latest", help="Cutoff date YYYY-MM-DD or latest")
+    wb.add_argument("--sync", action="store_true", help="Sync latest market and context data before running backtest")
     wb.add_argument("--force", action="store_true", help="Recompute instead of reusing sealed cache")
     wb.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON summary")
     return command
@@ -251,7 +289,7 @@ def main():
     project = Project(args.root)
     try:
         if args.command == "sync":
-            end = args.end or datetime.now(ZoneInfo("America/Chicago")).date().isoformat()
+            end = args.end or exchange_today()
             result = sync(
                 project,
                 args.start,
@@ -347,6 +385,8 @@ def main():
             from .market import exchange_today
             from .wave.backtest import backtest_wave, render_backtest_markdown
 
+            if args.sync:
+                pre_forecast_sync(project, as_of=args.as_of, enabled=True)
             market_path = load_market(project)
             market_df = pd.read_parquet(market_path).reset_index(drop=True)
             cutoff = exchange_today() if args.as_of == "latest" else args.as_of

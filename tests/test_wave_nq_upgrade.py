@@ -828,6 +828,7 @@ def test_forecast_wave_freshness_gate_and_offline_context_degradation(tmp_path, 
         forecast_wave(
             proj,
             as_of="latest",
+            sync_first=False,
             run_backtest=False,
             training_sessions=60,
             calibration_sessions=25,
@@ -840,6 +841,7 @@ def test_forecast_wave_freshness_gate_and_offline_context_degradation(tmp_path, 
     out = forecast_wave(
         proj,
         as_of="latest",
+        sync_first=False,
         offline_context=True,
         run_backtest=False,
         training_sessions=60,
@@ -1151,6 +1153,7 @@ def test_forecast_wave_rejects_stale_local_market_and_cli_default_uses_nq_calibr
         wf_mod.forecast_wave(
             proj,
             as_of="latest",
+            sync_first=False,
             offline_context=True,
             run_backtest=False,
             training_sessions=60,

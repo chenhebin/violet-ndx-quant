@@ -31,9 +31,102 @@ from .tradingview import fetch, session_calendar
 CANONICAL_NQ_STORAGE_SLOT = "CME_MINI:NQ1!"
 
 
-def exchange_today():
+def _coerce_utc(moment: datetime | None = None) -> datetime:
+    if moment is None:
+        return datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def exchange_today(now_utc: datetime | None = None):
     """Return current CME exchange calendar date (America/Chicago) in ISO format."""
-    return datetime.now(ZoneInfo("America/Chicago")).date().isoformat()
+    return _coerce_utc(now_utc).astimezone(ZoneInfo("America/Chicago")).date().isoformat()
+
+
+def resolve_exchange_session_status(
+    project=None,
+    *,
+    calendar: SessionCalendarPort | None = None,
+    now_utc: datetime | None = None,
+) -> dict:
+    """Resolve completed vs in-progress CME daily sessions across UTC, Chicago, and Beijing clocks."""
+    current = _coerce_utc(now_utc)
+    metadata = None
+    if project is not None:
+        proj = project if isinstance(project, Project) else Project(project)
+        try:
+            source = proj.latest_snapshot()
+            sym_path = source.parent / "symbol.json"
+            if sym_path.is_file():
+                metadata = json.loads(sym_path.read_text(encoding="utf-8"))
+        except Exception:
+            metadata = None
+    cal_port = calendar or resolve_session_calendar(metadata)
+    sessions = cal_port.sessions(current.date() - timedelta(days=14), current.date() + timedelta(days=7))
+
+    chicago_tz = ZoneInfo("America/Chicago")
+    beijing_tz = ZoneInfo("Asia/Shanghai")
+    completed_pairs = sorted(
+        ((str(day), close_dt) for _open_ts, (day, close_dt) in sessions.items() if close_dt <= current),
+        key=lambda item: item[0],
+    )
+    cur_ts = int(current.timestamp())
+    active_pairs = sorted(
+        (
+            (str(day), open_ts, close_dt)
+            for open_ts, (day, close_dt) in sessions.items()
+            if open_ts <= cur_ts < int(close_dt.timestamp())
+        ),
+        key=lambda item: item[0],
+    )
+    upcoming_pairs = sorted(
+        (
+            (str(day), open_ts, close_dt)
+            for open_ts, (day, close_dt) in sessions.items()
+            if int(close_dt.timestamp()) > cur_ts
+        ),
+        key=lambda item: item[0],
+    )
+
+    latest_completed_session = completed_pairs[-1][0] if completed_pairs else None
+    latest_completed_close = completed_pairs[-1][1] if completed_pairs else None
+    in_progress_session = active_pairs[0][0] if active_pairs else None
+    in_progress_close = active_pairs[0][2] if active_pairs else None
+    next_session = upcoming_pairs[0][0] if upcoming_pairs else None
+    next_close = upcoming_pairs[0][2] if upcoming_pairs else None
+
+    return {
+        "now_utc": current.isoformat(),
+        "exchange_date": current.astimezone(chicago_tz).date().isoformat(),
+        "beijing_date": current.astimezone(beijing_tz).date().isoformat(),
+        "beijing_now": current.astimezone(beijing_tz).strftime("%Y-%m-%d %H:%M"),
+        "latest_completed_session": latest_completed_session,
+        "latest_completed_close_utc": latest_completed_close.isoformat() if latest_completed_close else None,
+        "latest_completed_close_beijing": (
+            latest_completed_close.astimezone(beijing_tz).strftime("%Y-%m-%d %H:%M")
+            if latest_completed_close
+            else None
+        ),
+        "in_progress_session": in_progress_session,
+        "in_progress_close_utc": in_progress_close.isoformat() if in_progress_close else None,
+        "in_progress_close_chicago": (
+            in_progress_close.astimezone(chicago_tz).strftime("%Y-%m-%d %H:%M CT")
+            if in_progress_close
+            else None
+        ),
+        "in_progress_close_beijing": (
+            in_progress_close.astimezone(beijing_tz).strftime("%Y-%m-%d %H:%M")
+            if in_progress_close
+            else None
+        ),
+        "next_closing_session": next_session,
+        "next_closing_beijing": (
+            next_close.astimezone(beijing_tz).strftime("%Y-%m-%d %H:%M")
+            if next_close
+            else None
+        ),
+    }
 
 
 def check_market_staleness(
@@ -42,14 +135,14 @@ def check_market_staleness(
     *,
     allow_missing_snapshot: bool = False,
     calendar: SessionCalendarPort | None = None,
+    now_utc: datetime | None = None,
 ) -> None:
     """Reject stale local NQ1! bars on live ``as_of='latest'`` runs against the CME session calendar.
 
-    TradingView's anonymous public CME futures feed omits ``delay`` (``delay=None``)
-    and publishes daily EOD bars up to ~24 hours after the 16:00 CT close. When
-    ``delay`` is ``None``, we allow a 24-hour EOD publication window (and a 1-session
-    provider lag if a live sync completed within the last 2 hours) while strictly
-    blocking un-synced multi-day stale snapshots.
+    When ``delay`` is omitted (``None``), allows only the 1-hour CME Globex daily
+    maintenance/settlement window (16:00–17:00 CT) plus a 1-session upstream feed
+    lag ONLY if a live sync actually ran within the last 2 hours. Any un-synced
+    local snapshot missing an already-closed CME trading day is rejected immediately.
     """
     try:
         source = project.latest_snapshot()
@@ -61,11 +154,11 @@ def check_market_staleness(
     if not sym_path.is_file():
         return
     metadata = json.loads(sym_path.read_text(encoding="utf-8"))
-    current = datetime.now(timezone.utc)
+    current = _coerce_utc(now_utc)
     cal_port = calendar or resolve_session_calendar(metadata)
     sessions = cal_port.sessions(current.date() - timedelta(days=14), current.date() + timedelta(days=1))
     raw_delay = metadata.get("delay")
-    eod_grace = timedelta(hours=24) if raw_delay is None else timedelta(seconds=max(0, int(raw_delay)))
+    eod_grace = timedelta(hours=1) if raw_delay is None else timedelta(seconds=max(0, int(raw_delay)))
     completed = sorted(str(day) for day, close in sessions.values() if close + eod_grace <= current)
     if not completed:
         return
@@ -73,7 +166,7 @@ def check_market_staleness(
     if str(effective_date) >= expected:
         return
 
-    # If the user just synced within the last 2 hours and provider EOD batch is 1 session behind, allow 1-session lag
+    # If a live sync genuinely ran within the last 2 hours and upstream EOD publication lags by 1 session, tolerate 1 session
     man_path = source.parent / "manifest.json"
     if len(completed) >= 2 and str(effective_date) >= completed[-2] and man_path.is_file():
         try:
@@ -82,14 +175,14 @@ def check_market_staleness(
                 retrieved_dt = datetime.fromisoformat(str(retrieved_raw))
                 if retrieved_dt.tzinfo is None:
                     retrieved_dt = retrieved_dt.replace(tzinfo=timezone.utc)
-                if current - retrieved_dt <= timedelta(hours=2):
+                if timedelta(0) <= (current - retrieved_dt) <= timedelta(hours=2):
                     return
         except Exception:
             pass
 
     raise ValueError(
         f"Market data are stale: last stored session {effective_date}, expected {expected}. "
-        f"Run './scripts/sync_nq.sh' (or pass '--sync')."
+        f"Run './scripts/sync_nq.sh' (or omit '--no-sync' so pre_forecast_sync runs automatically)."
     )
 
 
@@ -792,4 +885,198 @@ def update_market(
             keep=retain_market_snapshots,
             protect_snapshot_ids={source["id"]},
         ),
+    }
+
+
+def _local_market_last_date(project: Project) -> str | None:
+    """Return last trading date in local continuous market data, or ``None`` if unavailable."""
+    try:
+        from . import cli as cli_mod
+
+        market_path = cli_mod.load_market(project)
+        dates = pd.read_parquet(market_path, columns=["date"])
+        if not dates.empty:
+            return str(dates["date"].iloc[-1])
+    except Exception:
+        pass
+    try:
+        snap = project.latest_snapshot()
+        man_path = snap.parent / "manifest.json"
+        if man_path.is_file():
+            last_dt = json.loads(man_path.read_text(encoding="utf-8")).get("last_date")
+            if last_dt:
+                return str(last_dt)
+    except Exception:
+        pass
+    return None
+
+
+def _format_pre_sync_note_zh(
+    *,
+    previous_last_date: str | None,
+    synced_last_date: str,
+    rows_added: int,
+    offline_context: bool,
+    session_status: dict,
+) -> str:
+    scope_zh = "纳指主连与到期合约（离线纯量价模式）" if offline_context else "纳指主连、跨期合约及 15 源期权/宏观快照"
+    latest_completed = session_status.get("latest_completed_session")
+    if previous_last_date is None:
+        delta_zh = f"首次初始化同步至 `{synced_last_date}`"
+    elif synced_last_date > previous_last_date:
+        extra = f"，新增 {rows_added} 根完结日线" if rows_added > 0 else ""
+        delta_zh = f"已从 `{previous_last_date}` 更新至最新完结美股交易日 `{synced_last_date}`{extra}"
+    elif latest_completed and latest_completed > synced_last_date:
+        delta_zh = (
+            f"已实时联网核验，上游数据源尚未发布刚收盘场次 `{latest_completed}`，"
+            f"当前最新可用完结日线仍为 `{synced_last_date}`"
+        )
+    else:
+        delta_zh = f"已实时联网核验，当前最新完结美股交易日即为 `{synced_last_date}`"
+
+    in_prog = session_status.get("in_progress_session")
+    in_prog_bj = session_status.get("in_progress_close_beijing")
+    next_sess = session_status.get("next_closing_session")
+    next_bj = session_status.get("next_closing_beijing")
+    bj_date = session_status.get("beijing_date")
+
+    tail_zh = ""
+    if in_prog and in_prog > synced_last_date:
+        close_hint = f"（预计北京时间 {in_prog_bj} 收盘完结）" if in_prog_bj else ""
+        tail_zh = f"；美股 `{in_prog}` 场次当前仍在盘中交易未收盘{close_hint}，未走完的半根 K 线严格不入库"
+    elif bj_date and bj_date > synced_last_date and next_sess and next_bj:
+        tail_zh = f"；下一美股完结日线 `{next_sess}` 将于北京时间 {next_bj} 收盘后产出"
+    return f"前置同步已完成（{scope_zh}）：{delta_zh}{tail_zh}。"
+
+
+def pre_forecast_sync(
+    project=None,
+    *,
+    as_of: str = "latest",
+    enabled: bool | None = None,
+    offline_context: bool = False,
+    market_override: pd.DataFrame | None = None,
+    frozen_study: bool = False,
+    provider: str | ProviderBundle | MarketDataProvider | None = None,
+    context_provider: ContextDataProvider | None = None,
+    provider_dir: Path | str | None = None,
+    on_progress=None,
+    now_utc: datetime | None = None,
+) -> dict:
+    """Mandatory Stage-0 pre-forecast data synchronization workflow (`前置数据同步 fn`).
+
+    Executed before every prediction entrypoint (``forecast_wave`` and ``predict_or_train``):
+    - On live runs (``as_of='latest'``) without ``market_override`` or a frozen ``study``,
+      automatically performs an incremental market + dated-contract + external-context sync
+      unless explicitly disabled via ``enabled=False`` (CLI ``--no-sync``).
+    - On historical ``as_of='YYYY-MM-DD'`` runs, automatically syncs if local data are missing
+      or end earlier than ``as_of`` (gap-fill), while avoiding redundant network round-trips
+      when local storage already covers ``as_of`` (unless ``enabled=True`` forces a sync).
+    - Immediately verifies post-sync CME session freshness and returns structured provenance
+      plus human-readable US/Beijing session completeness status.
+    """
+    if project is None:
+        project = Project()
+    elif not isinstance(project, Project):
+        project = Project(project)
+
+    today = exchange_today(now_utc)
+    requested = today if as_of == "latest" else str(as_of)
+    date.fromisoformat(requested)
+    if market_override is None and requested > today:
+        raise ValueError("Requested analysis date has not occurred")
+
+    if market_override is not None:
+        return {
+            "executed": False,
+            "reason": "market_override",
+            "requested_as_of": as_of,
+            "status_note_zh": None,
+        }
+
+    previous_last_date = _local_market_last_date(project)
+    previous_rows = None
+    if previous_last_date is not None:
+        try:
+            from . import cli as cli_mod
+
+            previous_rows = len(pd.read_parquet(cli_mod.load_market(project), columns=["date"]))
+        except Exception:
+            previous_rows = None
+
+    if enabled is True:
+        should_sync = True
+        reason = "explicit_sync"
+    elif enabled is False:
+        should_sync = False
+        reason = "disabled_by_caller"
+    elif frozen_study:
+        should_sync = False
+        reason = "frozen_study"
+    elif as_of == "latest":
+        should_sync = True
+        reason = "pre_forecast_auto_latest"
+    elif previous_last_date is None or str(previous_last_date) < requested:
+        should_sync = True
+        reason = "pre_forecast_gap_fill"
+    else:
+        should_sync = False
+        reason = "historical_already_covered"
+
+    if not should_sync:
+        session_status = resolve_exchange_session_status(project, now_utc=now_utc)
+        return {
+            "executed": False,
+            "reason": reason,
+            "requested_as_of": as_of,
+            "previous_last_date": previous_last_date,
+            "synced_last_date": previous_last_date,
+            "advanced": False,
+            "session_status": session_status,
+            "status_note_zh": None,
+        }
+
+    sync_end = today if as_of == "latest" else max(today, requested)
+    update_result = update_market(
+        project,
+        end=sync_end,
+        sync_context=not offline_context,
+        provider=provider,
+        context_provider=context_provider,
+        provider_dir=provider_dir,
+        on_progress=on_progress,
+    )
+    synced_last_date = str(update_result["last_date"])
+    rows_added = (
+        max(0, int(update_result["rows"]) - int(previous_rows))
+        if previous_rows is not None
+        else int(update_result["rows"])
+    )
+    session_status = resolve_exchange_session_status(project, now_utc=now_utc)
+    if as_of == "latest":
+        check_market_staleness(
+            project,
+            synced_last_date,
+            allow_missing_snapshot=False,
+            now_utc=now_utc,
+        )
+
+    status_note_zh = _format_pre_sync_note_zh(
+        previous_last_date=previous_last_date,
+        synced_last_date=synced_last_date,
+        rows_added=rows_added,
+        offline_context=offline_context,
+        session_status=session_status,
+    )
+    return {
+        **update_result,
+        "executed": True,
+        "reason": reason,
+        "requested_as_of": as_of,
+        "previous_last_date": previous_last_date,
+        "synced_last_date": synced_last_date,
+        "rows_added": rows_added,
+        "advanced": previous_last_date != synced_last_date,
+        "session_status": session_status,
+        "status_note_zh": status_note_zh,
     }

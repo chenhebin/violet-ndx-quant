@@ -4,11 +4,11 @@
 
 ## 日常实盘一键使用指南（推荐）
 
-美股每日收盘后，在项目根目录执行下面这一行命令即可完成 **「增量同步最新行情 + 15 源跨市场期权/利率/信用/股指快照 -> 因果模型预测 -> 自动打开交互波浪图」** 全流程：
+所有预测入口（`wave-forecast` / `predict`）现已内置 **Stage-0 前置数据同步流程（`pre_forecast_sync`）**：每次发起实盘预测前都会**自动联网增量同步**最新已完结的美股交易日线、到期季月合约及 15 源跨市场快照，并校验 CME 交易所完结场次（无需再手动记忆 `--sync`；兼容保留 `--sync`，完全离线复查可显式加 `--no-sync`）。
 
 ```bash
-# 每日收盘后主力命令（自动同步数据 + 生成 1天/1周/1月 中文报告 + 打开交互波浪图）
-./scripts/wave_forecast.sh --sync --open
+# 每日主力命令（默认自动执行前置数据同步 + 生成 1天/1周/1月 中文报告 + 打开交互波浪图）
+./scripts/wave_forecast.sh --open
 ```
 
 固定最新报告与图表快捷路径（每次运行自动更新 `latest` 软链接，无需翻找随机目录 ID）：
@@ -19,23 +19,26 @@
 常用快捷参数与备用入口：
 
 ```bash
-# 同一天内再次查看（不重拉网络数据，命中封存回测缓存，约 4.5 秒直接出结果）
-./scripts/wave_forecast.sh --open
+# 同一天刚跑完、只想跳过联网复用本地快照与回测缓存秒开（约 4.5 秒直接出结果）
+./scripts/wave_forecast.sh --no-sync --open
 
-# 新交易日只想秒级出最新波浪图与预测（跳过约 2 分钟的 27 年历史成绩单重刷）
-./scripts/wave_forecast.sh --sync --skip-backtest --open
+# 新交易日自动前置同步后秒级出最新波浪图与预测（跳过约 2 分钟的 27 年历史成绩单重刷）
+./scripts/wave_forecast.sh --skip-backtest --open
 
-# 断网或某个外部免费数据源临时维护超过 10 天时，显式降级为纯纳指量价+波浪模式
+# 某个外部免费宏观网源临时维护超过 10 天时，只前置同步纳指主连并显式降级为纯纳指量价+波浪模式
 ./scripts/wave_forecast.sh --offline-context --open
 
-# 仅单独同步纳指主连、跨年到期合约及 15 源外部上下文快照（自动增量合并并清理超过 20 份的旧快照）
+# 完全断网环境（跳过前置联网同步 + 关闭外部上下文，纯本地运行）
+./scripts/wave_forecast.sh --no-sync --offline-context --open
+
+# 仅单独同步纳指主连、跨年到期合约及 15 源外部上下文快照
 ./scripts/sync_nq.sh
 
-# 核心量化引擎（ForecastEngine 1d/5d 默认已升级为 nq_enhanced / nq_calibrated）实盘预测
-.venv/bin/violet-nas predict --as-of latest --sync
+# 核心量化引擎（ForecastEngine 1d/5d，同样默认自动执行前置同步）实盘预测
+.venv/bin/violet-nas predict --as-of latest
 
-# 切换外部数据源（端口-适配器 / 依赖注入 IoC）：直接从任意本地 CSV/Parquet 文件夹导入并预测
-./scripts/wave_forecast.sh --sync --provider local --provider-dir /path/to/vendor_csv_folder --open
+# 切换外部数据源（端口-适配器 / 依赖注入 IoC）：前置同步自动从本地 CSV/Parquet 文件夹转换入库并预测
+./scripts/wave_forecast.sh --provider local --provider-dir /path/to/vendor_csv_folder --open
 ```
 
 ### 数据源分层与依赖注入（Ports & Adapters / IoC）扩展说明
@@ -47,7 +50,7 @@
 4. **注册表控制反转（`providers/registry.py`）**：通过 `DEFAULT_PROVIDER_REGISTRY.register("my_vendor", factory)` 注册新数据源后，业务入库与下游量化/波浪模型代码**零修改**即可通过 `--provider my_vendor` 或 `update_market(project, provider=...)` 运行。
 
 > **防呆与跨年保障**：
-> - **未同步拦截**：不带 `--sync` 运行时，系统会同时对照 CME 交易所日历校验本地 `NQ1!` 是否落后于最近已完结交易日，并校验 8 大核心外部源新鲜度，绝不拿过期旧数据静默出报告。
+> - **强制前置同步 + 未同步硬拦截**：`forecast_wave` 与 `predict_or_train` 默认先执行 `pre_forecast_sync` 同步至最新已完结 CME 场次，并在简报中标注中美时差与盘中未收盘场次的预计北京时间完结时刻；即便显式传 `--no-sync` 跳过同步，1 小时收盘结算门禁也会立即拦截落后于最新完结交易日的旧快照。
 > - **盘中防污染**：盘中运行同步只会吸纳 `complete == True`（已收盘完结）的日线，绝不会把未走完的半根 K 线写入历史快照。
 > - **跨年自动换合约**：`NQ`、`ES`、`YM`、`RTY` 均按 `最新行情年份 + 2` 动态生成 `H/M/U/Z` 季度合约并剔除换月假跳空，2027、2030 年及以后无需手工改年份。
 > - **历史快照自动防膨胀**：系统默认保留最近 20 份外部宏观快照、最近 90 份主行情/连续链快照（自动保护所有被历史实验与前向账本引用的快照）、最近 60 份每日波浪预测以及最近 20 份波浪回测成绩单，长年运行无需手动清盘。
