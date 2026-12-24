@@ -1328,3 +1328,157 @@ def test_wave_forecast_and_study_pruning_preserves_latest_and_referenced(tmp_pat
     assert (ws_root / "study_03").is_dir()
     assert (ws_root / "study_00").is_dir()
     assert set(pruned_st) == {"study_01", "study_02"}
+
+
+def test_review_fixes_checklist_chronology_meta_edge_guardrail_and_barrier_honesty() -> None:
+    """Verify C1 chronological date ordering, B2 absolute edge guardrails for stars, and B3 barrier honesty label."""
+    from violet_nas_preview_gen.calibration import MonotonicShrinkageCalibrator
+    from violet_nas_preview_gen.wave.forecast import _build_strategy_playbooks
+    from violet_nas_preview_gen.wave.nq_arms import NqMetaFilterModel
+    from violet_nas_preview_gen.wave.render import (
+        _conviction_detail_zh,
+        _selective_action_zh,
+        render_html_chart,
+        render_markdown,
+        render_terminal_summary,
+    )
+    from violet_nas_preview_gen.wave.swings import run_swings
+
+    # B2: NqMetaFilterModel must abstain when |p - 0.5| < 0.03 even if meta_conf >= q50_conf
+    cal = MonotonicShrinkageCalibrator(inputs_are_logits=True)
+    cal.prior_prob = 0.60
+    cal.intercept = 0.4
+    cal.slope = 0.3
+    cal.logit_center = 0.0
+    cal.logit_scale = 0.5
+    mm = NqMetaFilterModel(calibrator=cal, q50_conf=0.50, q70_conf=0.55)
+    _, actions, _ = mm.predict_meta(
+        np.array([0.519, 0.542, 0.575, 0.425]),
+        np.array([0.0, 0.0, 0.0, 0.0]),
+        np.zeros((4, 2)),
+    )
+    assert actions == ["abstain", "act_long", "act_long", "act_short"]
+
+    # B2 rendering: p_up=0.519 never shows ★★★; p_up=0.542 with top30 caps at ★★☆; p_up=0.562 with top30 gets ★★★
+    assert "建议观望" in _selective_action_zh("act_long", meta_rank_tier="top30", p_up=0.519)
+    assert _selective_action_zh("act_long", meta_rank_tier="top30", p_up=0.542) == "★★☆ 精选试多（轻仓偏多）"
+    assert _selective_action_zh("act_long", meta_rank_tier="top30", p_up=0.562) == "★★★ 强信号出手（偏多）"
+    assert "方向边际不足" in (_conviction_detail_zh({"p_up": 0.519, "meta_rank_tier": "top30", "selective_action": "abstain"}) or "")
+
+    # C1 + B3: Turning point window later than target_date sorts chronologically, and barrier_verified=False notes weak discrimination
+    def _mk_h(h: int, target_date: str, p_up: float, action: str, barrier_ver: bool) -> dict:
+        return {
+            "horizon": h,
+            "label": f"未来 {h} 天",
+            "target_date": target_date,
+            "anchor_degree": "daily_intermediate" if h == 5 else ("daily_minor" if h == 1 else "weekly_primary"),
+            "anchor_degree_zh": "短期",
+            "model_arm": "nq_macro_wave",
+            "model_arm_zh": "融合版",
+            "signal_zh": "偏看涨",
+            "signal_tier": "moderate",
+            "p_up": p_up,
+            "p_down": 1.0 - p_up,
+            "frequency_p_up": 0.55,
+            "meta_confidence": 0.60,
+            "meta_q50": 0.50,
+            "meta_q70": 0.55,
+            "meta_rank_tier": "top30",
+            "confidence_tier": "high" if abs(p_up - 0.5) >= 0.08 else "medium",
+            "selective_action": action,
+            "p_downside_breach": 0.15,
+            "barrier_stop_return": -0.04,
+            "barrier_stop_price": 26700.0,
+            "barrier_verified": barrier_ver,
+            "selective_verified": h <= 5,
+            "q10_price": 26750.0,
+            "q50_price": 28300.0,
+            "q90_price": 29800.0,
+            "q10_return": -0.05,
+            "q50_return": 0.005,
+            "q90_return": 0.058,
+            "invalidation_raw_price": 25800.0,
+            "invalidation_reason": "测试红线",
+            "target_zone_raw": [29000.0, 29900.0],
+            "projected_path": {
+                "primary": [{"offset": 0, "date": "2026-12-23", "price": 28198.5}],
+                "alternate": [{"offset": 0, "date": "2026-12-23", "price": 28198.5}],
+            },
+            "historical_analogs": {"n_days": 10, "distinct_episodes": 5, "low_sample": True},
+            "backtest": None,
+            "honesty_note": "测试",
+            "fit_date": "2026-12-23",
+            "latest_label_date": "2026-12-23",
+        }
+
+    def _mk_d(deg: str, wins: list[dict]) -> dict:
+        return {
+            "degree": deg,
+            "degree_zh": deg,
+            "timeframe": "1W" if deg == "weekly_primary" else "1D",
+            "log_scale": deg == "weekly_primary",
+            "live_direction": 1,
+            "live_extreme_date": "2026-12-23",
+            "live_extreme_raw_price": 28198.5,
+            "live_pullback_atr": 0.4,
+            "primary": {
+                "phase": "in_w5",
+                "phase_zh": "第 5 浪",
+                "pattern": "impulse",
+                "pattern_zh": "五浪",
+                "direction": 1,
+                "active_leg_direction": 1,
+                "invalidation_raw_price": 25800.0,
+                "target_zone_raw": [29000.0, 29900.0],
+                "channel": {"direction": 1, "channel_position": 0.5, "now_target_raw": 29500.0},
+                "extension_alert": {"active": False, "stage": 0, "stage_zh": "安全", "volume_status_zh": "正常"},
+                "upcoming_time_windows": wins,
+                "pivots": [],
+            },
+            "alternate": None,
+        }
+
+    horizons_out = {
+        "1": _mk_h(1, "2026-12-24", 0.431, "act_short", True),
+        "5": _mk_h(5, "2026-12-31", 0.519, "abstain", False),
+        "21": _mk_h(21, "2027-01-22", 0.556, "act_long", False),
+    }
+    # For h=5, upcoming Fib window is 2027-01-05 (offset 7 <= 5+2) while target_date is earlier 2026-12-31!
+    degrees_out = {
+        "daily_minor": _mk_d("daily_minor", []),
+        "daily_intermediate": _mk_d(
+            "daily_intermediate",
+            [{"offset_bars": 7, "offset_trading_days": 7, "date": "2027-01-05", "tag": "Fib(29)", "plain_tag": "29日变盘"}],
+        ),
+        "daily_major": _mk_d("daily_major", []),
+        "weekly_primary": _mk_d("weekly_primary", []),
+    }
+    playbooks, checklist = _build_strategy_playbooks(28198.5, horizons_out, degrees_out)
+    row5 = next(r for r in checklist if r["horizon"] == 5)
+    assert row5["date"] == "2026-12-31～2027-01-05"
+    assert row5["tag"] == "1周验收 / 29日变盘"
+
+    payload = {
+        "id": "revfix",
+        "effective_date": "2026-12-23",
+        "anchor_close": 28198.5,
+        "price_scale": 1.0,
+        "context_warning": None,
+        "volume_warning": None,
+        "fifth_extension_radar": {"active": False, "stage": 0, "stage_zh": "安全", "volume_status_zh": "正常"},
+        "horizons": horizons_out,
+        "degrees": degrees_out,
+        "strategy_playbooks": playbooks,
+        "turning_point_checklist": checklist,
+        "backtest_summary": None,
+        "backtest_event_stats": None,
+        "backtest_report_path": None,
+    }
+    term = render_terminal_summary(payload)
+    md = render_markdown(payload)
+    mkt = synthetic_ohlcv(80)
+    eng, _ = run_swings(mkt)
+    html_out = render_html_chart(payload, mkt, eng.weekly.completed_weeks_frame(include_live=True))
+
+    assert "2026-12-31～2027-01-05" in term and "2027-01-05～2026-12-31" not in term
+    assert "近期区分度偏弱" in term and "近期区分度偏弱" in md and "近期区分度偏弱" in html_out

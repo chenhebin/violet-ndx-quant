@@ -71,17 +71,22 @@ class Project:
             finally:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
+    @contextmanager
     def connect(self):
         self.data.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.data / "registry.sqlite3")
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("""CREATE TABLE IF NOT EXISTS snapshots (
-            id TEXT PRIMARY KEY, symbol TEXT, created_at TEXT, path TEXT,
-            sha256 TEXT, first_date TEXT, last_date TEXT, rows INTEGER)""")
-        connection.execute("""CREATE TABLE IF NOT EXISTS experiments (
-            id TEXT PRIMARY KEY, created_at TEXT, kind TEXT, status TEXT,
-            config TEXT, artifact TEXT)""")
-        return connection
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("""CREATE TABLE IF NOT EXISTS snapshots (
+                id TEXT PRIMARY KEY, symbol TEXT, created_at TEXT, path TEXT,
+                sha256 TEXT, first_date TEXT, last_date TEXT, rows INTEGER)""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS experiments (
+                id TEXT PRIMARY KEY, created_at TEXT, kind TEXT, status TEXT,
+                config TEXT, artifact TEXT)""")
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def register_experiment(self, identity, kind, status, config, artifact):
         with self.connect() as connection:

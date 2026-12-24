@@ -1237,15 +1237,29 @@ def _run_horizon_backtest(
         dev_metrics[arm] = metrics
         dev_frames[arm] = scored
 
-    # Select best wave arm strictly on development period (never peeking at holdout)
+    # Select best wave arm strictly on development period (never peeking at holdout).
+    # Within a tiny statistical Brier equivalence tolerance (0.00015), prefer balanced
+    # two-class discrimination (balanced_accuracy >= 0.50, higher balanced_accuracy /
+    # accuracy / down_recall) so near-tied noise does not discard stronger downside detection.
     candidate_arms = (
         tuple(a for a in WAVE_CANDIDATE_ARMS if a != "nq_macro_wave")
         if _context_fingerprint(context_dir) == "offline"
         else WAVE_CANDIDATE_ARMS
     )
-    best_wave_arm = min(
-        candidate_arms,
-        key=lambda a: (dev_metrics[a].get("brier", float("inf")), -dev_metrics[a].get("accuracy", 0.0)),
+    brier_tol = 0.00015
+    min_dev_brier = min(dev_metrics[a].get("brier", float("inf")) for a in candidate_arms)
+    near_best = [
+        a for a in candidate_arms if dev_metrics[a].get("brier", float("inf")) <= min_dev_brier + brier_tol
+    ] or list(candidate_arms)
+    best_wave_arm = max(
+        near_best,
+        key=lambda a: (
+            1 if (dev_metrics[a].get("balanced_accuracy") or 0.0) >= 0.50 else 0,
+            float(dev_metrics[a].get("balanced_accuracy") or 0.0),
+            float(dev_metrics[a].get("accuracy") or 0.0),
+            float(dev_metrics[a].get("down_recall") or 0.0),
+            -float(dev_metrics[a].get("brier", float("inf"))),
+        ),
     )
     freq_dev_brier = dev_metrics["frequency"].get("brier", float("inf"))
     best_dev_brier = dev_metrics[best_wave_arm].get("brier", float("inf"))

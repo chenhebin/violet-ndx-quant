@@ -38,8 +38,13 @@ def _selective_action_zh(
 ) -> str:
     if not action:
         return "常规参考"
-    is_strong = meta_rank_tier == "top30" or (
-        p_up is not None and math.isfinite(p_up) and abs(p_up - 0.5) >= 0.08
+    edge = abs(float(p_up) - 0.5) if (p_up is not None and math.isfinite(p_up)) else None
+    if action in ("act_long", "act_short") and edge is not None and edge < 0.03:
+        return "★☆☆ 建议观望（方向边际不足）"
+    # Require both relative rank AND absolute directional edge >= 5% (p >= 55% or <= 45%) for 3-star signal
+    is_strong = (
+        (meta_rank_tier == "top30" and (edge is None or edge >= 0.05))
+        or (edge is not None and edge >= 0.08)
     )
     if action == "act_long":
         return "★★★ 强信号出手（偏多）" if is_strong else "★★☆ 精选试多（轻仓偏多）"
@@ -57,12 +62,19 @@ def _conviction_detail_zh(item: dict[str, Any]) -> str | None:
     p_up = item.get("p_up")
     p_down = item.get("p_down")
     rank = item.get("meta_rank_tier")
+    action = item.get("selective_action")
+    edge = abs(float(p_up) - 0.5) if (p_up is not None and math.isfinite(p_up)) else None
     rank_map = {
         "top30": "历史前30%强信号档",
         "top50": "历史前50%精选档",
         "bottom50": "历史后50%观望档",
     }
-    rank_zh = rank_map.get(str(rank or ""), "")
+    if action == "abstain" or (edge is not None and edge < 0.03):
+        rank_zh = "方向边际不足，归入观望" if (edge is not None and edge < 0.03) else rank_map.get(str(rank or ""), "")
+    elif rank == "top30" and edge is not None and edge < 0.05:
+        rank_zh = "历史前30%排位·边际偏轻"
+    else:
+        rank_zh = rank_map.get(str(rank or ""), "")
     if p_up is None or not math.isfinite(p_up):
         return rank_zh or None
     if p_up >= 0.5:
@@ -71,6 +83,21 @@ def _conviction_detail_zh(item: dict[str, Any]) -> str | None:
         pd_val = p_down if (p_down is not None and math.isfinite(p_down)) else (1.0 - p_up)
         base = f"看跌 {_fmt_pct(pd_val)}"
     return f"{base}（{rank_zh}）" if rank_zh else base
+
+
+def _barrier_alert_suffix(item: dict[str, Any], stop_p: float | None, *, slash: bool = False) -> str:
+    stop_txt = (
+        (f" / 破位轨 {_fmt_price(stop_p)}" if slash else f"（轨 `{_fmt_price(stop_p)}`）")
+        if (stop_p is not None and math.isfinite(stop_p))
+        else ""
+    )
+    if item.get("barrier_verified") is False:
+        if slash:
+            return f"{stop_txt}（近期区分度偏弱·仅供参考）"
+        if stop_p is not None and math.isfinite(stop_p):
+            return f"（轨 `{_fmt_price(stop_p)}`，近期区分度偏弱·仅供参考）"
+        return "（近期区分度偏弱·仅供参考）"
+    return stop_txt
 
 
 def _channel_position_plain(pos: float | None, direction: int) -> str:
@@ -142,8 +169,7 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
         if conv_zh:
             adv_parts[-1] += f" · {conv_zh}"
         if breach_p is not None and math.isfinite(breach_p):
-            stop_txt = f" / 破位轨 {_fmt_price(stop_p)}" if (stop_p is not None and math.isfinite(stop_p)) else ""
-            adv_parts.append(f"路径破位警报率：{_fmt_pct(breach_p)}{stop_txt}")
+            adv_parts.append(f"路径破位警报率：{_fmt_pct(breach_p)}{_barrier_alert_suffix(item, stop_p, slash=True)}")
         div_note = pb.get("divergence_note") or item.get("divergence_note")
         lines += [
             f"【{short_lbl}｜变盘窗 {row['date']}（{row['tag']}）｜八成区间 {rng}】",
@@ -225,8 +251,7 @@ def render_markdown(payload: dict[str, Any]) -> str:
             if conv_zh:
                 adv_cell_parts.append(f"概率与排位：`{conv_zh}`")
             if breach_p is not None and math.isfinite(breach_p):
-                stop_txt = f"（轨 `{_fmt_price(stop_p)}`）" if (stop_p is not None and math.isfinite(stop_p)) else ""
-                adv_cell_parts.append(f"路径破位警报率：`{_fmt_pct(breach_p)}`{stop_txt}")
+                adv_cell_parts.append(f"路径破位警报率：`{_fmt_pct(breach_p)}`{_barrier_alert_suffix(item, stop_p, slash=False)}")
             if div_note:
                 adv_cell_parts.append(f"⚡ **分歧提醒**：{div_note}")
             lines.append(
@@ -652,7 +677,8 @@ def render_html_chart(
             extra_rows += f'<div class="card-row">信号排位：<b>{html.escape(conv_zh)}</b></div>'
         if breach_p is not None and math.isfinite(breach_p):
             stop_txt = f"（轨 {_fmt_price(stop_p)}）" if (stop_p is not None and math.isfinite(stop_p)) else ""
-            extra_rows += f'<div class="card-row">路径破位警报率：<b>{_fmt_pct(breach_p)}</b>{html.escape(stop_txt)}</div>'
+            weak_note = "·近期区分度偏弱，仅供参考" if item.get("barrier_verified") is False else ""
+            extra_rows += f'<div class="card-row">路径破位警报率：<b>{_fmt_pct(breach_p)}</b>{html.escape(stop_txt + weak_note)}</div>'
         if div_note:
             extra_rows += (
                 f'<div class="card-row" style="color:#fcd34d;margin-top:4px">'

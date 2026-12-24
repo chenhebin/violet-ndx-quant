@@ -279,7 +279,9 @@ def parser():
     wb = sub.add_parser("wave-backtest", help="Run 27-year strictly causal walk-forward accuracy test for 1d, 1w, and 1m")
     wb.add_argument("--as-of", default="latest", help="Cutoff date YYYY-MM-DD or latest")
     wb.add_argument("--sync", action="store_true", help="Sync latest market and context data before running backtest")
+    wb.add_argument("--offline-context", action="store_true", help="Run backtest in pure-NQ offline mode without external context")
     wb.add_argument("--force", action="store_true", help="Recompute instead of reusing sealed cache")
+    _add_provider_flags(wb)
     wb.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON summary")
     return command
 
@@ -382,20 +384,28 @@ def main():
                 print(render_terminal_summary(result))
             return
         elif args.command == "wave-backtest":
-            from .market import exchange_today
             from .wave.backtest import backtest_wave, render_backtest_markdown
 
             if args.sync:
-                pre_forecast_sync(project, as_of=args.as_of, enabled=True)
+                pre_forecast_sync(
+                    project,
+                    as_of=args.as_of,
+                    enabled=True,
+                    offline_context=args.offline_context,
+                    provider=args.provider,
+                    provider_dir=args.provider_dir,
+                )
             market_path = load_market(project)
             market_df = pd.read_parquet(market_path).reset_index(drop=True)
             cutoff = exchange_today() if args.as_of == "latest" else args.as_of
+            ctx_override = (project.artifacts / ".offline-empty-context") if args.offline_context else None
             result = backtest_wave(
                 project,
                 market_df,
                 market_sha256=digest(market_path) if cutoff >= str(market_df["date"].iloc[-1]) else None,
                 as_of=cutoff,
                 force=args.force,
+                context_dir=ctx_override,
             )
             if args.as_json:
                 print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))

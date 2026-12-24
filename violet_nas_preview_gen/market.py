@@ -151,9 +151,10 @@ def check_market_staleness(
             return
         raise
     sym_path = source.parent / "symbol.json"
-    if not sym_path.is_file():
-        return
-    metadata = json.loads(sym_path.read_text(encoding="utf-8"))
+    if sym_path.is_file():
+        metadata = json.loads(sym_path.read_text(encoding="utf-8"))
+    else:
+        metadata = {}
     current = _coerce_utc(now_utc)
     cal_port = calendar or resolve_session_calendar(metadata)
     sessions = cal_port.sessions(current.date() - timedelta(days=14), current.date() + timedelta(days=1))

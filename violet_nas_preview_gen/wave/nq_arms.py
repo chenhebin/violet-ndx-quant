@@ -430,6 +430,7 @@ class NqMetaFilterModel:
     degree_align_col: int | None = None
     vol_ratio_col: int | None = None
     barrier_hedge_threshold: float = 0.45
+    min_action_edge: float = 0.03
 
     def score_meta(
         self,
@@ -480,8 +481,9 @@ class NqMetaFilterModel:
         for i in range(p_arr.size):
             mc = float(meta_conf[i])
             pi = float(p_arr[i])
+            edge = abs(pi - 0.5) if math.isfinite(pi) else 0.0
             bi = float(breach_arr[i]) if i < breach_arr.size else math.nan
-            if mc >= self.q50_conf:
+            if mc >= self.q50_conf and edge >= self.min_action_edge:
                 actions.append("act_long" if pi >= 0.5 else "act_short")
             elif math.isfinite(bi) and bi >= self.barrier_hedge_threshold:
                 actions.append("hedge_downside_risk")

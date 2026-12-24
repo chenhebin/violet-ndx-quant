@@ -560,19 +560,22 @@ def _build_strategy_playbooks(
             "range_high": _clean_float(q90),
         }
 
-        # One concise merged turning-point row per horizon (no repeated text!)
-        dates_list: list[str] = []
-        tags_list: list[str] = []
+        # One concise merged turning-point row per horizon (chronologically sorted, no repeated text!)
+        date_tag_pairs: list[tuple[str, str]] = []
+        seen_dates: set[str] = set()
         for w in wins[:2]:
-            if w["date"] not in dates_list:
-                dates_list.append(w["date"])
-                tags_list.append(w.get("plain_tag") or w["tag"])
-        if not dates_list:
-            dates_list.append(item["target_date"])
-            tags_list.append("次日验收" if h_str == "1" else ("1周验收" if h_str == "5" else "1个月验收"))
-        elif len(dates_list) == 1 and h_str in ("5", "21") and item["target_date"] != dates_list[0]:
-            dates_list.append(item["target_date"])
-            tags_list.append("1周验收" if h_str == "5" else "1个月验收")
+            wd = str(w["date"])
+            if wd not in seen_dates:
+                seen_dates.add(wd)
+                date_tag_pairs.append((wd, str(w.get("plain_tag") or w["tag"])))
+        target_lbl = "次日验收" if h_str == "1" else ("1周验收" if h_str == "5" else "1个月验收")
+        if not date_tag_pairs:
+            date_tag_pairs.append((str(item["target_date"]), target_lbl))
+        elif len(date_tag_pairs) == 1 and h_str in ("5", "21") and str(item["target_date"]) not in seen_dates:
+            date_tag_pairs.append((str(item["target_date"]), target_lbl))
+        date_tag_pairs.sort(key=lambda pair: pair[0])
+        dates_list = [d for d, _ in date_tag_pairs]
+        tags_list = [t for _, t in date_tag_pairs]
 
         if len(dates_list) == 1:
             date_disp = dates_list[0]
@@ -891,6 +894,8 @@ def forecast_wave(
         analogs = _historical_analogs(market, features, di_primary.phase, di_primary.direction, h)
 
         bt_compact = None
+        barrier_verified = h == 1
+        selective_verified = h <= 5
         if bt_h is not None:
             ho_w = bt_h["holdout"][chosen_arm]
             ho_u = bt_h["holdout"]["always_up"]
@@ -902,6 +907,16 @@ def forecast_wave(
                 and ho_w["brier"] < ho_f["brier"]
                 and ho_w.get("accuracy", 0.0) > ho_u.get("accuracy", 0.0)
             )
+            bar_ho = ho_w.get("barrier") or {}
+            bar_auc = bar_ho.get("roc_auc")
+            bar_br = bar_ho.get("brier")
+            bar_base = bar_ho.get("base_brier")
+            if bar_auc is not None and bar_br is not None and bar_base is not None:
+                barrier_verified = bool(float(bar_auc) >= 0.52 and float(bar_br) <= float(bar_base))
+            sel50 = ((ho_w.get("selective") or {}).get("buckets") or {}).get("50%") or {}
+            sel_gain = sel50.get("gain_vs_always_up")
+            if sel_gain is not None:
+                selective_verified = bool(float(sel_gain) > 0.0)
         else:
             holdout_verified = False
         honesty_note = (
@@ -948,6 +963,8 @@ def forecast_wave(
             "p_downside_breach": _clean_float(pred_wave.get("p_downside_breach")),
             "barrier_stop_return": _clean_float(pred_wave.get("barrier_stop_return")),
             "barrier_stop_price": _clean_float(pred_wave.get("barrier_stop_price")),
+            "barrier_verified": barrier_verified,
+            "selective_verified": selective_verified,
             "q10_price": _clean_float(pred_wave["q10_price"]),
             "q50_price": _clean_float(pred_wave["q50_price"]),
             "q90_price": _clean_float(pred_wave["q90_price"]),

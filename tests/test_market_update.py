@@ -484,3 +484,50 @@ def test_pre_forecast_sync_runs_by_default_before_predictions_and_supports_gap_f
     monkeypatch.setattr(cli, "selected_config", lambda *a, **k: (small_cfg, "test_small_cfg"))
     cli.main()
     assert feed_state["update_calls"] == 2
+
+
+def test_project_connect_closes_sqlite_and_staleness_gate_works_without_symbol_json(tmp_path):
+    """Project.connect closes SQLite handles cleanly, staleness gate falls back to CME rules without symbol.json, and wave-backtest accepts DI flags."""
+    from datetime import datetime, timezone
+    import sqlite3
+
+    project = Project(tmp_path / "proj_c2_c3_c4")
+    with project.connect() as conn:
+        conn.execute("SELECT 1").fetchone()
+    # C2: Connection must already be closed upon exiting `with project.connect()`
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        conn.execute("SELECT 1")
+
+    # C3: Snapshot with NO symbol.json still rejects stale data via RuleBasedCmeCalendar
+    snap_dir = project.data / "snapshots" / ("b" * 32)
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    bars = _fake_bars("CME_MINI:NQ1!", ["2026-12-21", "2026-12-22"])
+    bars_path = snap_dir / "bars.parquet"
+    bars.to_parquet(bars_path, index=False)
+    with project.connect() as c2:
+        c2.execute(
+            "INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "b" * 32,
+                "CME_MINI:NQ1!",
+                "2026-12-23T12:00:00+00:00",
+                str(bars_path.relative_to(project.root)),
+                market.digest(bars_path),
+                "2026-12-21",
+                "2026-12-22",
+                2,
+            ),
+        )
+    assert not (snap_dir / "symbol.json").exists()
+    now_dec24_bj = datetime(2026, 12, 24, 1, 5, tzinfo=timezone.utc)
+    with pytest.raises(ValueError, match="expected 2026-12-23"):
+        market.check_market_staleness(project, "2026-12-22", now_utc=now_dec24_bj)
+    market.check_market_staleness(project, "2026-12-23", now_utc=now_dec24_bj)
+
+    # C4: wave-backtest CLI parser accepts --provider, --provider-dir, --offline-context
+    parsed = cli.parser().parse_args(
+        ["wave-backtest", "--provider", "local", "--provider-dir", str(tmp_path), "--offline-context"]
+    )
+    assert parsed.provider == "local"
+    assert parsed.provider_dir == tmp_path
+    assert parsed.offline_context is True
