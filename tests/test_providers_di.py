@@ -304,7 +304,8 @@ def test_custom_registered_sdk_callback_adapter_inversion_of_control(
     assert res["sync_info"] is not None
     assert res["sync_info"]["context_sync"]["provider"] == "mock_ibkr_sdk"
     assert res["effective_date"] == days[-1]
-    assert Path(res["report_path"]).is_file()
+    assert res["report_path"] is None and res["json_path"] is None
+    assert [p.name for p in Path(res["output_dir"]).iterdir()] == ["chart.html"]
     assert Path(res["chart_path"]).is_file()
 
 

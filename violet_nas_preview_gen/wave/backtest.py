@@ -1786,22 +1786,34 @@ def prune_wave_studies(
 
     wf_root = project.artifacts / "wave-forecasts"
     if wf_root.is_dir():
+        import re as _re
+
+        study_attr_re = _re.compile(r'data-backtest-study-id="([^"]+)"')
         for entry in wf_root.iterdir():
             if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
                 continue
             fjson = entry / "forecast.json"
-            if not fjson.is_file():
-                continue
-            try:
-                fdata = json.loads(fjson.read_text(encoding="utf-8"))
-                bs = fdata.get("backtest_summary")
-                if isinstance(bs, dict) and bs.get("study_id"):
-                    protected.add(str(bs["study_id"]))
-                brp = fdata.get("backtest_report_path")
-                if brp:
-                    protected.add(Path(str(brp)).parent.name)
-            except Exception:
-                continue
+            if fjson.is_file():
+                try:
+                    fdata = json.loads(fjson.read_text(encoding="utf-8"))
+                    bs = fdata.get("backtest_summary")
+                    if isinstance(bs, dict) and bs.get("study_id"):
+                        protected.add(str(bs["study_id"]))
+                    brp = fdata.get("backtest_report_path")
+                    if brp:
+                        protected.add(Path(str(brp)).parent.name)
+                except Exception:
+                    pass
+            fhtml = entry / "chart.html"
+            if fhtml.is_file():
+                try:
+                    htext = fhtml.read_text(encoding="utf-8", errors="ignore")
+                    for m in study_attr_re.finditer(htext):
+                        sid = m.group(1).strip()
+                        if sid:
+                            protected.add(sid)
+                except Exception:
+                    pass
 
     candidates: list[tuple[float, Path]] = []
     for entry in studies_root.iterdir():

@@ -358,7 +358,7 @@ def test_backtest_purge_cache_tamper_and_end_to_end_forecast_chart(tmp_path):
         )
     summary_file.write_text(original_text, encoding="utf-8")
 
-    # 4. End-to-end live forecast + report.md + offline chart.html
+    # 4. End-to-end live forecast -> strictly single self-contained offline HTML with embedded DOM audit trail
     cutoff_date = str(market["date"].iloc[-1])
     res = forecast_wave(
         project,
@@ -384,13 +384,27 @@ def test_backtest_purge_cache_tamper_and_end_to_end_forecast_chart(tmp_path):
     assert set(res["strategy_playbooks"]) == {"1", "5", "21"}
     assert len(res["turning_point_checklist"]) >= 3
 
-    md = Path(res["report_path"]).read_text(encoding="utf-8")
-    assert "未来 1 天" in md and "未来 1 周" in md and "未来 1 个月" in md and "失效" in md
-    assert "变盘时间验收表" in md and "剧本 A" in md and "剧本 B" in md
+    # Strictly single-HTML output inside forecast directory (no stray .md / .json / seal.json sidecars)
+    out_files = sorted(p.name for p in Path(res["output_dir"]).iterdir())
+    assert out_files == ["chart.html"]
+    assert res["report_path"] is None and res["json_path"] is None
 
     html_text = Path(res["chart_path"]).read_text(encoding="utf-8")
     assert "<svg" in html_text and "daily-svg" in html_text and "weekly-svg" in html_text
-    assert "变盘时间验收打卡表" in html_text
+    assert "今日核心提要" in html_text and "关键节点与应对方案" in html_text and "预计波动范围" in html_text
+    visible_html = html_text.split('<details class="audit-drawer"', 1)[0]
+    assert "八成" not in visible_html
+    # Embedded DOM audit trail for future programmatic back-tracking
+    assert 'data-role="audit-trail"' in html_text
+    assert html_text.count('data-role="horizon-record"') == 3
+    audit_m = re.search(
+        r'<script type="application/json" id="forecast-audit-json" data-role="audit-json">(.*?)</script>',
+        html_text,
+        flags=re.S,
+    )
+    assert audit_m is not None
+    audit_parsed = json.loads(audit_m.group(1).replace("<\\/", "</"))
+    assert audit_parsed["id"] == res["id"] and set(audit_parsed["horizons"]) == {"1", "5", "21"}
     # Strictly offline: zero external script/link URLs
     assert not re.search(r"<(script|link)[^>]+https?://", html_text, flags=re.IGNORECASE)
 

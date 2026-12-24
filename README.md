@@ -7,13 +7,12 @@
 所有预测入口（`wave-forecast` / `predict`）现已内置 **Stage-0 前置数据同步流程（`pre_forecast_sync`）**：每次发起实盘预测前都会**自动联网增量同步**最新已完结的美股交易日线、到期季月合约及 21 源期权/宏观/宽度跨市场快照，并校验 CME 交易所完结场次（无需再手动记忆 `--sync`；兼容保留 `--sync`，完全离线复查可显式加 `--no-sync`）。
 
 ```bash
-# 每日主力命令（默认自动执行前置数据同步 + 生成 1天/1周/1月 中文报告 + 打开交互波浪图）
+# 每日主力命令（默认自动执行前置数据同步 + 生成单文件离线 HTML 交互报告并打开）
 ./scripts/wave_forecast.sh --open
 ```
 
-固定最新报告与图表快捷路径（每次运行自动更新 `latest` 软链接，无需翻找随机目录 ID）：
-- 最新波浪策略简报：`artifacts/wave-forecasts/latest/report.md`
-- 最新交互波浪图：`artifacts/wave-forecasts/latest/chart.html`
+固定最新快捷路径（每次预测目录仅产出 **1 个单文件 `chart.html`**，完整留痕与量化审计 JSON 内嵌于底部 `data-role="audit-trail"` / `data-role="audit-json"` 标签供程序回溯提取）：
+- 最新单文件预测报告与交互图：`artifacts/wave-forecasts/latest/chart.html`
 - 最新 27 年回测成绩单：`artifacts/wave-studies/latest/report.md`
 
 常用快捷参数与备用入口：

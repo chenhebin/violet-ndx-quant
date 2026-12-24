@@ -689,7 +689,12 @@ def prune_wave_forecasts(
         if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
             continue
         try:
-            mtime = (entry / "seal.json").stat().st_mtime if (entry / "seal.json").is_file() else entry.stat().st_mtime
+            if (entry / "chart.html").is_file():
+                mtime = (entry / "chart.html").stat().st_mtime
+            elif (entry / "seal.json").is_file():
+                mtime = (entry / "seal.json").stat().st_mtime
+            else:
+                mtime = entry.stat().st_mtime
         except OSError:
             mtime = 0.0
         candidates.append((mtime, entry))
@@ -720,6 +725,7 @@ def forecast_wave(
     provider: str | ProviderBundle | MarketDataProvider | None = None,
     context_provider: ContextDataProvider | None = None,
     provider_dir: Path | str | None = None,
+    write_sidecar_files: bool = False,
 ) -> dict[str, Any]:
     """Generate 1-day, 1-week (5d), and 1-month (21d) Elliott Wave forecasts, report, and HTML/SVG chart.
 
@@ -1082,32 +1088,35 @@ def forecast_wave(
     payload["strategy_playbooks"] = playbooks
     payload["turning_point_checklist"] = checklist
 
-    report_md = render_markdown(payload)
+    chart_path = out_dir / "chart.html"
+    payload["output_dir"] = str(out_dir)
+    payload["chart_path"] = str(chart_path)
+    payload["report_path"] = None
+    payload["json_path"] = None
+
     weekly_df = engine.weekly.completed_weeks_frame(include_live=True)
     chart_html = render_html_chart(payload, market, weekly_df)
-
-    report_path = out_dir / "report.md"
-    chart_path = out_dir / "chart.html"
-    json_path = out_dir / "forecast.json"
-
-    report_path.write_text(report_md, encoding="utf-8")
     chart_path.write_text(chart_html, encoding="utf-8")
-    payload["output_dir"] = str(out_dir)
-    payload["report_path"] = str(report_path)
-    payload["chart_path"] = str(chart_path)
-    payload["json_path"] = str(json_path)
-    write_json(json_path, payload)
-    write_json(
-        out_dir / "seal.json",
-        {
-            "sealed_at": now(),
-            "files": {
-                "forecast.json": digest(json_path),
-                "report.md": digest(report_path),
-                "chart.html": digest(chart_path),
+
+    if write_sidecar_files:
+        report_md = render_markdown(payload)
+        report_path = out_dir / "report.md"
+        json_path = out_dir / "forecast.json"
+        report_path.write_text(report_md, encoding="utf-8")
+        payload["report_path"] = str(report_path)
+        payload["json_path"] = str(json_path)
+        write_json(json_path, payload)
+        write_json(
+            out_dir / "seal.json",
+            {
+                "sealed_at": now(),
+                "files": {
+                    "forecast.json": digest(json_path),
+                    "report.md": digest(report_path),
+                    "chart.html": digest(chart_path),
+                },
             },
-        },
-    )
+        )
     if as_of == "latest" and market_override is None:
         _promote_wave_symlink(project.artifacts / "wave-forecasts", run_id)
     prune_wave_forecasts(project, keep=retain_forecasts, protect_ids={run_id})

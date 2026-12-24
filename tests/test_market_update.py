@@ -433,10 +433,11 @@ def test_pre_forecast_sync_runs_by_default_before_predictions_and_supports_gap_f
     assert wf_res["sync_info"]["advanced"] is True
     assert "2026-12-23" in wf_res["sync_info"]["status_note_zh"]
     assert "2026-12-24" in wf_res["sync_info"]["status_note_zh"]
-    md_text = Path(wf_res["report_path"]).read_text(encoding="utf-8")
+    assert wf_res["report_path"] is None and wf_res["json_path"] is None
+    assert [p.name for p in Path(wf_res["output_dir"]).iterdir()] == ["chart.html"]
     html_text = Path(wf_res["chart_path"]).read_text(encoding="utf-8")
-    assert "前置数据同步" in md_text and "2026-12-23" in md_text
     assert "前置数据同步" in html_text and "2026-12-23" in html_text
+    assert 'data-role="audit-trail"' in html_text and 'data-role="audit-json"' in html_text
 
     # 3) CLI `wave-forecast --no-sync` explicitly bypasses pre_forecast_sync without extra update_market calls
     orig_forecast_wave = wf_mod.forecast_wave

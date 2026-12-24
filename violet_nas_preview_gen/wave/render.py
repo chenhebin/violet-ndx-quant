@@ -196,10 +196,9 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
     if payload.get("volume_warning"):
         lines.append(f"小注：{payload['volume_warning']}")
 
-    lines += [
-        f"简报：{payload.get('report_path', '')}",
-        f"图表：{payload.get('chart_path', '')}",
-    ]
+    if payload.get("report_path"):
+        lines.append(f"简报：{payload['report_path']}")
+    lines.append(f"预测报告（单文件 HTML）：{payload.get('chart_path', '')}")
     if payload.get("backtest_report_path"):
         lines.append(f"27年成绩单：{payload['backtest_report_path']}")
     lines.append("=" * 78)
@@ -505,8 +504,8 @@ def _build_svg_panel(
         f'<defs><clipPath id="{panel_id}-clip"><rect x="{PL}" y="{PT}" width="{plot_w}" height="{plot_h}"/></clipPath></defs>'
     )
     # Background & title
-    elems.append(f'<rect x="0" y="0" width="{W}" height="{H}" rx="10" fill="#0f172a"/>')
-    elems.append(f'<text x="{PL}" y="27" fill="#e2e8f0" font-size="15" font-weight="600">{html.escape(title)}</text>')
+    elems.append(f'<rect x="0" y="0" width="{W}" height="{H}" rx="12" fill="#070d1a" stroke="rgba(148,163,184,0.16)" stroke-width="1"/>')
+    elems.append(f'<text x="{PL}" y="27" fill="#f1f5f9" font-size="14.5" font-weight="600">{html.escape(title)}</text>')
 
     # Shaded forecast zone background
     split_x = x_of(n_hist - 1)
@@ -1058,7 +1057,7 @@ def render_html_chart(
 
     daily_svg = _build_svg_panel(
         "daily-svg",
-        f"短期日线图（看未来 1 天到 1 周）— 现在处于：{di_deg['primary']['phase_zh']}",
+        f"短期日线（1 天～1 周）· 当前阶段：{di_deg['primary']['phase_zh']}",
         d_list,
         di_deg["primary"],
         di_deg.get("alternate"),
@@ -1074,7 +1073,7 @@ def render_html_chart(
     )
     weekly_svg = _build_svg_panel(
         "weekly-svg",
-        f"长期周线大趋势图（看未来 1 个月大方向）— 现在处于：{wk_deg['primary']['phase_zh']}",
+        f"长期周线（未来 1 个月）· 当前阶段：{wk_deg['primary']['phase_zh']}",
         w_list,
         wk_deg["primary"],
         wk_deg.get("alternate"),
@@ -1089,37 +1088,161 @@ def render_html_chart(
         target_prefix="1月",
     )
 
-    def _kpi_card(title: str, item: dict[str, Any]) -> str:
-        bt = item.get("backtest")
-        ho_txt = f"近2年闭卷实测猜对率 {_fmt_pct(bt['holdout_accuracy'])}" if bt and bt.get("holdout_accuracy") is not None else "历史回测未启用"
-        accent = "#22c55e" if (item["p_up"] or 0.5) >= 0.53 else ("#ef4444" if (item["p_up"] or 0.5) <= 0.47 else "#f59e0b")
-        act_zh = _selective_action_zh(
-            item.get("selective_action"),
-            meta_rank_tier=item.get("meta_rank_tier"),
-            p_up=item.get("p_up"),
+    playbooks = payload.get("strategy_playbooks") or {}
+    checklist = payload.get("turning_point_checklist") or []
+    bt_sum = payload.get("backtest_summary")
+    bt_study_id = str(bt_sum.get("study_id") or "") if isinstance(bt_sum, dict) else ""
+    if not bt_study_id and payload.get("backtest_report_path"):
+        from pathlib import Path as _Path
+
+        bt_study_id = _Path(str(payload["backtest_report_path"])).parent.name
+
+    def _plain_action_badge(item: dict[str, Any]) -> tuple[str, str]:
+        """Return crisp, non-slangy (label, tone) badge for Inspira UI cards."""
+        act = item.get("selective_action")
+        p_up = float(item.get("p_up") if item.get("p_up") is not None else 0.5)
+        edge = abs(p_up - 0.5)
+        rank = item.get("meta_rank_tier")
+        is_strong = (rank == "top30" and edge >= 0.05) or edge >= 0.08
+        if act == "hedge_downside_risk":
+            return "防范风险 · 宜观望", "warn"
+        if act == "abstain" or edge < 0.03:
+            return "方向均衡 · 观望为主", "neutral"
+        if act == "act_long" or (act is None and p_up >= 0.53):
+            return ("明确偏多 · 顺势参考" if is_strong else "轻度偏多 · 谨慎试探"), "bull"
+        if act == "act_short" or (act is None and p_up <= 0.47):
+            return ("明确偏空 · 防守为主" if is_strong else "轻度偏空 · 轻仓防守"), "bear"
+        return "方向均衡 · 观望为主", "neutral"
+
+    def _plain_direction_word(item: dict[str, Any]) -> tuple[str, str]:
+        p_up = float(item.get("p_up") if item.get("p_up") is not None else 0.5)
+        edge = abs(p_up - 0.5)
+        if edge < 0.03:
+            return "震荡中性", "neutral"
+        if p_up > 0.5:
+            return ("明确看涨" if edge >= 0.08 else ("偏看涨" if edge >= 0.05 else "轻度偏涨")), "bull"
+        return ("明确看跌" if edge >= 0.08 else ("偏看跌" if edge >= 0.05 else "轻度偏跌")), "bear"
+
+    def _breach_level_zh(prob: float | None) -> tuple[str, str]:
+        if prob is None or not math.isfinite(prob):
+            return "—", "neutral"
+        if prob < 0.15:
+            return "风险较低", "bull"
+        if prob < 0.30:
+            return "中等留意", "warn"
+        return "风险偏高", "bear"
+
+    def _concise_phase(raw_phase: str) -> str:
+        text = str(raw_phase or "").strip()
+        replacements = (
+            ("第 5 浪（这轮行情的最后冲刺段）", "第 5 浪（末段冲刺）"),
+            ("第 4 浪（中段休整，消化前面涨跌）", "第 4 浪（中段休整）"),
+            ("第 3 浪（走势最猛的主升/主跌段）", "第 3 浪（主推阶段）"),
+            ("第 2 浪（刚开始的第一次回调/反弹）", "第 2 浪（首次回踩）"),
+            ("五浪刚走完（小心拐头）", "五浪末端（防转折）"),
+            ("来回拉锯的横盘磨人期", "区间横盘震荡"),
+            ("走势比较乱，还没看出标准波浪", "结构未明（震荡）"),
         )
-        conv_zh = _conviction_detail_zh(item)
+        for old, new in replacements:
+            text = text.replace(old, new)
+        if "已冲出下降通道上沿" in text:
+            head = text.split("（", 1)[0].strip()
+            return f"{head} · 已破下降通道"
+        return text or "常规震荡"
+
+    def _concise_divergence(item: dict[str, Any]) -> str | None:
+        if not item.get("quant_wave_divergence"):
+            return None
+        qb = int(item.get("quant_bias") or 0)
+        if qb > 0:
+            return "量价模型偏多而原有波浪偏空，暂不追空，待站稳上方边界再顺势转多。"
+        if qb < 0:
+            return "量价模型偏空而原有波浪偏多，避免盲目追高，跌破下方边界再转防守。"
+        return str(item.get("divergence_note") or "") or None
+
+    def _compact_action_pair(pb: dict[str, Any], item: dict[str, Any], row: dict[str, Any]) -> tuple[str, str]:
+        """Distill verbose playbook clauses into two crisp, non-repetitive plain-Chinese sentences."""
+        q10 = float(item["q10_price"])
+        q50 = float(item["q50_price"])
+        q90 = float(item["q90_price"])
+        inv = item.get("invalidation_raw_price")
+        bias = int(pb.get("plan_a_bias") or 0)
+        inv_s = f"{float(inv):,.0f}" if (inv is not None and math.isfinite(float(inv))) else None
+
+        if bias > 0:
+            up_mid = max(q50, anchor_close * 1.004)
+            main_txt = f"收盘守稳 {q10:,.0f} 上方，关注向 {up_mid:,.0f}～{q90:,.0f} 推进，顺势持有并逢高分批止盈。"
+            inv_part = f"（跌破 {inv_s} 则大结构失效）" if (inv_s and abs(float(inv) - q10) > 1.0) else ""
+            alt_txt = f"若上攻乏力且收盘跌破 {q10:,.0f}，停止追多并转入防守减仓{inv_part}。"
+            return main_txt, alt_txt
+        if bias < 0:
+            main_txt = f"反弹受压于 {q90:,.0f} 下方、回落跌破 {q10:,.0f}，确认偏弱延续，以防守偏空为主。"
+            inv_part = f"（远期大浪失效位 {inv_s}）" if (inv_s and abs(float(inv) - q90) > 1.0) else ""
+            alt_txt = f"若收盘站稳 {q90:,.0f} 上方，停止看空并顺势切换偏多思路{inv_part}。"
+            return main_txt, alt_txt
+        main_txt = f"收盘有效站稳 {q90:,.0f} 上方可视为向上突破；位于 {q10:,.0f}～{q90:,.0f} 区间内保持观望。"
+        alt_txt = f"收盘跌破 {q10:,.0f} 下方则转弱防守，未突破边界前不提前预判方向。"
+        return main_txt, alt_txt
+
+    def _exec_line(tag: str, role: str, item: dict[str, Any], pb: dict[str, Any], *, is_month: bool = False) -> str:
+        dir_w, tone = _plain_direction_word(item)
+        lo_s, hi_s = f"{item['q10_price']:,.0f}", f"{item['q90_price']:,.0f}"
+        bp = item.get("p_downside_breach")
+        sp = item.get("barrier_stop_price")
+        risk_lbl, _ = _breach_level_zh(bp)
+        stop_part = f"，防守支撑 {sp:,.0f}（破位{_fmt_pct(bp, 0)}·{risk_lbl}）" if (bp is not None and sp is not None) else ""
+        if is_month:
+            desc = f"大框架偏向<b>{html.escape(dir_w)}</b>，预计大范围在 <b>{lo_s}～{hi_s}</b> 运行{stop_part}；月度侧重把握大区间与破位风控。"
+        else:
+            div_hint = "；<span class='tone-warn'>量价与数浪存在分歧，以关键位突破为准</span>" if item.get("quant_wave_divergence") else ""
+            desc = f"倾向<b>{html.escape(dir_w)}</b>，预计在 <b>{lo_s}～{hi_s}</b> 区间波动{stop_part}{div_hint}。"
+        return (
+            f'<div class="summary-item">'
+            f'<div class="summary-head"><span class="dot-tone tone-bg-{tone}"></span>'
+            f'<b>{html.escape(tag)}</b><span class="summary-role">{html.escape(role)}</span></div>'
+            f'<div class="summary-text">{desc}</div>'
+            f"</div>"
+        )
+
+    summary_html = "".join(
+        [
+            _exec_line("未来 1 天", "短线择时防雷", h1, playbooks.get("1", {})),
+            _exec_line("未来 1 周", "核心方向参考", h5, playbooks.get("5", {})),
+            _exec_line("未来 1 个月", "月度区间格局", h21, playbooks.get("21", {}), is_month=True),
+        ]
+    )
+
+    def _kpi_card(
+        title: str,
+        subtitle: str,
+        item: dict[str, Any],
+        *,
+        featured: bool = False,
+    ) -> str:
+        dir_w, tone = _plain_direction_word(item)
+        act_lbl, act_tone = _plain_action_badge(item)
+        p_up = float(item.get("p_up") if item.get("p_up") is not None else 0.5)
+        p_dn = float(item.get("p_down") if item.get("p_down") is not None else (1.0 - p_up))
+        up_pct = max(0.0, min(100.0, p_up * 100.0))
+        dn_pct = max(0.0, min(100.0, p_dn * 100.0))
+
         breach_p = item.get("p_downside_breach")
         stop_p = item.get("barrier_stop_price")
-        div_note = item.get("divergence_note")
-        extra_rows = f'<div class="card-row">今日出手建议：<b>{html.escape(act_zh)}</b></div>'
-        if conv_zh:
-            extra_rows += f'<div class="card-row">信号排位：<b>{html.escape(conv_zh)}</b></div>'
-        if breach_p is not None and math.isfinite(breach_p):
-            rail_lbl = "支撑轨" if item.get("barrier_target_mode") == "support_breach" else "轨"
-            stop_txt = f"（{rail_lbl} {_fmt_price(stop_p)}）" if (stop_p is not None and math.isfinite(stop_p)) else ""
-            bv = item.get("barrier_verified")
-            weak_note = (
-                "·近期区分度偏弱，仅供参考"
-                if bv is False
-                else ("·未启用回测核验" if bv is None else "")
-            )
-            extra_rows += f'<div class="card-row">路径破位警报率：<b>{_fmt_pct(breach_p)}</b>{html.escape(stop_txt + weak_note)}</div>'
-        if div_note:
-            extra_rows += (
-                f'<div class="card-row" style="color:#fcd34d;margin-top:4px">'
-                f'⚡ <b>量价与数浪分歧：</b>{html.escape(div_note)}</div>'
-            )
+        risk_lbl, risk_tone = _breach_level_zh(breach_p)
+        bv = item.get("barrier_verified")
+        bv_note = (
+            " · 近期区分度偏弱"
+            if bv is False
+            else (" · 未启用回测核验" if bv is None else "")
+        )
+        rail_lbl = "支撑轨" if item.get("barrier_target_mode") == "support_breach" else "破位轨"
+        stop_sub = (
+            f"{rail_lbl} {stop_p:,.0f}{bv_note}"
+            if (stop_p is not None and math.isfinite(stop_p))
+            else (bv_note.lstrip(" ·") or "暂无参考轨")
+        )
+        breach_val = f"{_fmt_pct(breach_p)} · {risk_lbl}" if (breach_p is not None and math.isfinite(breach_p)) else "—"
+
         inv_val = item.get("invalidation_raw_price")
         far_inv = (
             inv_val is not None
@@ -1127,68 +1250,205 @@ def render_html_chart(
             and anchor_close > 0.0
             and abs(float(inv_val) - anchor_close) / anchor_close > 0.08
         )
-        inv_hint = (
-            ' <span style="color:#94a3b8;font-size:11px">（远期浪型起点，非短线止损）</span>'
-            if far_inv
-            else ' <span style="color:#94a3b8;font-size:11px">（浪型作废边界）</span>'
+        inv_tag = "远期大浪作废线（非短线止损）" if far_inv else "当前浪型作废边界"
+        div_short = _concise_divergence(item)
+        div_html = (
+            f'<div class="div-callout"><span>⚡ 量价与数浪分歧：</span>{html.escape(div_short)}</div>'
+            if div_short
+            else ""
         )
-        inv_col = "#cbd5e1" if far_inv else "#fb7185"
-        return (
-            f'<div class="card" style="border-top:3px solid {accent}">'
-            f'<div class="card-title">{html.escape(title)} · 到 {html.escape(item["target_date"])}</div>'
-            f'<div class="card-main" style="color:{accent}">{html.escape(item["signal_zh"])}</div>'
-            f'<div class="card-row">涨 <b>{_fmt_pct(item["p_up"])}</b> / 跌 <b>{_fmt_pct(item["p_down"])}</b></div>'
-            f'{extra_rows}'
-            f'<div class="card-row">八成落在这个范围：<b>{_fmt_price(item["q10_price"])}</b> ～ <b>{_fmt_price(item["q90_price"])}</b></div>'
-            f'<div class="card-row">波浪结构失效位：<b style="color:{inv_col}">{_fmt_price(inv_val)}</b>{inv_hint}</div>'
-            f'<div class="card-sub">{html.escape(ho_txt)}</div>'
-            f"</div>"
-        )
+        feat_cls = " spotlight-card border-beam-card" if featured else " spotlight-card"
+        feat_pill = '<span class="feat-tag">主力周期</span>' if featured else ""
+        beam_dom = '<div class="border-beam" aria-hidden="true"></div>' if featured else ""
 
-    radar_col = "#ef4444" if radar["stage"] >= 3 else ("#f59e0b" if radar["stage"] >= 1 else "#22c55e")
-    radar_card = (
-        f'<div class="card" style="border-top:3px solid {radar_col}">'
-        f'<div class="card-title">防见顶/见底陷阱雷达</div>'
-        f'<div class="card-main" style="color:{radar_col}">{html.escape(_radar_badge(radar["stage"]))}</div>'
-        f'<div class="card-row">{html.escape(radar["stage_zh"])}</div>'
-        f'<div class="card-sub">{html.escape(radar["volume_status_zh"])}</div>'
-        f"</div>"
-    )
+        return (
+            f'<div class="bento-card{feat_cls}" data-horizon-card="{int(item["horizon"])}">'
+            f'{beam_dom}'
+            f'<div class="card-top">'
+            f'<div><div class="card-kicker">{html.escape(title)} {feat_pill}</div>'
+            f'<div class="card-date">{html.escape(subtitle)} · 截至 {html.escape(item["target_date"])}</div></div>'
+            f'<span class="action-pill tone-pill-{act_tone}">{html.escape(act_lbl)}</span>'
+            f'</div>'
+            f'<div class="card-verdict tone-{tone}">{html.escape(dir_w)}</div>'
+            f'<div class="prob-wrap">'
+            f'<div class="prob-labels"><span class="tone-bull">看涨 {up_pct:.1f}%</span><span class="tone-bear">看跌 {dn_pct:.1f}%</span></div>'
+            f'<div class="prob-bar"><div class="prob-up" style="width:{up_pct:.1f}%"></div><div class="prob-dn" style="width:{dn_pct:.1f}%"></div></div>'
+            f'</div>'
+            f'<div class="metric-grid">'
+            f'<div class="metric-tile" title="基于历史统计校准的常规波动上下沿，大多数正常行情落在此区间内">'
+            f'<div class="metric-label">预计波动范围</div>'
+            f'<div class="metric-val mono">{item["q10_price"]:,.0f} ～ {item["q90_price"]:,.0f}</div>'
+            f'<div class="metric-sub">区间中轴 {item["q50_price"]:,.0f}</div>'
+            f'</div>'
+            f'<div class="metric-tile">'
+            f'<div class="metric-label">短期破位风险</div>'
+            f'<div class="metric-val tone-{risk_tone}">{html.escape(breach_val)}</div>'
+            f'<div class="metric-sub">{html.escape(stop_sub)}</div>'
+            f'</div>'
+            f'</div>'
+            f'{div_html}'
+            f'<div class="card-foot">'
+            f'<span>波浪结构失效位 <b class="mono">{_fmt_price(inv_val)}</b></span>'
+            f'<span class="foot-hint">{html.escape(inv_tag)}</span>'
+            f'</div>'
+            f'</div>'
+        )
 
     cards_html = "".join(
         [
-            _kpi_card("未来 1 天", h1),
-            _kpi_card("未来 1 周（5交易日）", h5),
-            _kpi_card("未来 1 个月（21交易日）", h21),
-            radar_card,
+            _kpi_card("未来 1 天", "短线择时", h1),
+            _kpi_card("未来 1 周", "5 个交易日", h5, featured=True),
+            _kpi_card("未来 1 个月", "21 个交易日", h21),
         ]
     )
 
-    checklist = payload.get("turning_point_checklist") or []
-    def _chk_div_html(row_item: dict[str, Any]) -> str:
-        dn = row_item.get("divergence_note")
-        if not dn:
-            return ""
-        return f'<div style="color:#fcd34d;margin-top:4px;font-size:12px">⚡ <b>分歧提醒：</b>{html.escape(str(dn))}</div>'
-
-    chk_rows_html = "".join(
-        f"<tr>"
-        f"<td class='mono'>{html.escape(r['date'])}</td>"
-        f"<td style='white-space:nowrap'><div style='margin-bottom:3px;font-weight:600'>{html.escape(r['scope'])}</div><span class='pill'>{html.escape(r['tag'])}</span></td>"
-        f"<td class='ok'>{html.escape(r['normal_if'])}{_chk_div_html(r)}</td>"
-        f"<td class='sw'>{html.escape(r['switch_if'])}</td>"
-        f"</tr>"
-        for r in checklist
-    )
-    checklist_block = (
-        f'<div class="chk-box">'
-        f'<div class="chk-title">变盘时间验收打卡表（到了那天直接对照：正常继续剧本 A；没达标立刻切剧本 B；夹在中间继续观望）</div>'
-        f'<table class="chk-tbl"><thead><tr>'
-        f'<th>变盘时间窗</th><th>周期 / 节点</th><th>符合特征 = 正常（继续剧本 A）</th><th>没达标 / 反着走 = 立刻切剧本 B</th>'
-        f'</tr></thead><tbody>{chk_rows_html}</tbody></table>'
+    radar_stage = int(radar.get("stage") or 0)
+    radar_tone = "bear" if radar_stage >= 3 else ("warn" if radar_stage >= 1 else "bull")
+    radar_short = "高危预警" if radar_stage >= 3 else ("留意过热" if radar_stage >= 1 else "正常")
+    radar_banner = (
+        f'<div class="alert-strip tone-strip-{radar_tone}">'
+        f'<b>过热反转提示（{html.escape(radar_short)}）：</b>{html.escape(str(radar.get("stage_zh") or ""))}'
         f'</div>'
+        if radar_stage >= 1
+        else ""
+    )
+
+    chk_rows_html = ""
+    for r in checklist:
+        h_s = str(r["horizon"])
+        pb = playbooks.get(h_s, {})
+        it_row = payload["horizons"][h_s]
+        phase_s = _concise_phase(pb.get("current_phase_short", ""))
+        main_s, alt_s = _compact_action_pair(pb, it_row, r)
+        div_short = _concise_divergence(it_row)
+        div_tag_html = f'<div class="tbl-div">⚡ {html.escape(div_short)}</div>' if div_short else ""
+        chk_rows_html += (
+            f"<tr>"
+            f"<td class='mono time-col'><div>{html.escape(r['date'])}</div>"
+            f"<div class='time-sub'>{html.escape(r['scope'])} · <span class='node-tag'>{html.escape(r['tag'])}</span></div></td>"
+            f"<td class='phase-col'>{html.escape(phase_s)}</td>"
+            f"<td class='ok'>{html.escape(main_s)}{div_tag_html}</td>"
+            f"<td class='sw'>{html.escape(alt_s)}</td>"
+            f"</tr>"
+        )
+
+    checklist_block = (
+        f'<section class="glass-panel">'
+        f'<div class="sec-head"><div><h2>关键节点与应对方案</h2>'
+        f'<p>到达观察窗口直接对照价位：符合主方案顺势持有；触及切换条件及时转向；介于两者之间耐心观望。</p></div></div>'
+        f'<div class="tbl-wrap"><table class="chk-tbl"><thead><tr>'
+        f'<th>观察窗口与节点</th><th>当前波段</th><th>顺势主方案</th><th>反向切换条件</th>'
+        f'</tr></thead><tbody>{chk_rows_html}</tbody></table></div>'
+        f'</section>'
         if chk_rows_html
         else ""
+    )
+
+    # Structured machine-readable DOM audit trail & collapsed drawer at footer (zero visual noise, 100% lossless!)
+    def _attr_num(val: Any) -> str:
+        if val is None:
+            return ""
+        try:
+            f = float(val)
+            return f"{f:.6f}" if math.isfinite(f) else ""
+        except (TypeError, ValueError):
+            return ""
+
+    horizon_audit_articles: list[str] = []
+    audit_table_rows: list[str] = []
+    for h_s in ("1", "5", "21"):
+        it = payload["horizons"][h_s]
+        bt = it.get("backtest") or {}
+        ho_summary = (bt_sum.get("horizons", {}).get(h_s, {}).get("holdout", {}).get(it["model_arm"], {})) if isinstance(bt_sum, dict) else {}
+        ho_bar = ho_summary.get("downside_barrier") or {}
+        deg_pri = payload["degrees"].get(it["anchor_degree"], {}).get("primary", {})
+        analogs = it.get("historical_analogs") or {}
+        horizon_audit_articles.append(
+            f'<article data-role="horizon-record" '
+            f'data-horizon="{html.escape(h_s)}" '
+            f'data-target-date="{html.escape(str(it.get("target_date") or ""))}" '
+            f'data-model-arm="{html.escape(str(it.get("model_arm") or ""))}" '
+            f'data-signal="{html.escape(str(it.get("signal_zh") or ""))}" '
+            f'data-action="{html.escape(str(it.get("selective_action") or ""))}" '
+            f'data-rank-tier="{html.escape(str(it.get("meta_rank_tier") or ""))}" '
+            f'data-p-up="{_attr_num(it.get("p_up"))}" '
+            f'data-p-down="{_attr_num(it.get("p_down"))}" '
+            f'data-q10="{_attr_num(it.get("q10_price"))}" '
+            f'data-q50="{_attr_num(it.get("q50_price"))}" '
+            f'data-q90="{_attr_num(it.get("q90_price"))}" '
+            f'data-breach-prob="{_attr_num(it.get("p_downside_breach"))}" '
+            f'data-stop-price="{_attr_num(it.get("barrier_stop_price"))}" '
+            f'data-barrier-mode="{html.escape(str(it.get("barrier_target_mode") or ""))}" '
+            f'data-barrier-verified="{html.escape(str(it.get("barrier_verified")))}" '
+            f'data-invalidation-price="{_attr_num(it.get("invalidation_raw_price"))}" '
+            f'data-wave-phase="{html.escape(str(deg_pri.get("phase") or ""))}" '
+            f'data-wave-dir="{html.escape(str(deg_pri.get("direction") or ""))}" '
+            f'data-holdout-accuracy="{_attr_num(bt.get("holdout_accuracy"))}" '
+            f'data-holdout-brier="{_attr_num(bt.get("holdout_brier"))}" '
+            f'data-holdout-coverage="{_attr_num(bt.get("holdout_interval_coverage_80"))}" '
+            f'data-barrier-auc="{_attr_num(ho_bar.get("roc_auc"))}">'
+            f'</article>'
+        )
+        b_auc_txt = f"{float(ho_bar['roc_auc']):.3f}" if ho_bar.get("roc_auc") is not None else "—"
+        audit_table_rows.append(
+            f"<tr>"
+            f"<td class='mono'>{h_s}d ({html.escape(str(it.get('target_date') or ''))})</td>"
+            f"<td class='mono'>{html.escape(str(it.get('model_arm') or ''))}</td>"
+            f"<td class='mono'>{_fmt_pct(it.get('p_up'))} / {_fmt_pct(it.get('p_down'))}</td>"
+            f"<td class='mono'>{_fmt_price(it.get('q10_price'))} / {_fmt_price(it.get('q50_price'))} / {_fmt_price(it.get('q90_price'))}</td>"
+            f"<td class='mono'>{_fmt_pct(it.get('p_downside_breach'))} @ {_fmt_price(it.get('barrier_stop_price'))}</td>"
+            f"<td class='mono'>{_fmt_pct(bt.get('holdout_accuracy'))} · Cov {_fmt_pct(bt.get('holdout_interval_coverage_80'))} · B-AUC {b_auc_txt}</td>"
+            f"<td class='mono'>n={analogs.get('n_days', 0)} ({analogs.get('distinct_episodes', 0)}段)</td>"
+            f"</tr>"
+        )
+
+    # Lossless JSON audit snapshot embedded inside DOM (escaped cleanly against </script>)
+    audit_payload_json = json.dumps(payload, ensure_ascii=False, allow_nan=False).replace("</", "<\\/")
+
+    sync_note = (payload.get("sync_info") or {}).get("status_note_zh")
+    sync_status_badge = (
+        f'<span class="shimmer-pill" title="{html.escape(sync_note)}"><span class="pulse-dot tone-bg-bull"></span>前置同步已完成</span>'
+        if sync_note
+        else '<span class="shimmer-pill"><span class="pulse-dot tone-bg-info"></span>本地最新快照</span>'
+    )
+    contract_txt = str(payload.get("contract") or "NQ1!")
+    eff = html.escape(payload["effective_date"])
+    close_txt = html.escape(_fmt_price(anchor_close))
+
+    audit_footer_html = (
+        f'<details class="audit-drawer" data-role="audit-drawer">'
+        f'<summary>回溯留痕与量化审计记录（默认收起 · 供程序按 <code>data-role="audit-trail"</code> 提取复盘）</summary>'
+        f'<section id="audit-trail" class="audit-body" '
+        f'data-role="audit-trail" '
+        f'data-schema="violet-nas-audit-v1" '
+        f'data-forecast-id="{html.escape(str(payload.get("id") or ""))}" '
+        f'data-effective-date="{eff}" '
+        f'data-created-at="{html.escape(str(payload.get("created_at") or ""))}" '
+        f'data-contract="{html.escape(contract_txt)}" '
+        f'data-anchor-close="{_attr_num(anchor_close)}" '
+        f'data-code-sha256="{html.escape(str(payload.get("wave_code_sha256") or ""))}" '
+        f'data-market-sha256="{html.escape(str(payload.get("market_sha256") or ""))}" '
+        f'data-context-fingerprint="{html.escape(str(payload.get("context_fingerprint") or ""))}" '
+        f'data-context-mode="{html.escape(str(payload.get("context_mode") or ""))}" '
+        f'data-backtest-study-id="{html.escape(bt_study_id)}">'
+        f'<div class="audit-meta-grid">'
+        f'<div><span>Forecast ID</span><b class="mono">{html.escape(str(payload.get("id") or ""))}</b></div>'
+        f'<div><span>合约 / 时点</span><b class="mono">{html.escape(contract_txt)} · {eff}</b></div>'
+        f'<div><span>回测研究 ID</span><b class="mono">{html.escape(bt_study_id or "skipped")}</b></div>'
+        f'<div><span>代码指纹</span><b class="mono">{html.escape(str(payload.get("wave_code_sha256") or "")[:16])}</b></div>'
+        f'<div><span>行情指纹</span><b class="mono">{html.escape(str(payload.get("market_sha256") or "override")[:16])}</b></div>'
+        f'<div><span>上下文指纹</span><b class="mono">{html.escape(str(payload.get("context_fingerprint") or ""))}</b></div>'
+        f'</div>'
+        + (f'<div class="audit-note"><b>前置数据同步：</b>{html.escape(sync_note)}</div>' if sync_note else "")
+        + (f'<div class="audit-note"><b>成交量说明：</b>{html.escape(str(payload["volume_warning"]))}</div>' if payload.get("volume_warning") else "")
+        + f'<div class="audit-note"><b>过热雷达明细：</b>{html.escape(str(radar.get("stage_zh") or ""))} ｜ {html.escape(str(radar.get("volume_status_zh") or ""))}</div>'
+        + f'<div class="tbl-wrap"><table class="audit-tbl"><thead><tr>'
+        f'<th>周期</th><th>模型</th><th>涨/跌概率</th><th>q10 / q50 / q90</th><th>破位风险@支撑轨</th><th>近2年闭卷验证</th><th>历史相似段</th>'
+        f'</tr></thead><tbody>{"".join(audit_table_rows)}</tbody></table></div>'
+        f'<div hidden aria-hidden="true" data-role="horizon-records">{"".join(horizon_audit_articles)}</div>'
+        f'<script type="application/json" id="forecast-audit-json" data-role="audit-json">{audit_payload_json}</script>'
+        f'</section>'
+        f'</details>'
     )
 
     meta_json = json.dumps(
@@ -1201,79 +1461,715 @@ def render_html_chart(
             },
         },
         ensure_ascii=False,
-    )
-    eff = html.escape(payload["effective_date"])
-    close_txt = html.escape(_fmt_price(anchor_close))
+    ).replace("</", "<\\/")
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>纳指 100 期货（NQ1!）波浪策略与变盘图 — {eff}</title>
+<title>纳指 100（NQ1!）行情预判 — {eff}</title>
 <style>
+  :root {{
+    --bg: #030712;
+    --surface: rgba(10, 17, 32, 0.78);
+    --surface-solid: #0a1120;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(56, 189, 248, 0.34);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --bull: #34d399;
+    --bear: #fb7185;
+    --warn: #fbbf24;
+    --info: #38bdf8;
+    --accent: #22d3ee;
+  }}
   * {{ box-sizing: border-box; }}
-  body {{ margin: 0; padding: 20px; background: #020617; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }}
-  .wrap {{ max-width: 1200px; margin: 0 auto; }}
-  .hdr {{ display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }}
-  .hdr h1 {{ margin: 0; font-size: 21px; color: #f8fafc; }}
-  .hdr .meta {{ color: #94a3b8; font-size: 13px; }}
-  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(255px, 1fr)); gap: 12px; margin-bottom: 14px; }}
-  .card {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 14px; }}
-  .card-title {{ font-size: 12px; color: #94a3b8; margin-bottom: 6px; }}
-  .card-main {{ font-size: 17px; font-weight: 700; margin-bottom: 6px; }}
-  .card-row {{ font-size: 13px; color: #cbd5e1; margin: 3px 0; }}
-  .card-sub {{ font-size: 12px; color: #94a3b8; margin-top: 6px; }}
-  .panel {{ margin-bottom: 14px; position: relative; }}
-  .legend {{ display: flex; flex-wrap: wrap; gap: 12px 16px; font-size: 12px; color: #cbd5e1; background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 10px 14px; }}
-  .legend-note {{ width: 100%; font-size: 11.5px; color: #94a3b8; padding-top: 6px; border-top: 1px solid #1e293b; }}
-  .dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }}
-  .chk-box {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; overflow-x: auto; }}
-  .chk-title {{ font-size: 14px; font-weight: 700; color: #f8fafc; margin-bottom: 10px; }}
-  .chk-tbl {{ width: 100%; border-collapse: collapse; font-size: 12.5px; line-height: 1.5; }}
-  .chk-tbl th {{ text-align: left; color: #94a3b8; font-weight: 600; padding: 6px 8px; border-bottom: 1px solid #1e293b; white-space: nowrap; }}
-  .chk-tbl td {{ padding: 8px; border-bottom: 1px solid #1e293b; vertical-align: top; color: #e2e8f0; }}
+  html, body {{
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }}
+  /* Inspira UI Ambient Dot Background + Aurora Radial Glow */
+  body::before {{
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    background-image:
+      radial-gradient(ellipse 75% 42% at 50% -8%, rgba(56, 189, 248, 0.16), transparent 68%),
+      radial-gradient(ellipse 45% 32% at 86% 6%, rgba(99, 102, 241, 0.13), transparent 70%),
+      radial-gradient(rgba(148, 163, 184, 0.12) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 24px 24px;
+  }}
+  .wrap {{
+    position: relative;
+    z-index: 1;
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 24px 20px 36px;
+  }}
+  .mono {{
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }}
+  /* Inspira BlurReveal entrance */
+  @keyframes blurReveal {{
+    from {{ opacity: 0; transform: translateY(6px); filter: blur(4px); }}
+    to {{ opacity: 1; transform: translateY(0); filter: blur(0); }}
+  }}
+  @keyframes borderBeamSpin {{
+    from {{ transform: translate(-50%, -50%) rotate(0deg); }}
+    to {{ transform: translate(-50%, -50%) rotate(360deg); }}
+  }}
+  @keyframes shimmerSweep {{
+    0% {{ background-position: -180% 0; }}
+    100% {{ background-position: 180% 0; }}
+  }}
+  @keyframes pulseRing {{
+    0%, 100% {{ box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.45); }}
+    50% {{ box-shadow: 0 0 0 5px rgba(52, 211, 153, 0); }}
+  }}
+  .hdr {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px 16px;
+    margin-bottom: 16px;
+  }}
+  .hdr-title {{
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 10px;
+  }}
+  .hdr h1 {{
+    margin: 0;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    background: linear-gradient(120deg, #f8fafc 15%, #bae6fd 70%, #818cf8 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }}
+  .hdr-sub {{
+    font-size: 13px;
+    color: var(--muted);
+  }}
+  .hdr-pills {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }}
+  /* Inspira Shimmer Pill */
+  .shimmer-pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.20);
+    background: linear-gradient(110deg, rgba(15, 23, 42, 0.88) 40%, rgba(56, 189, 248, 0.16) 50%, rgba(15, 23, 42, 0.88) 60%);
+    background-size: 220% 100%;
+    animation: shimmerSweep 6s linear infinite;
+    backdrop-filter: blur(10px);
+  }}
+  .pulse-dot {{
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    display: inline-block;
+    animation: pulseRing 2.6s ease-in-out infinite;
+  }}
+  .dot-tone {{ width: 8px; height: 8px; border-radius: 999px; display: inline-block; flex: none; }}
+  .tone-bull {{ color: var(--bull); }}
+  .tone-bear {{ color: var(--bear); }}
+  .tone-warn {{ color: var(--warn); }}
+  .tone-neutral {{ color: #cbd5e1; }}
+  .tone-bg-bull {{ background: var(--bull); }}
+  .tone-bg-bear {{ background: var(--bear); }}
+  .tone-bg-warn {{ background: var(--warn); }}
+  .tone-bg-info {{ background: var(--info); }}
+  .tone-bg-neutral {{ background: #94a3b8; }}
+  .tone-pill-bull {{ color: #a7f3d0; background: rgba(16, 185, 129, 0.14); border-color: rgba(52, 211, 153, 0.35); }}
+  .tone-pill-bear {{ color: #fecdd3; background: rgba(244, 63, 94, 0.14); border-color: rgba(251, 113, 133, 0.35); }}
+  .tone-pill-warn {{ color: #fde68a; background: rgba(245, 158, 11, 0.14); border-color: rgba(251, 191, 36, 0.35); }}
+  .tone-pill-neutral {{ color: #cbd5e1; background: rgba(148, 163, 184, 0.12); border-color: rgba(148, 163, 184, 0.28); }}
+  .alert-strip {{
+    border-radius: 12px;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    font-size: 13px;
+    line-height: 1.5;
+    border: 1px solid rgba(251, 191, 36, 0.32);
+    background: rgba(245, 158, 11, 0.10);
+    color: #fde68a;
+  }}
+  .tone-strip-bear {{
+    border-color: rgba(251, 113, 133, 0.42);
+    background: rgba(244, 63, 94, 0.12);
+    color: #fecdd3;
+  }}
+  /* Inspira BorderBeam Hero Executive Summary */
+  .hero-summary {{
+    position: relative;
+    overflow: hidden;
+    border-radius: 16px;
+    padding: 1px;
+    margin-bottom: 16px;
+    background: rgba(148, 163, 184, 0.14);
+  }}
+  .hero-summary::before {{
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 160%;
+    aspect-ratio: 1 / 1;
+    background: conic-gradient(from 0deg, transparent 0deg, transparent 275deg, rgba(56, 189, 248, 0.85) 315deg, rgba(129, 140, 248, 0.75) 345deg, transparent 360deg);
+    animation: borderBeamSpin 9s linear infinite;
+    z-index: 0;
+  }}
+  .hero-inner {{
+    position: relative;
+    z-index: 1;
+    background: linear-gradient(180deg, rgba(12, 20, 38, 0.96), rgba(7, 13, 26, 0.96));
+    border-radius: 15px;
+    padding: 15px 18px;
+    backdrop-filter: blur(16px);
+  }}
+  .hero-kicker {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }}
+  .hero-kicker b {{
+    color: #e0f2fe;
+    font-size: 13px;
+    letter-spacing: 0.02em;
+  }}
+  .summary-grid {{
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }}
+  .summary-item {{
+    background: rgba(15, 23, 42, 0.56);
+    border: 1px solid rgba(148, 163, 184, 0.11);
+    border-radius: 11px;
+    padding: 10px 12px;
+  }}
+  .summary-head {{
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    margin-bottom: 5px;
+    color: #f8fafc;
+  }}
+  .summary-role {{
+    color: var(--dim);
+    font-size: 11.5px;
+    margin-left: auto;
+  }}
+  .summary-text {{
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: #cbd5e1;
+  }}
+  .summary-text b {{ color: #f8fafc; }}
+  /* Inspira Bento Grid + CardSpotlight */
+  .bento-grid {{
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
+  }}
+  .bento-card {{
+    position: relative;
+    overflow: hidden;
+    border-radius: 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: 16px 17px 14px;
+    backdrop-filter: blur(14px);
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    transition: border-color 0.25s ease, transform 0.25s ease;
+  }}
+  .bento-card:hover {{
+    border-color: rgba(56, 189, 248, 0.36);
+    transform: translateY(-1px);
+  }}
+  .spotlight-card::after {{
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    opacity: 0;
+    transition: opacity 0.28s ease;
+    background: radial-gradient(320px circle at var(--mx, 50%) var(--my, 50%), rgba(56, 189, 248, 0.13), transparent 62%);
+  }}
+  .spotlight-card:hover::after {{ opacity: 1; }}
+  .border-beam-card {{
+    border-color: rgba(56, 189, 248, 0.30);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.08), 0 12px 32px -16px rgba(14, 165, 233, 0.35);
+  }}
+  .border-beam {{
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, #38bdf8, #818cf8, transparent);
+    background-size: 200% 100%;
+    animation: shimmerSweep 4.2s linear infinite;
+  }}
+  .card-top {{
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+  }}
+  .card-kicker {{
+    font-size: 14px;
+    font-weight: 700;
+    color: #f8fafc;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }}
+  .feat-tag {{
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    color: #bae6fd;
+    background: rgba(56, 189, 248, 0.16);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }}
+  .card-date {{
+    font-size: 11.5px;
+    color: var(--dim);
+    margin-top: 2px;
+  }}
+  .action-pill {{
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }}
+  .card-verdict {{
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+  }}
+  .prob-wrap {{
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }}
+  .prob-labels {{
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }}
+  .prob-bar {{
+    display: flex;
+    height: 6px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: rgba(30, 41, 59, 0.9);
+    gap: 2px;
+  }}
+  .prob-up {{
+    background: linear-gradient(90deg, #10b981, #34d399);
+    border-radius: 999px 0 0 999px;
+  }}
+  .prob-dn {{
+    background: linear-gradient(90deg, #f43f5e, #fb7185);
+    border-radius: 0 999px 999px 0;
+  }}
+  .metric-grid {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }}
+  .metric-tile {{
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.10);
+    border-radius: 10px;
+    padding: 9px 10px;
+  }}
+  .metric-label {{
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }}
+  .metric-val {{
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #f8fafc;
+    line-height: 1.25;
+  }}
+  .metric-sub {{
+    font-size: 11px;
+    color: var(--dim);
+    margin-top: 3px;
+    line-height: 1.35;
+  }}
+  .div-callout {{
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: #fde68a;
+    background: rgba(245, 158, 11, 0.09);
+    border: 1px solid rgba(251, 191, 36, 0.25);
+    border-radius: 9px;
+    padding: 7px 10px;
+  }}
+  .div-callout span {{ font-weight: 600; }}
+  .card-foot {{
+    margin-top: auto;
+    padding-top: 9px;
+    border-top: 1px solid rgba(148, 163, 184, 0.10);
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    font-size: 11.5px;
+    color: var(--muted);
+  }}
+  .card-foot b {{ color: #e2e8f0; }}
+  .foot-hint {{ font-size: 11px; color: var(--dim); }}
+  /* Glass Panels for Table & Charts */
+  .glass-panel {{
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 16px 18px;
+    margin-bottom: 16px;
+    backdrop-filter: blur(14px);
+  }}
+  .sec-head {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 12px;
+  }}
+  .sec-head h2 {{
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    color: #f8fafc;
+  }}
+  .sec-head p {{
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+  }}
+  .tbl-wrap {{ overflow-x: auto; }}
+  .chk-tbl {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    line-height: 1.55;
+  }}
+  .chk-tbl th {{
+    text-align: left;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 7px 10px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    white-space: nowrap;
+  }}
+  .chk-tbl td {{
+    padding: 10px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+    vertical-align: top;
+  }}
   .chk-tbl tr:last-child td {{ border-bottom: none; }}
-  .chk-tbl .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; color: #fde047; font-weight: 600; }}
+  .time-col {{ white-space: nowrap; color: #fde047; font-weight: 600; }}
+  .time-sub {{ font-family: inherit; font-weight: 400; font-size: 11.5px; color: var(--muted); margin-top: 3px; }}
+  .node-tag {{
+    display: inline-block;
+    padding: 0 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    background: rgba(250, 204, 21, 0.12);
+    border: 1px solid rgba(250, 204, 21, 0.28);
+    color: #fde68a;
+  }}
+  .phase-col {{ color: #cbd5e1; white-space: nowrap; }}
   .chk-tbl .ok {{ color: #a7f3d0; }}
-  .chk-tbl .sw {{ color: #fdba74; }}
-  .pill {{ display: inline-block; white-space: nowrap; background: #1e293b; border: 1px solid #475569; color: #fde047; border-radius: 4px; padding: 1px 6px; font-size: 11px; }}
-  #tooltip {{ position: fixed; pointer-events: none; background: rgba(15, 23, 42, 0.97); border: 1px solid #334155; border-radius: 6px; padding: 8px 11px; font-size: 12px; line-height: 1.5; color: #f1f5f9; display: none; z-index: 99; max-width: 290px; }}
+  .chk-tbl .sw {{ color: #fed7aa; }}
+  .tbl-div {{
+    margin-top: 5px;
+    font-size: 11.5px;
+    color: #fde68a;
+  }}
+  /* Inspira Segmented Chart Tabs */
+  .tabs {{
+    display: inline-flex;
+    padding: 3px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    gap: 3px;
+  }}
+  .tab-btn {{
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }}
+  .tab-btn:hover {{ color: #f8fafc; }}
+  .tab-btn.active {{
+    color: #f8fafc;
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.24), rgba(99, 102, 241, 0.24));
+    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.35);
+  }}
+  .legend-bar {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-bottom: 12px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid rgba(148, 163, 184, 0.09);
+  }}
+  .dot {{ display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }}
+  .chart-stack {{ display: flex; flex-direction: column; gap: 14px; }}
+  .panel {{ position: relative; }}
+  .panel.is-hidden {{ display: none; }}
+  /* Quiet Footer Audit Drawer */
+  .audit-drawer {{
+    margin-top: 18px;
+    border-radius: 12px;
+    border: 1px solid rgba(148, 163, 184, 0.10);
+    background: rgba(10, 17, 32, 0.45);
+    color: var(--dim);
+    font-size: 12px;
+  }}
+  .audit-drawer > summary {{
+    cursor: pointer;
+    padding: 10px 14px;
+    list-style: none;
+    user-select: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--dim);
+    transition: color 0.2s ease;
+  }}
+  .audit-drawer > summary::-webkit-details-marker {{ display: none; }}
+  .audit-drawer > summary::before {{ content: "▸"; font-size: 11px; transition: transform 0.2s ease; }}
+  .audit-drawer[open] > summary::before {{ transform: rotate(90deg); }}
+  .audit-drawer > summary:hover {{ color: var(--muted); }}
+  .audit-drawer code {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: #7dd3fc;
+    background: rgba(56, 189, 248, 0.08);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }}
+  .audit-body {{
+    padding: 0 14px 14px;
+    border-top: 1px solid rgba(148, 163, 184, 0.08);
+    color: var(--muted);
+  }}
+  .audit-meta-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 8px;
+    padding: 10px 0;
+  }}
+  .audit-meta-grid div {{
+    background: rgba(15, 23, 42, 0.55);
+    border-radius: 8px;
+    padding: 7px 10px;
+    border: 1px solid rgba(148, 163, 184, 0.08);
+  }}
+  .audit-meta-grid span {{
+    display: block;
+    font-size: 10.5px;
+    color: var(--dim);
+    margin-bottom: 2px;
+  }}
+  .audit-meta-grid b {{ font-size: 11.5px; color: #cbd5e1; }}
+  .audit-note {{
+    font-size: 11.5px;
+    line-height: 1.5;
+    padding: 4px 0;
+    color: var(--muted);
+  }}
+  .audit-tbl {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.5px;
+    margin-top: 8px;
+  }}
+  .audit-tbl th, .audit-tbl td {{
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+    white-space: nowrap;
+  }}
+  .audit-tbl th {{ color: var(--dim); font-weight: 600; }}
+  .audit-tbl td {{ color: #cbd5e1; }}
+  #tooltip {{
+    position: fixed;
+    pointer-events: none;
+    background: rgba(7, 13, 26, 0.96);
+    border: 1px solid rgba(56, 189, 248, 0.30);
+    box-shadow: 0 14px 36px -12px rgba(0, 0, 0, 0.75);
+    border-radius: 10px;
+    padding: 9px 12px;
+    font-size: 12px;
+    line-height: 1.55;
+    color: #f1f5f9;
+    display: none;
+    z-index: 99;
+    max-width: 300px;
+    backdrop-filter: blur(12px);
+  }}
+  @media (max-width: 920px) {{
+    .summary-grid, .bento-grid {{ grid-template-columns: 1fr; }}
+  }}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="hdr">
-    <h1>纳指 100 期货（NQ1!）波浪策略与变盘图</h1>
-    <div class="meta">数据截止：{eff} · 最新收盘：{close_txt}（已去掉换合约假跳空）</div>
-  </div>
-  {(f'<div class="card" style="border-left:4px solid #38bdf8;margin-bottom:14px;color:#bae6fd;font-size:13px"><b>🔄 前置数据同步：</b>{html.escape((payload.get("sync_info") or {}).get("status_note_zh") or "")}</div>' if (payload.get("sync_info") or {}).get("status_note_zh") else "")}
-  {(f'<div class="card" style="border-left:4px solid #f59e0b;margin-bottom:14px;color:#fde68a"><b>⚠️ 离线降级告警：</b>{html.escape(payload["context_warning"])}</div>' if payload.get("context_warning") else "")}
-  <div class="grid">{cards_html}</div>
+  <header class="hdr">
+    <div class="hdr-title">
+      <h1>纳指 100 期货（NQ1!）行情预判</h1>
+      <span class="hdr-sub mono">{eff} 收盘 {close_txt} · {html.escape(contract_txt)}</span>
+    </div>
+    <div class="hdr-pills">
+      {sync_status_badge}
+      <span class="shimmer-pill"><span class="dot-tone tone-bg-{radar_tone}"></span>过热反转：{html.escape(radar_short)}</span>
+    </div>
+  </header>
+
+  {radar_banner}
+  {(f'<div class="alert-strip"><b>离线降级模式：</b>{html.escape(payload["context_warning"])}</div>' if payload.get("context_warning") else "")}
+
+  <section class="hero-summary" aria-label="今日核心提要">
+    <div class="hero-inner">
+      <div class="hero-kicker">
+        <b>今日核心提要</b>
+        <span>短线看择时防雷 · 1 周看核心方向 · 1 月看大区间</span>
+      </div>
+      <div class="summary-grid">{summary_html}</div>
+    </div>
+  </section>
+
+  <section class="bento-grid" aria-label="多周期预判卡片">{cards_html}</section>
+
   {checklist_block}
-  <div class="legend" style="margin-bottom:14px">
-    <span><i class="dot" style="background:#facc15"></i>黄线：波浪节奏（0→1→2→3→4→5）</span>
-    <span><i class="dot" style="background:#38bdf8"></i>浅蓝带：严格贴合拐点的艾略特平行通道（1-3∥2 / 2-4∥3）</span>
-    <span><i class="dot" style="background:#22d3ee"></i>青色扇形与竖标：各周期真实 80% 概率区间与中位线（q10～q90）</span>
-    <span><i class="dot" style="background:#fb923c"></i>青实线 / 橙虚线：剧本 A 主看 / 剧本 B 备选目标导向</span>
-    <span><i class="dot" style="background:#f59e0b"></i>琥珀短虚线：近期支撑破位轨（防短期破位风险）</span>
-    <span><i class="dot" style="background:#94a3b8"></i>全宽灰/红虚线：波浪结构失效位（整套浪型作废边界，非短线止损）</span>
-    <span><i class="dot" style="background:#fbbf24"></i>金色竖线：变盘验收日</span>
-    <div class="legend-note">提示：右侧「主看 / 备选」线仅连接当前收盘价与周期目标/变盘节点，不代表未来会逐日匀速直线波动；鼠标移到右侧「未来预测区」可查看每个周期的精确 80% 价格框与破位警报。</div>
-  </div>
-  <div class="panel">{daily_svg}</div>
-  <div class="panel">{weekly_svg}</div>
+
+  <section class="glass-panel" aria-label="波浪与通道交互图">
+    <div class="sec-head">
+      <div>
+        <h2>走势结构与目标路径图</h2>
+        <p>悬停历史 K 线查看当日价格；悬停右侧预测区查看各周期预计波动范围与防守参考位。</p>
+      </div>
+      <div class="tabs" role="tablist" aria-label="图表视图切换">
+        <button class="tab-btn active" type="button" data-tab="all">全部展开</button>
+        <button class="tab-btn" type="button" data-tab="daily">仅看日线</button>
+        <button class="tab-btn" type="button" data-tab="weekly">仅看周线</button>
+      </div>
+    </div>
+    <div class="legend-bar">
+      <span><i class="dot" style="background:#facc15"></i>波浪结构（0→5）</span>
+      <span><i class="dot" style="background:#38bdf8"></i>平行通道（锚点蓝圈）</span>
+      <span><i class="dot" style="background:#22d3ee"></i>预计波动范围与中轴</span>
+      <span><i class="dot" style="background:#fb923c"></i>青实线主看 / 橙虚线备选</span>
+      <span><i class="dot" style="background:#f59e0b"></i>短期支撑防守轨</span>
+      <span><i class="dot" style="background:#94a3b8"></i>波浪结构失效位</span>
+      <span><i class="dot" style="background:#fbbf24"></i>关键时间窗口</span>
+    </div>
+    <div class="chart-stack">
+      <div class="panel" data-panel="daily">{daily_svg}</div>
+      <div class="panel" data-panel="weekly">{weekly_svg}</div>
+    </div>
+  </section>
+
+  {audit_footer_html}
 </div>
 <div id="tooltip"></div>
 <script>
 (function() {{
   const DATA = {meta_json};
   const tip = document.getElementById('tooltip');
+
+  // Inspira CardSpotlight cursor-tracking glow
+  document.querySelectorAll('.spotlight-card').forEach(function(card) {{
+    card.addEventListener('mousemove', function(e) {{
+      const r = card.getBoundingClientRect();
+      card.style.setProperty('--mx', (e.clientX - r.left) + 'px');
+      card.style.setProperty('--my', (e.clientY - r.top) + 'px');
+    }});
+  }});
+
+  // Inspira Segmented Tabs for chart panels
+  document.querySelectorAll('.tab-btn').forEach(function(btn) {{
+    btn.addEventListener('click', function() {{
+      const mode = btn.getAttribute('data-tab');
+      document.querySelectorAll('.tab-btn').forEach(function(b) {{ b.classList.toggle('active', b === btn); }});
+      document.querySelectorAll('.panel[data-panel]').forEach(function(p) {{
+        const k = p.getAttribute('data-panel');
+        p.classList.toggle('is-hidden', mode !== 'all' && k !== mode);
+      }});
+    }});
+  }});
+
   function fmtP(v) {{
     return (v !== null && v !== undefined && isFinite(v)) ? Number(v).toLocaleString('en-US', {{minimumFractionDigits: 2, maximumFractionDigits: 2}}) : '—';
   }}
   function fmtPct(v) {{
     return (v !== null && v !== undefined && isFinite(v)) ? (Number(v) * 100).toFixed(1) + '%' : '—';
+  }}
+  function placeTip(e, fallbackW, fallbackH) {{
+    tip.style.display = 'block';
+    const tw = tip.offsetWidth || fallbackW;
+    const th = tip.offsetHeight || fallbackH;
+    let lx = e.clientX + 14;
+    if (lx + tw > window.innerWidth - 12) lx = Math.max(10, e.clientX - tw - 14);
+    let ty = e.clientY - 20;
+    if (ty + th > window.innerHeight - 10) ty = Math.max(10, window.innerHeight - th - 10);
+    tip.style.left = lx + 'px';
+    tip.style.top = Math.max(10, ty) + 'px';
   }}
   function bind(svgId, series, futureCount) {{
     const svg = document.getElementById(svgId);
@@ -1297,15 +2193,7 @@ def render_html_chart(
         const dtHdr = (b.start_date && b.start_date !== b.date) ? (b.start_date + ' ～ ' + b.date) : b.date;
         tip.innerHTML = '<b>' + dtHdr + '</b><br>开: ' + fmtP(b.open) + ' · 高: ' + fmtP(b.high) +
           '<br>低: ' + fmtP(b.low) + ' · 收: ' + fmtP(b.close);
-        tip.style.display = 'block';
-        const tw = tip.offsetWidth || 240;
-        const th = tip.offsetHeight || 90;
-        let lx = e.clientX + 14;
-        if (lx + tw > window.innerWidth - 12) lx = Math.max(10, e.clientX - tw - 14);
-        let ty = e.clientY - 20;
-        if (ty + th > window.innerHeight - 10) ty = Math.max(10, window.innerHeight - th - 10);
-        tip.style.left = lx + 'px';
-        tip.style.top = Math.max(10, ty) + 'px';
+        placeTip(e, 240, 90);
       }} else if (rawIdx >= series.length - 0.5 && fItems.length) {{
         const relOff = rawIdx - (series.length - 1);
         let best = fItems[0], bestDist = Math.abs(relOff - fItems[0].offset);
@@ -1318,25 +2206,17 @@ def render_html_chart(
         xh.setAttribute('x2', xp.toFixed(1));
         xh.setAttribute('visibility', 'visible');
         let htmlTip = '<b>' + best.label + '（' + best.date + '）</b>' +
-          '<br>方向概率：涨 ' + fmtPct(best.p_up) + ' / 跌 ' + fmtPct(best.p_down) +
-          '<br>80% 区间：' + fmtP(best.q10) + ' ～ ' + fmtP(best.q90) +
-          '<br>概率中位(q50)：' + fmtP(best.q50);
+          '<br>方向倾向：涨 ' + fmtPct(best.p_up) + ' / 跌 ' + fmtPct(best.p_down) +
+          '<br>预计波动范围：' + fmtP(best.q10) + ' ～ ' + fmtP(best.q90) +
+          '<br>区间中轴：' + fmtP(best.q50);
         if (best.primary_end !== null && best.primary_end !== undefined) {{
-          htmlTip += '<br>剧本 A 主看：' + fmtP(best.primary_end) + ' ｜ 剧本 B 备选：' + fmtP(best.alt_end);
+          htmlTip += '<br>顺势主看：' + fmtP(best.primary_end) + ' ｜ 反向备选：' + fmtP(best.alt_end);
         }}
         if (best.p_downside_breach !== null && best.p_downside_breach !== undefined) {{
-          htmlTip += '<br>支撑破位警报：' + fmtPct(best.p_downside_breach) + '（轨 ' + fmtP(best.barrier_stop_price) + '）';
+          htmlTip += '<br>短期破位风险：' + fmtPct(best.p_downside_breach) + '（支撑轨 ' + fmtP(best.barrier_stop_price) + '）';
         }}
         tip.innerHTML = htmlTip;
-        tip.style.display = 'block';
-        const tw = tip.offsetWidth || 290;
-        const th = tip.offsetHeight || 135;
-        let lx = e.clientX + 14;
-        if (lx + tw > window.innerWidth - 12) lx = Math.max(10, e.clientX - tw - 14);
-        let ty = e.clientY - 20;
-        if (ty + th > window.innerHeight - 10) ty = Math.max(10, window.innerHeight - th - 10);
-        tip.style.left = lx + 'px';
-        tip.style.top = Math.max(10, ty) + 'px';
+        placeTip(e, 295, 135);
       }} else {{
         xh.setAttribute('visibility', 'hidden');
         tip.style.display = 'none';

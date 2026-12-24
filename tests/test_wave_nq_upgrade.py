@@ -1306,13 +1306,19 @@ def test_wave_forecast_and_study_pruning_preserves_latest_and_referenced(tmp_pat
 
         fdir = wf_root / f"fc_{idx:02d}"
         fdir.mkdir(parents=True, exist_ok=True)
-        (fdir / "seal.json").write_text("{}", encoding="utf-8")
-        # Make newest forecast reference oldest study_00 to verify cross-reference protection!
+        # Verify both legacy forecast.json and new single-HTML chart.html data-backtest-study-id protect studies!
         ref_sid = "study_00" if idx == 4 else f"study_{idx:02d}"
-        (fdir / "forecast.json").write_text(
-            json.dumps({"backtest_summary": {"study_id": ref_sid}}),
-            encoding="utf-8",
-        )
+        if idx == 4:
+            (fdir / "chart.html").write_text(
+                f'<!DOCTYPE html><section data-role="audit-trail" data-backtest-study-id="{ref_sid}"></section>',
+                encoding="utf-8",
+            )
+        else:
+            (fdir / "seal.json").write_text("{}", encoding="utf-8")
+            (fdir / "forecast.json").write_text(
+                json.dumps({"backtest_summary": {"study_id": ref_sid}}),
+                encoding="utf-8",
+            )
 
     _promote_wave_symlink(wf_root, "fc_04")
     _promote_wave_symlink(ws_root, "study_04")
