@@ -19,6 +19,7 @@ from .adapters import (
 )
 from .ports import (
     ContextDataProvider,
+    InstrumentSpec,
     IntradayMicrostructureProvider,
     MarketDataProvider,
     OptionsDealerFlowProvider,
@@ -92,20 +93,25 @@ def _build_local_directory_bundle(
         series_mapping=options.get("series_mapping"),
         calendar=options.get("calendar"),
     )
+    default_nq = InstrumentSpec("NQ")
     intraday: IntradayMicrostructureProvider | None = options.get("intraday")
-    if intraday is None and find_local_optional_file(provider_dir, INTRADAY_SUMMARY_FILENAMES) is not None:
-        intraday = LocalDirectoryIntradayAdapter(
+    if intraday is None:
+        cand_intraday = LocalDirectoryIntradayAdapter(
             provider_dir,
             mapping=options.get("intraday_mapping"),
             calendar=options.get("calendar"),
         )
+        if find_local_optional_file(provider_dir, cand_intraday._candidate_files(default_nq)) is not None:
+            intraday = cand_intraday
     dealer_flow: OptionsDealerFlowProvider | None = options.get("dealer_flow")
-    if dealer_flow is None and find_local_optional_file(provider_dir, DEALER_FLOW_FILENAMES) is not None:
-        dealer_flow = LocalDirectoryDealerFlowAdapter(
+    if dealer_flow is None:
+        cand_dealer = LocalDirectoryDealerFlowAdapter(
             provider_dir,
             mapping=options.get("dealer_flow_mapping"),
             calendar=options.get("calendar"),
         )
+        if find_local_optional_file(provider_dir, cand_dealer._candidate_files(default_nq)) is not None:
+            dealer_flow = cand_dealer
     return ProviderBundle(market=mkt, context=ctx, intraday=intraday, dealer_flow=dealer_flow)
 
 

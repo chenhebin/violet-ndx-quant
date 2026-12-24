@@ -547,3 +547,17 @@ def test_build_jump_model_features_performance_3000_rows() -> None:
     assert len(out) == n
     assert out["jm_p_bear"].iloc[251:].notna().all()
     assert elapsed < 2.0, f"build_jump_model_features took {elapsed:.3f}s on 3,000 rows (limit 2.0s)"
+
+
+def test_review_l1_non_contiguous_segments_isolated() -> None:
+    """Regression test for L1: repeated segment IDs (0 -> 1 -> 0) and NaN gaps do not merge across breaks."""
+    rng = np.random.default_rng(771)
+    n = 360
+    close = 10000.0 * np.exp(np.cumsum(rng.normal(0.0003, 0.012, n)))
+    seg = np.array([0] * 140 + [1] * 80 + [0] * 140, dtype=object)
+    df = pd.DataFrame({"index_close": close, "segment": seg})
+
+    out = build_jump_model_features(df, min_train=90, retrain_cadence=21)
+    # The second segment-0 block starts at index 220; since min_train=90, indices 220..308 must be NaN (never merged with 0..139!).
+    assert out["jm_p_bear"].iloc[220:309].isna().all()
+    assert out["jm_p_bear"].iloc[309:].notna().all()

@@ -138,6 +138,9 @@ _PARENT_MODEL_FILES: tuple[str, ...] = (
     "regime.py",
     "intraday_proxy.py",
     "barrier_risk.py",
+    "providers/converters.py",
+    "providers/ports.py",
+    "providers/calendar.py",
 )
 
 
@@ -555,24 +558,24 @@ def predict_wave_arm(
                 bm = fitted.classifier.barrier_model
                 p_breach_arr = bm.predict_proba(nq_x)
                 bm_mode = getattr(bm, "target_mode", "triple_barrier")
-                stop_ret_raw = (
-                    float(feature_row.get(f"support_stop_ret_h{fitted.horizon}", np.nan))
-                    if bm_mode == "support_breach"
-                    else float("nan")
-                )
-                if np.isfinite(stop_ret_raw) and stop_ret_raw < 0.0:
-                    stop_ret = stop_ret_raw
+                result["p_downside_breach"] = float(p_breach_arr[0])
+                result["barrier_target_mode"] = bm_mode
+                if bm_mode == "support_breach":
+                    stop_ret_raw = float(feature_row.get(f"support_stop_ret_h{fitted.horizon}", np.nan))
+                    if np.isfinite(stop_ret_raw) and stop_ret_raw < 0.0:
+                        result["barrier_stop_return"] = float(stop_ret_raw)
+                        result["barrier_stop_price"] = float(anchor_close) * (1.0 + stop_ret_raw)
+                    else:
+                        result["barrier_stop_return"] = None
+                        result["barrier_stop_price"] = None
                 else:
                     sc_eff = max(
                         nq_sc if (nq_sc is not None and np.isfinite(nq_sc)) else 0.01 * np.sqrt(fitted.horizon),
                         0.002,
                     )
                     stop_ret = -float(bm.sl_mult) * sc_eff
-                    bm_mode = "triple_barrier"
-                result["p_downside_breach"] = float(p_breach_arr[0])
-                result["barrier_stop_return"] = float(stop_ret)
-                result["barrier_stop_price"] = float(anchor_close) * (1.0 + stop_ret)
-                result["barrier_target_mode"] = bm_mode
+                    result["barrier_stop_return"] = float(stop_ret)
+                    result["barrier_stop_price"] = float(anchor_close) * (1.0 + stop_ret)
             if fitted.classifier.meta_model is not None and nq_dis is not None:
                 mm = fitted.classifier.meta_model
                 meta_conf, sel_actions, conf_tiers = mm.predict_meta(
@@ -690,10 +693,13 @@ def _predict_batch(
                 )
             fallback_stop_ret = -float(bm.sl_mult) * sc_arr
             bm_mode = getattr(bm, "target_mode", "triple_barrier")
-            if bm_mode == "support_breach" and support_stop_ret_batch is not None:
-                valid_sup = np.isfinite(support_stop_ret_batch) & (support_stop_ret_batch < 0.0)
-                stop_ret_batch = np.where(valid_sup, support_stop_ret_batch, fallback_stop_ret)
-                barrier_mode_batch = ["support_breach" if bool(v) else "triple_barrier" for v in valid_sup]
+            if bm_mode == "support_breach":
+                if support_stop_ret_batch is not None:
+                    valid_sup = np.isfinite(support_stop_ret_batch) & (support_stop_ret_batch < 0.0)
+                    stop_ret_batch = np.where(valid_sup, support_stop_ret_batch, np.nan)
+                else:
+                    stop_ret_batch = np.full(n, np.nan, dtype=float)
+                barrier_mode_batch = ["support_breach"] * n
             else:
                 stop_ret_batch = fallback_stop_ret
                 barrier_mode_batch = ["triple_barrier"] * n
@@ -757,8 +763,12 @@ def _predict_batch(
         if p_breach_batch is not None and stop_ret_batch is not None:
             sr = float(stop_ret_batch[k])
             row["p_downside_breach"] = float(p_breach_batch[k])
-            row["barrier_stop_return"] = sr
-            row["barrier_stop_price"] = c_val * (1.0 + sr)
+            if np.isfinite(sr):
+                row["barrier_stop_return"] = sr
+                row["barrier_stop_price"] = c_val * (1.0 + sr)
+            else:
+                row["barrier_stop_return"] = None
+                row["barrier_stop_price"] = None
             if barrier_mode_batch is not None:
                 row["barrier_target_mode"] = barrier_mode_batch[k]
         if q_mat is not None:
@@ -1120,11 +1130,15 @@ def _score_arm(
             c_col, h_col, l_col = "close", "high", "low"
         seg_arr = mkt_reset["segment"].to_numpy() if "segment" in mkt_reset.columns else None
         avail_ns_mkt = parse_avail_ns(mkt_reset["available_at"]) if "available_at" in mkt_reset.columns else None
-        use_support_breach = (
-            "barrier_target_mode" in predictions.columns
-            and bool((predictions["barrier_target_mode"] == "support_breach").any())
-        )
-        if use_support_breach:
+        if "barrier_target_mode" in predictions.columns:
+            row_modes = predictions["barrier_target_mode"].fillna("triple_barrier").astype(str)
+        else:
+            row_modes = pd.Series("triple_barrier", index=predictions.index)
+        has_support = bool((row_modes == "support_breach").any())
+        has_triple = bool((row_modes != "support_breach").any())
+
+        truth_parts: list[pd.DataFrame] = []
+        if has_support:
             sb = compute_support_breach_labels(
                 mkt_reset[c_col].to_numpy(dtype=float),
                 mkt_reset[l_col].to_numpy(dtype=float),
@@ -1134,13 +1148,15 @@ def _score_arm(
                 avail_ns=avail_ns_mkt,
                 fit_idx=len(mkt_reset) - 1,
             )
-            tb_df = pd.DataFrame({"date": mkt_reset["date"], "downside_breach": sb["support_breach"]})
-            barrier_mode_label = "support_breach"
-        else:
-            if "barrier_stop_return" in predictions.columns and predictions["barrier_stop_return"].notna().any():
+            sb_df = pd.DataFrame({"date": mkt_reset["date"], "downside_breach": sb["support_breach"]})
+            sup_preds = predictions.loc[row_modes == "support_breach", ["date", "p_downside_breach"]]
+            truth_parts.append(sup_preds.merge(sb_df, on="date", validate="one_to_one"))
+        if has_triple:
+            tb_preds = predictions.loc[row_modes != "support_breach"]
+            if "barrier_stop_return" in tb_preds.columns and tb_preds["barrier_stop_return"].notna().any():
                 stop_map = pd.Series(
-                    -predictions["barrier_stop_return"].to_numpy(dtype=float) / 1.10,
-                    index=predictions["date"].to_numpy(),
+                    -tb_preds["barrier_stop_return"].to_numpy(dtype=float) / 1.10,
+                    index=tb_preds["date"].to_numpy(),
                 )
                 vol_scale_mkt = mkt_reset["date"].map(stop_map).to_numpy(dtype=float)
             else:
@@ -1167,8 +1183,20 @@ def _score_arm(
                 fit_idx=len(mkt_reset) - 1,
             )
             tb_df = pd.DataFrame({"date": mkt_reset["date"], "downside_breach": tb["downside_breach"]})
+            truth_parts.append(tb_preds[["date", "p_downside_breach"]].merge(tb_df, on="date", validate="one_to_one"))
+
+        if has_support and has_triple:
+            barrier_mode_label = "mixed"
+        elif has_support:
+            barrier_mode_label = "support_breach"
+        else:
             barrier_mode_label = "triple_barrier"
-        br_merged = predictions[["date", "p_downside_breach"]].merge(tb_df, on="date", validate="one_to_one")
+
+        br_merged = (
+            pd.concat(truth_parts, ignore_index=True)
+            if truth_parts
+            else pd.DataFrame(columns=["date", "p_downside_breach", "downside_breach"])
+        )
         br_valid = br_merged[
             br_merged["p_downside_breach"].notna() & br_merged["downside_breach"].notna()
         ]

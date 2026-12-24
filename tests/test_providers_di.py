@@ -489,3 +489,113 @@ def test_intraday_and_dealer_flow_converters_and_local_callback_di_adapters(tmp_
     assert isinstance(cb_d, OptionsDealerFlowProvider)
     assert len(cb_i.fetch_intraday_summary(InstrumentSpec("NQ"), "2026-12-16", "2026-12-17", tmp_path)) == 2
     assert len(cb_d.fetch_dealer_flow(InstrumentSpec("NQ"), "2026-12-16", "2026-12-17", tmp_path)) == 2
+
+
+def test_review_h1_h2_m1_m2_l5_phase3_converters_and_sync_persistence(tmp_path: Path) -> None:
+    """Regression suite for Wave-3A findings H1, H2, M1, M2, and L5."""
+    # H1: Mixed fractional-second available_at, unparseable available_at dropped (never backdated),
+    # and PIT revision vintages preserved across identical dates.
+    intraday_vintages = pd.DataFrame(
+        {
+            "date": ["2026-12-16", "2026-12-16", "2026-12-17", "2026-12-18"],
+            "ofi_ratio": [0.10, 0.25, -0.15, 0.40],
+            "available_at": [
+                "2026-12-16T23:30:00Z",
+                "2026-12-20T22:00:00Z",  # later revision vintage
+                "2026-12-17T23:45:00.500Z",  # fractional seconds
+                "CORRUPT_TS",  # must be dropped, never backdated to CME close
+            ],
+        }
+    )
+    conv_i = IntradaySummaryConverter().convert(intraday_vintages)
+    assert len(conv_i) == 3  # 2 vintages for Dec 16 + 1 for Dec 17; Dec 18 dropped
+    assert list(conv_i["date"]) == ["2026-12-16", "2026-12-16", "2026-12-17"]
+    assert conv_i.loc[2, "available_at"] == "2026-12-17T23:45:00+00:00"
+
+    dealer_vintages = pd.DataFrame(
+        {
+            "date": ["2026-12-16", "2026-12-16", "2026-12-17", "2026-12-18"],
+            "net_gex": [1.0, 2.0, -3.0, 4.0],
+            "available_at": [
+                "2026-12-16T23:30:00Z",
+                "2026-12-20T22:00:00Z",
+                "2026-12-17T23:45:00.500Z",
+                "BAD_TS",
+            ],
+        }
+    )
+    conv_d = DealerFlowConverter().convert(dealer_vintages)
+    assert len(conv_d) == 3
+    assert list(conv_d["date"]) == ["2026-12-16", "2026-12-16", "2026-12-17"]
+    assert conv_d.loc[2, "available_at"] == "2026-12-17T23:45:00+00:00"
+
+    # M1: Thanksgiving Thursday shifts Wednesday H.4.1 publication from Thursday to Friday 16:30 ET -> Sat 00:00Z
+    wk_raw = pd.DataFrame(
+        {
+            "observation_date": ["2024-11-20", "2024-11-27"],
+            "WALCL": [6900000.0, 6910000.0],
+        }
+    )
+    wk_out = WeeklyMacroReleaseConverter(release_lag_calendar_days=2).convert(
+        wk_raw, value_columns=("WALCL",), output_value_name="WALCL"
+    )
+    assert list(wk_out["AVAILABLE_AT"]) == ["2024-11-22T00:00:00Z", "2024-11-30T00:00:00Z"]
+
+    # M2: Sunday Globex minute bars (18:00-23:59 ET) must NOT emit a Sunday row or corrupt Monday overnight_ret
+    globex_bars = pd.DataFrame(
+        {
+            "timestamp": [
+                "2026-12-11T14:30:00Z",  # Fri 09:30 ET
+                "2026-12-11T20:59:00Z",  # Fri 15:59 ET (close = 100.0)
+                "2026-12-13T23:00:00Z",  # Sun 18:00 ET (Globex reopen)
+                "2026-12-14T04:59:00Z",  # Sun 23:59 ET (Globex midnight)
+                "2026-12-14T14:30:00Z",  # Mon 09:30 ET (open = 103.0 -> true Fri-to-Mon +3%)
+                "2026-12-14T20:59:00Z",  # Mon 15:59 ET (close = 104.0)
+            ],
+            "open": [99.0, 99.5, 101.0, 102.0, 103.0, 103.5],
+            "high": [100.0, 100.5, 102.0, 102.5, 104.0, 104.5],
+            "low": [98.5, 99.0, 100.5, 101.5, 102.5, 103.0],
+            "close": [99.5, 100.0, 101.5, 102.0, 103.5, 104.0],
+            "volume": [1000.0] * 6,
+        }
+    )
+    m_globex = IntradaySummaryConverter().convert(globex_bars)
+    assert list(m_globex["date"]) == ["2026-12-11", "2026-12-14"]
+    assert m_globex.loc[1, "overnight_ret"] == pytest.approx(103.0 / 100.0 - 1.0)
+
+    # L5: Mixed DST timezone offsets (-05:00 / -04:00) normalize cleanly without ValueError
+    dst_raw = pd.DataFrame(
+        {
+            "date": ["2026-03-06T16:00:00-05:00", "2026-03-09T16:00:00-04:00"],
+            "net_gex": [1.5, -1.2],
+        }
+    )
+    dst_out = DealerFlowConverter().convert(dst_raw)
+    assert list(dst_out["date"]) == ["2026-03-06", "2026-03-09"]
+
+    # H2: Instrument-prefixed Phase-3 discovery + end-to-end sync_nq_context persistence into snapshot & manifest
+    days, tables = _make_synthetic_vendor_universe(80)
+    vendor_dir = tmp_path / "vendor_prefixed_p3"
+    vendor_dir.mkdir()
+    for name, df in tables.items():
+        df.to_csv(vendor_dir / f"{name}.csv", index=False)
+    pd.DataFrame({"date": days, "ofi_ratio": np.linspace(-0.2, 0.2, len(days))}).to_csv(
+        vendor_dir / "nq_intraday_summary.csv", index=False
+    )
+    pd.DataFrame({"date": days, "net_gex": np.linspace(-1e9, 1e9, len(days))}).to_csv(
+        vendor_dir / "nq_gex.csv", index=False
+    )
+
+    bundle = resolve_providers("local", provider_dir=vendor_dir)
+    assert isinstance(bundle.intraday, LocalDirectoryIntradayAdapter)
+    assert isinstance(bundle.dealer_flow, LocalDirectoryDealerFlowAdapter)
+
+    proj = Project(tmp_path / "proj_p3_sync")
+    sync_res = nq_context.sync_nq_context(proj, start=days[0], end=days[-1], provider=bundle)
+    assert sync_res["sources"]["intraday_summary.parquet"]["ok"] is True
+    assert sync_res["sources"]["dealer_flow.parquet"]["ok"] is True
+    assert "intraday_summary.parquet" in sync_res["files"]
+    assert "dealer_flow.parquet" in sync_res["files"]
+    latest_dir = proj.data / "context" / "latest"
+    assert (latest_dir / "intraday_summary.parquet").is_file()
+    assert (latest_dir / "dealer_flow.parquet").is_file()

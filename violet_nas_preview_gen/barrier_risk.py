@@ -405,7 +405,8 @@ def compute_support_breach_labels(
     vol_ok = np.isfinite(med_vol) & (med_vol > 0.0) & np.isfinite(c) & (c > 0.0) & np.isfinite(roll_low)
     if np.any(vol_ok):
         mv_eff = np.maximum(med_vol[vol_ok], _MIN_VOL_FLOOR)
-        vol_stop = c[vol_ok] * (1.0 - float(sl_mult) * mv_eff * math.sqrt(float(h)))
+        vol_factor = np.maximum(1.0 - float(sl_mult) * mv_eff * math.sqrt(float(h)), 0.05)
+        vol_stop = c[vol_ok] * vol_factor
         sp = np.minimum(roll_low[vol_ok], vol_stop)
         stop_price[vol_ok] = sp
         stop_return[vol_ok] = sp / c[vol_ok] - 1.0
@@ -629,6 +630,7 @@ class AsymmetricBarrierRiskModel:
                 _CLIP_Z,
             )
             ze = self.orthogonalizer.transform(xb, xe)
+            ze = np.where(np.isfinite(xe), ze, 0.0)
             z = np.hstack([zb, ze])
         else:
             xf = np.where(np.isfinite(sub), sub, self.med[None, :])
@@ -772,7 +774,12 @@ def fit_asymmetric_barrier_model(
     seg_pref = np.asarray(market_segments).reshape(-1)[: cur_idx + 1] if market_segments is not None else None
 
     if y_breach_override is not None:
-        y_breach = np.asarray(y_breach_override, dtype=np.float64).reshape(-1)[: cur_idx + 1].copy()
+        y_ov_full = np.asarray(y_breach_override, dtype=np.float64).reshape(-1)
+        if y_ov_full.size < cur_idx + 1:
+            raise ValueError(
+                f"y_breach_override length {y_ov_full.size} must be >= fit_idx + 1 ({cur_idx + 1})"
+            )
+        y_breach = y_ov_full[: cur_idx + 1].copy()
         # Enforce strict endpoint maturity even on override labels
         y_breach[max(0, cur_idx - h + 1) :] = np.nan
         if avail_arr is not None:
@@ -896,6 +903,7 @@ def fit_asymmetric_barrier_model(
 
         ortho = OnlineOrthogonalizer().fit(xb_tr, xe_tr, sample_weight=w_tr_b, ridge_lam=25.0)
         ze_tr = ortho.transform(xb_tr, xe_tr)
+        ze_tr = np.where(fin_e, ze_tr, 0.0)
         act_e = has_obs_e & (~ortho.degenerate_mask_)
         if not np.all(act_e):
             ze_tr[:, ~act_e] = 0.0
@@ -928,6 +936,7 @@ def fit_asymmetric_barrier_model(
         xe_ca = x_sub_ca[:, extra_local]
         zb_ca = np.clip((np.where(np.isfinite(xb_ca), xb_ca, med[None, :]) - mu[None, :]) / sd[None, :], -_CLIP_Z, _CLIP_Z)
         ze_ca = ortho.transform(xb_ca, xe_ca)
+        ze_ca = np.where(np.isfinite(xe_ca), ze_ca, 0.0)
         z_ca = np.hstack([zb_ca, ze_ca])
     else:
         xf_ca = np.where(np.isfinite(x_sub_ca), x_sub_ca, med[None, :])

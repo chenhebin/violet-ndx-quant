@@ -478,6 +478,8 @@ def _fit_ortho_rsz_expert(
         shrink_lam,
         sign_constraints=sign_constraints,
     )
+    if inner.score_sd < 1e-8 or inner.cal_sd < 1e-8:
+        return None, None
     return _OrthoRszExpert(base_cols, extra_cols, ortho, inner), z_ev
 
 
@@ -1064,9 +1066,10 @@ def _fit_barrier_risk_model(
     fit_idx: int,
     hl: float,
     lam_r: float,
+    use_asymmetric: bool = True,
 ) -> NqBarrierRiskModel | AsymmetricBarrierRiskModel | None:
     col_idx = {name: i for i, name in enumerate(columns)}
-    if any(c in col_idx for c in BARRIER_CORE_FEATURES):
+    if use_asymmetric and any(c in col_idx for c in BARRIER_CORE_FEATURES):
         asym = fit_asymmetric_barrier_model(
             horizon=horizon,
             columns=columns,

@@ -75,12 +75,40 @@ def _normalize_iso_dates(series: pd.Series) -> pd.Series:
         unit = "ms" if float(vals.dropna().abs().median() or 0.0) > 1e11 else "s"
         dt = pd.to_datetime(vals, unit=unit, utc=True, errors="coerce")
         return dt.dt.strftime("%Y-%m-%d")
-    parsed = pd.to_datetime(series, errors="coerce", utc=False)
+    try:
+        parsed = pd.to_datetime(series, errors="coerce", utc=False)
+    except ValueError:
+        parsed = pd.to_datetime(series, format="mixed", errors="coerce", utc=True)
     if parsed.isna().all():
-        parsed = pd.to_datetime(series, errors="coerce", utc=True)
+        parsed = pd.to_datetime(series, format="mixed", errors="coerce", utc=True)
     if getattr(parsed.dt, "tz", None) is not None:
         parsed = parsed.dt.tz_convert("UTC")
     return parsed.dt.strftime("%Y-%m-%d")
+
+
+def _is_us_federal_holiday(day: date) -> bool:
+    """Return True if ``day`` is a US federal bank holiday that shifts Thursday H.4.1 to Friday."""
+    from .calendar import cme_equity_full_close_holidays
+
+    if day in cme_equity_full_close_holidays(day.year):
+        return True
+    # Additional fixed-date federal holidays where banks/Fed close (e.g. Juneteenth, Veterans Day,
+    # plus observed weekday shifts for Jan 1 / Jun 19 / Jul 4 / Nov 11 / Dec 25).
+    for month, mday in ((1, 1), (6, 19), (7, 4), (11, 11), (12, 25)):
+        d_raw = date(day.year, month, mday)
+        if day == d_raw:
+            return True
+        if d_raw.weekday() == 5 and day == d_raw - timedelta(days=1):
+            return True
+        if d_raw.weekday() == 6 and day == d_raw + timedelta(days=1):
+            return True
+    # Thanksgiving (4th Thursday of November)
+    nov1 = date(day.year, 11, 1)
+    first_thu = nov1 + timedelta(days=(3 - nov1.weekday()) % 7)
+    thanksgiving = first_thu + timedelta(weeks=3)
+    if day == thanksgiving:
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -428,12 +456,25 @@ class WeeklyMacroReleaseConverter(SeriesFrameConverter):
             end=end,
             output_value_name=output_value_name,
         )
+        obs_dt = pd.to_datetime(out["DATE"], format="%Y-%m-%d", utc=True)
+        # If the nominal release day (obs_date + 1d, e.g. Thursday for Wednesday H.4.1)
+        # is a US federal holiday (Thanksgiving, July 4, Juneteenth, Christmas, etc.),
+        # the Fed delays publication by 1 day to Friday 16:30 ET -> advance min_avail by +1d.
+        extra_holiday_days = [
+            1
+            if (self.release_lag_calendar_days >= 1 and _is_us_federal_holiday(d.date() + timedelta(days=1)))
+            else 0
+            for d in obs_dt
+        ]
         min_avail = (
-            pd.to_datetime(out["DATE"], format="%Y-%m-%d", utc=True)
-            + pd.Timedelta(days=self.release_lag_calendar_days, hours=self.release_utc_hour)
+            obs_dt
+            + pd.to_timedelta(
+                [self.release_lag_calendar_days + ext for ext in extra_holiday_days], unit="D"
+            )
+            + pd.Timedelta(hours=self.release_utc_hour)
         )
         if "AVAILABLE_AT" in out.columns:
-            existing = pd.to_datetime(out["AVAILABLE_AT"], utc=True, errors="coerce")
+            existing = pd.to_datetime(out["AVAILABLE_AT"], format="mixed", utc=True, errors="coerce")
             eff_avail = existing.where(existing >= min_avail, min_avail)
         else:
             eff_avail = min_avail
@@ -586,10 +627,21 @@ class IntradaySummaryConverter:
         rows: list[dict[str, Any]] = []
         prev_rth_close: float | None = None
 
+        has_any_rth = bool(((bars["_minute"] >= 570) & (bars["_minute"] < 960)).any())
         for day_str, grp in bars.groupby("_date", sort=True):
-            # Standard US equity RTH window: 09:30 (570) through 16:00 (960) ET
-            rth = grp.loc[(grp["_minute"] >= 570) & (grp["_minute"] <= 960)]
-            session_bars = rth if not rth.empty else grp
+            d_obj = date.fromisoformat(str(day_str))
+            if d_obj.weekday() >= 5:
+                # Skip weekend Globex/after-hours timestamps (e.g. Sunday 18:00-23:59 ET)
+                # so they never emit bogus Sunday rows or corrupt Monday's overnight_ret.
+                continue
+            # Standard US equity RTH window: bar-start [09:30, 16:00) ET (minutes 570..959)
+            rth = grp.loc[(grp["_minute"] >= 570) & (grp["_minute"] < 960)]
+            if rth.empty:
+                if has_any_rth:
+                    continue
+                session_bars = grp
+            else:
+                session_bars = rth
             rth_open = float(session_bars["open"].iloc[0])
             rth_close = float(session_bars["close"].iloc[-1])
 
@@ -606,7 +658,7 @@ class IntradaySummaryConverter:
             else:
                 first30m_ret = np.nan
 
-            l60 = session_bars.loc[(session_bars["_minute"] >= 900) & (session_bars["_minute"] <= 960)]
+            l60 = session_bars.loc[(session_bars["_minute"] >= 900) & (session_bars["_minute"] < 960)]
             if not l60.empty and float(l60["open"].iloc[0]) > 0.0:
                 last60m_ret = rth_close / float(l60["open"].iloc[0]) - 1.0
             else:
@@ -637,7 +689,6 @@ class IntradaySummaryConverter:
                 vol_imb = np.nan
 
             last_bar_utc = session_bars["_ts_utc"].iloc[-1].to_pydatetime()
-            d_obj = date.fromisoformat(str(day_str))
             cal_sessions = calendar.sessions(d_obj - timedelta(days=2), d_obj + timedelta(days=2))
             cal_close = next((cl for _st, (cd, cl) in cal_sessions.items() if cd == d_obj), None)
             eff_close = max(last_bar_utc, cal_close) if cal_close is not None else last_bar_utc
@@ -713,8 +764,10 @@ class IntradaySummaryConverter:
 
         work = pd.DataFrame(data, index=raw.index)
         if avail_col is not None:
-            av_parsed = pd.to_datetime(raw[avail_col], utc=True, errors="coerce")
+            av_parsed = pd.to_datetime(raw[avail_col], format="mixed", utc=True, errors="coerce")
             work["available_at"] = av_parsed.dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+            # Never backdate rows with unparseable explicit available_at timestamps to session close.
+            work = work.loc[work["available_at"].notna()].copy()
         work = work.dropna(subset=["date"]).copy()
         if start is not None:
             work = work.loc[work["date"] >= str(start)].copy()
@@ -723,19 +776,15 @@ class IntradaySummaryConverter:
         if work.empty:
             raise ValueError(f"No valid intraday summary rows in requested window [{start}, {end}]")
 
-        if "available_at" not in work.columns or work["available_at"].isna().any():
-            fallback_avails = _session_close_avail_strings(
+        if "available_at" not in work.columns:
+            work["available_at"] = _session_close_avail_strings(
                 work["date"], cal, default_delay_seconds=m.default_delay_seconds
             )
-            if "available_at" not in work.columns:
-                work["available_at"] = fallback_avails
-            else:
-                work["available_at"] = work["available_at"].fillna(pd.Series(fallback_avails, index=work.index))
 
         return (
             work[list(INTRADAY_SUMMARY_COLUMNS)]
             .sort_values(["date", "available_at"], kind="mergesort")
-            .drop_duplicates("date", keep="last")
+            .drop_duplicates(["date", "available_at"], keep="last")
             .reset_index(drop=True)
         )
 
@@ -841,8 +890,10 @@ class DealerFlowConverter:
             index=raw.index,
         )
         if avail_col is not None:
-            av_parsed = pd.to_datetime(raw[avail_col], utc=True, errors="coerce")
+            av_parsed = pd.to_datetime(raw[avail_col], format="mixed", utc=True, errors="coerce")
             work["available_at"] = av_parsed.dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+            # Never backdate rows with unparseable explicit available_at timestamps to session close.
+            work = work.loc[work["available_at"].notna()].copy()
 
         work = work.dropna(subset=["date"]).copy()
         if start is not None:
@@ -852,18 +903,14 @@ class DealerFlowConverter:
         if work.empty:
             raise ValueError(f"No valid dealer flow rows in requested window [{start}, {end}]")
 
-        if "available_at" not in work.columns or work["available_at"].isna().any():
-            fallback_avails = _session_close_avail_strings(
+        if "available_at" not in work.columns:
+            work["available_at"] = _session_close_avail_strings(
                 work["date"], cal, default_delay_seconds=m.default_delay_seconds
             )
-            if "available_at" not in work.columns:
-                work["available_at"] = fallback_avails
-            else:
-                work["available_at"] = work["available_at"].fillna(pd.Series(fallback_avails, index=work.index))
 
         return (
             work[list(DEALER_FLOW_COLUMNS)]
             .sort_values(["date", "available_at"], kind="mergesort")
-            .drop_duplicates("date", keep="last")
+            .drop_duplicates(["date", "available_at"], keep="last")
             .reset_index(drop=True)
         )

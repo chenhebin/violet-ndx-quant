@@ -459,3 +459,58 @@ def test_model_types_produce_valid_bounded_probabilities(model_type: str) -> Non
     assert probs.shape == (25,)
     assert np.all(np.isfinite(probs))
     assert np.all((probs > 0.0) & (probs < 1.0))
+
+
+def test_review_m4_l5_ortho_nan_masking_and_vol_stop_floor() -> None:
+    """Regression test for M4 (NaN optional features map to exact 0.0) and L5 (positive vol_stop floor & override len)."""
+    market, ctx, macro, jm, intra = _make_synthetic_market(n=420, seed=812, regime_shocks=True)
+    feats = build_barrier_risk_features(
+        market, context_df=ctx, macro_breadth_df=macro, jm_df=jm, intraday_df=intra
+    )
+    avail_ns = parse_avail_ns(market["available_at"])
+    eligible = np.arange(len(market)) >= 70
+    x_mat = feats.to_numpy(dtype=np.float64)
+
+    model = fit_asymmetric_barrier_model(
+        horizon=5,
+        columns=BARRIER_EXTRA_FEATURES,
+        x_matrix=x_mat,
+        market_close=market["index_close"].to_numpy(dtype=np.float64),
+        market_high=market["index_high"].to_numpy(dtype=np.float64),
+        market_low=market["index_low"].to_numpy(dtype=np.float64),
+        eligible=eligible,
+        market_segments=market["segment"].to_numpy(),
+        avail_prefix=avail_ns,
+        fit_idx=390,
+        target_mode="support_breach",
+        use_orthogonalizer=True,
+    )
+    assert model is not None and model.orthogonalizer is not None
+    # M4: Setting optional columns to NaN on a row must produce exact 0.0 in the orthogonalized tail, not -(zb @ coef_).
+    x_nan = x_mat[395:397].copy()
+    opt_start = len(model.base_local_cols)
+    for loc_j in model.extra_local_cols:
+        x_nan[:, model.risk_cols[loc_j]] = np.nan
+    z_out = model._transform_features(x_nan)
+    np.testing.assert_array_equal(z_out[:, opt_start:], np.zeros((2, len(model.extra_local_cols))))
+
+    # L5: Extreme volatility cannot yield stop_price <= 0; short y_breach_override raises ValueError
+    c_ext = np.full(120, 100.0)
+    c_ext[1::2] = 400.0  # wild 300% daily swings -> huge med_gjr_vol
+    l_ext = c_ext * 0.9
+    sb_ext = compute_support_breach_labels(c_ext, l_ext, horizon=21, sl_mult=5.0)
+    fin_sp = sb_ext["stop_price"][np.isfinite(sb_ext["stop_price"])]
+    assert len(fin_sp) > 0 and np.all(fin_sp > 0.0)
+
+    with pytest.raises(ValueError, match="y_breach_override length"):
+        fit_asymmetric_barrier_model(
+            horizon=5,
+            columns=BARRIER_EXTRA_FEATURES,
+            x_matrix=x_mat,
+            market_close=market["index_close"].to_numpy(dtype=np.float64),
+            market_high=market["index_high"].to_numpy(dtype=np.float64),
+            market_low=market["index_low"].to_numpy(dtype=np.float64),
+            eligible=eligible,
+            fit_idx=390,
+            y_breach_override=np.zeros(100),
+        )

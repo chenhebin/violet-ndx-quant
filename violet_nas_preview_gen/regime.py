@@ -1103,11 +1103,24 @@ def build_jump_model_features(
             )
         )
     else:
-        pos_series = pd.Series(np.arange(n_total, dtype=np.intp))
-        for _, grp_pos in pos_series.groupby(
-            market_df["segment"].to_numpy(), sort=False, dropna=False
-        ):
-            idx = grp_pos.to_numpy(dtype=np.intp, copy=False)
+        seg_vals = market_df["segment"].to_numpy()
+        run_ids = np.zeros(n_total, dtype=np.int64)
+        cur_run = 0
+        prev_v = seg_vals[0]
+        prev_na = bool(pd.isna(prev_v))
+        for i in range(1, n_total):
+            v = seg_vals[i]
+            cur_na = bool(pd.isna(v))
+            if cur_na or prev_na or v != prev_v:
+                cur_run += 1
+            run_ids[i] = cur_run
+            prev_v = v
+            prev_na = cur_na
+        splits = np.flatnonzero(run_ids[1:] != run_ids[:-1]) + 1
+        starts = np.concatenate(([0], splits))
+        ends = np.concatenate((splits, [n_total]))
+        for s_i, e_i in zip(starts, ends):
+            idx = np.arange(s_i, e_i, dtype=np.intp)
             seg_extra = [arr[idx] for arr in context_arrays]
             x_seg = _build_segment_observable_matrix(close_all[idx], seg_extra)
             b, f, r, a5, dur = _compute_segment_jump_features(

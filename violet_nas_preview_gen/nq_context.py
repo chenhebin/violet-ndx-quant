@@ -50,8 +50,10 @@ from .providers import (
     ContextDataProvider,
     DealerFlowConverter,
     InstrumentSpec,
+    IntradayMicrostructureProvider,
     IntradaySummaryConverter,
     MarketDataProvider,
+    OptionsDealerFlowProvider,
     ProviderBundle,
     TradingViewMarketAdapter,
     WeeklyMacroReleaseConverter,
@@ -1027,6 +1029,12 @@ def build_nq_macro_breadth_features(
     tga_bn = pd.Series(tga_arr, index=market_df.index, dtype="float64") * _FRED_TGA_TO_BILLIONS
     rrp_bn = pd.Series(rrp_arr, index=market_df.index, dtype="float64") * _FRED_RRP_TO_BILLIONS
 
+    # Before the Fed launched the daily ON RRP facility (2013-09-23), RRPONTSYD had only sporadic
+    # test entries; treat inactive pre-facility days as 0.0 when fed_rrp.csv is loaded (strictly causal).
+    if rrp_df is not None and not rrp_df.empty:
+        pre_facility = (dates < pd.Timestamp("2013-09-23")).to_numpy()
+        rrp_bn = rrp_bn.where(~(pre_facility & rrp_bn.isna() & walcl_bn.notna() & tga_bn.notna()), 0.0)
+
     # Strict Lag-1 shift BEFORE derived returns, accelerations, and rolling z-scores
     net_liq_l1 = (walcl_bn - tga_bn - rrp_bn).shift(1)
     pos_liq_l1 = net_liq_l1.where(net_liq_l1 > 0.0)
@@ -1038,19 +1046,20 @@ def build_nq_macro_breadth_features(
     ndx_path = _resolve_file("tv_ndx.parquet", context_dir=context_dir)
     sox_path = _resolve_file("tv_sox.parquet", context_dir=context_dir)
 
-    ndxe_arr = _causal_align_series(
-        work, _read_tv_close_series(ndxe_path) if ndxe_path is not None else None, explicit_avail
-    )
-    ndx_arr = _causal_align_series(
-        work, _read_tv_close_series(ndx_path) if ndx_path is not None else None, explicit_avail
-    )
-    sox_arr = _causal_align_series(
-        work, _read_tv_close_series(sox_path) if sox_path is not None else None, explicit_avail
-    )
+    # Align breadth/semi series strictly on prior market date (t-1) gated by market_avail[t]
+    # for exact Lag-1 PIT parity across TradingView (post-22:00Z timestamps) and local providers.
+    def _align_prev_day_l1(series_df: pd.DataFrame | None) -> pd.Series:
+        out_arr = np.full(len(market_df), np.nan, dtype=np.float64)
+        if series_df is None or series_df.empty or len(market_df) < 2:
+            return pd.Series(out_arr, index=market_df.index, dtype="float64")
+        work_prev = pd.DataFrame({"_dt": dates.iloc[:-1].to_numpy()})
+        avail_cur = explicit_avail[1:] if explicit_avail is not None else None
+        out_arr[1:] = _causal_align_series(work_prev, series_df, avail_cur)
+        return pd.Series(out_arr, index=market_df.index, dtype="float64")
 
-    ndxe_l1 = pd.Series(ndxe_arr, index=market_df.index, dtype="float64").shift(1)
-    ndx_l1 = pd.Series(ndx_arr, index=market_df.index, dtype="float64").shift(1)
-    sox_l1 = pd.Series(sox_arr, index=market_df.index, dtype="float64").shift(1)
+    ndxe_l1 = _align_prev_day_l1(_read_tv_close_series(ndxe_path) if ndxe_path is not None else None)
+    ndx_l1 = _align_prev_day_l1(_read_tv_close_series(ndx_path) if ndx_path is not None else None)
+    sox_l1 = _align_prev_day_l1(_read_tv_close_series(sox_path) if sox_path is not None else None)
 
     pos_ndx_l1 = ndx_l1.where(ndx_l1 > 0.0)
     eq_cap_ratio_l1 = ndxe_l1.where(ndxe_l1 > 0.0) / pos_ndx_l1
@@ -1838,6 +1847,8 @@ def sync_nq_context(
     retain_snapshots: int | None = 20,
     provider: str | ProviderBundle | ContextDataProvider | None = None,
     market_provider: MarketDataProvider | None = None,
+    intraday_provider: IntradayMicrostructureProvider | None = None,
+    dealer_flow_provider: OptionsDealerFlowProvider | None = None,
     provider_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Versioned, immutable network refresh of CBOE CSVs, FRED HY OAS, and TradingView parquets.
@@ -1849,18 +1860,39 @@ def sync_nq_context(
     seed from legacy ``.cache`` on first migration) without corrupting ``latest``.
     """
     from .market import exchange_today
+    from .providers.registry import resolve_providers
 
     end_date = end or exchange_today()
     run_id = uuid.uuid4().hex
     synced_at = now()
     settlement_as_close = bool(settlement_as_close)
+    resolved_bundle: ProviderBundle | None = None
+    if isinstance(provider, ProviderBundle):
+        resolved_bundle = provider
+    elif isinstance(provider, str) or (provider is None and provider_dir is not None):
+        resolved_bundle = resolve_providers(provider, provider_dir=provider_dir)
     mkt_prov = market_provider or (
-        resolve_market_provider(provider if isinstance(provider, (str, ProviderBundle)) else None, provider_dir=provider_dir)
+        resolved_bundle.market
+        if resolved_bundle is not None
+        else resolve_market_provider(
+            provider if isinstance(provider, (str, ProviderBundle)) else None,
+            provider_dir=provider_dir,
+        )
     )
-    ctx_provider = resolve_context_provider(
-        provider,
-        market_provider=mkt_prov,
-        provider_dir=provider_dir,
+    ctx_provider = (
+        resolved_bundle.context
+        if resolved_bundle is not None
+        else resolve_context_provider(
+            provider,
+            market_provider=mkt_prov,
+            provider_dir=provider_dir,
+        )
+    )
+    eff_intraday_provider = intraday_provider or (
+        resolved_bundle.intraday if resolved_bundle is not None else None
+    )
+    eff_dealer_provider = dealer_flow_provider or (
+        resolved_bundle.dealer_flow if resolved_bundle is not None else None
     )
 
     versioned = context_dir is None
@@ -2008,11 +2040,73 @@ def sync_nq_context(
                     entry["sha256"] = digest(dest)
                 results[filename] = entry
 
+        # Optional Phase-3 DI feeds: persist canonical intraday_summary.parquet / dealer_flow.parquet
+        optional_phase3_files: list[str] = []
+        nq_spec = InstrumentSpec("NQ")
+        for opt_filename, opt_prov, fetch_fn in (
+            (
+                "intraday_summary.parquet",
+                eff_intraday_provider,
+                (lambda p: p.fetch_intraday_summary(nq_spec, start, end_date, raw_root)),
+            ),
+            (
+                "dealer_flow.parquet",
+                eff_dealer_provider,
+                (lambda p: p.fetch_dealer_flow(nq_spec, start, end_date, raw_root)),
+            ),
+        ):
+            if opt_prov is None:
+                continue
+            dest = snap_dir / opt_filename
+            tmp_probe = snap_dir / f".{opt_filename}.{uuid.uuid4().hex}.probe.parquet"
+            try:
+                opt_df = fetch_fn(opt_prov)
+                if opt_df is None or opt_df.empty:
+                    raise ValueError(f"Empty optional Phase-3 table returned for {opt_filename}")
+                _atomic_write_parquet(tmp_probe, opt_df)
+                os.replace(tmp_probe, dest)
+                optional_phase3_files.append(opt_filename)
+                results[opt_filename] = {
+                    "ok": True,
+                    "provider": opt_prov.name,
+                    "path": str(dest),
+                    "rows": int(len(opt_df)),
+                    "first_date": str(opt_df["date"].iloc[0]),
+                    "last_date": str(opt_df["date"].iloc[-1]),
+                    "sha256": digest(dest),
+                }
+            except Exception as exc:
+                if tmp_probe.exists():
+                    tmp_probe.unlink(missing_ok=True)
+                carried_kind: str | None = None
+                for src_dir, kind in fallback_dirs:
+                    cand = src_dir / opt_filename
+                    if cand.is_file() and cand.stat().st_size > 0:
+                        if cand.resolve() != dest.resolve():
+                            _atomic_write_bytes(dest, cand.read_bytes())
+                        carried_kind = kind
+                        optional_phase3_files.append(opt_filename)
+                        carried_forward_sources.append(opt_filename)
+                        break
+                entry_opt: dict[str, Any] = {"ok": False, "provider": opt_prov.name, "error": str(exc)}
+                if carried_kind is not None:
+                    entry_opt["fallback"] = carried_kind
+                    entry_opt["path"] = str(dest)
+                    entry_opt["sha256"] = digest(dest)
+                results[opt_filename] = entry_opt
+
         all_context_filenames = tuple(spec.storage_filename for spec in DOMAIN_CONTEXT_SPECS)
         files_meta: dict[str, dict[str, Any]] = {}
         for filename in all_context_filenames:
             fpath = snap_dir / filename
             if _is_valid_context_file(filename, fpath):
+                files_meta[filename] = {
+                    "sha256": digest(fpath),
+                    "bytes": int(fpath.stat().st_size),
+                }
+        for filename in optional_phase3_files:
+            fpath = snap_dir / filename
+            if fpath.is_file() and fpath.stat().st_size > 0:
                 files_meta[filename] = {
                     "sha256": digest(fpath),
                     "bytes": int(fpath.stat().st_size),

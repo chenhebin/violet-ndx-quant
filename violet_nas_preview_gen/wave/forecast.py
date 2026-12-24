@@ -894,8 +894,8 @@ def forecast_wave(
         analogs = _historical_analogs(market, features, di_primary.phase, di_primary.direction, h)
 
         bt_compact = None
-        barrier_verified = pred_wave.get("barrier_target_mode") == "support_breach" or h == 1
-        selective_verified = h <= 5
+        barrier_verified: bool | None = None
+        selective_verified: bool | None = None
         if bt_h is not None:
             ho_w = bt_h["holdout"][chosen_arm]
             ho_u = bt_h["holdout"]["always_up"]
@@ -913,12 +913,23 @@ def forecast_wave(
             bar_base = bar_ho.get("baseline_brier")
             if bar_base is None:
                 bar_base = bar_ho.get("base_brier")
-            if bar_auc is not None and bar_br is not None and bar_base is not None:
+            if (
+                bar_auc is not None
+                and bar_br is not None
+                and bar_base is not None
+                and math.isfinite(float(bar_auc))
+                and math.isfinite(float(bar_br))
+                and math.isfinite(float(bar_base))
+            ):
                 barrier_verified = bool(float(bar_auc) >= 0.55 and float(bar_br) < float(bar_base))
+            else:
+                barrier_verified = False
             sel50 = ((ho_w.get("selective") or {}).get("buckets") or {}).get("50%") or {}
             sel_gain = sel50.get("gain_vs_always_up")
-            if sel_gain is not None:
+            if sel_gain is not None and math.isfinite(float(sel_gain)):
                 selective_verified = bool(float(sel_gain) > 0.0)
+            else:
+                selective_verified = False
         else:
             holdout_verified = False
         honesty_note = (

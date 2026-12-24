@@ -242,6 +242,7 @@ def _walk_forward_models(
                     fit_idx=pos,
                     hl=hl_old,
                     lam_r=lam_old,
+                    use_asymmetric=False,
                 )
                 if bm_old is not None:
                     preds["old_triple_barrier"][batch_idx] = bm_old.predict_proba(x_old[batch_idx])

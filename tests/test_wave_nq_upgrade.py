@@ -1894,3 +1894,96 @@ def test_phase2_forecast_barrier_verified_reads_downside_barrier_key(tmp_path, m
     assert out_ver["horizons"]["5"]["barrier_verified"] is True
     assert out_ver["horizons"]["21"]["barrier_verified"] is False
     assert out_ver["horizons"]["5"]["barrier_target_mode"] == "support_breach"
+
+
+def test_review_h3_m6_m8_barrier_verified_none_code_digest_and_tv_lag1_parity(tmp_path, monkeypatch) -> None:
+    """Regression tests for Wave-3A findings H3 (unverified when run_backtest=False), M6 (providers digest), and M8 (Lag-1 parity)."""
+    from violet_nas_preview_gen import cli
+    from violet_nas_preview_gen.wave.render import render_html_chart
+    from violet_nas_preview_gen.wave.swings import run_swings
+
+    # M6: wave_code_digest tracks providers/converters.py, ports.py, and calendar.py
+    for rel in ("providers/converters.py", "providers/ports.py", "providers/calendar.py"):
+        assert rel in backtest._PARENT_MODEL_FILES
+
+    # H3: run_backtest=False sets barrier_verified=None and selective_verified=None (never falsely True)
+    market = synthetic_ohlcv(520, seed=983)
+    market_path = tmp_path / "continuous.parquet"
+    market.to_parquet(market_path, index=False)
+    monkeypatch.setattr(cli, "load_market", lambda _proj: market_path)
+
+    ctx_dir = tmp_path / "ctx"
+    dates = market["date"]
+    _write_synthetic_context(ctx_dir, dates, seed=983)
+    pd.DataFrame({"DATE": dates, "BAMLH0A0HYM2": np.full(len(dates), 3.8)}).to_csv(ctx_dir / "hy_oas.csv", index=False)
+    for fn, p0 in (("tv_ym.parquet", 35000.0), ("tv_us02y.parquet", 4.2)):
+        pd.DataFrame(
+            {
+                "date": dates,
+                "open": np.full(len(dates), p0),
+                "high": np.full(len(dates), p0 * 1.01),
+                "low": np.full(len(dates), p0 * 0.99),
+                "close": np.full(len(dates), p0),
+                "volume": np.ones(len(dates)),
+                "complete": np.ones(len(dates), dtype=bool),
+            }
+        ).to_parquet(ctx_dir / fn, index=False)
+
+    proj = Project(tmp_path / "proj_nobt")
+    out_nobt = forecast_wave(
+        proj,
+        as_of=str(dates.iloc[-1]),
+        sync_first=False,
+        run_backtest=False,
+        training_sessions=80,
+        calibration_sessions=30,
+        holdout_sessions=25,
+        context_dir=ctx_dir,
+    )
+    for h_str in ("1", "5", "21"):
+        assert out_nobt["horizons"][h_str]["barrier_verified"] is None
+        assert out_nobt["horizons"][h_str]["selective_verified"] is None
+        assert out_nobt["horizons"][h_str]["barrier_target_mode"] == "support_breach"
+
+    term = render_terminal_summary(out_nobt)
+    md = render_markdown(out_nobt)
+    eng, _ = run_swings(market)
+    html_out = render_html_chart(out_nobt, market, eng.weekly.completed_weeks_frame(include_live=True))
+    assert "未启用回测核验" in term and "未启用回测核验" in md and "未启用回测核验" in html_out
+    assert "支撑破位轨" in term and "支撑轨" in md and "支撑轨" in html_out
+
+    # M8: TradingView post-close available_at (22:31Z / next-day 00:15Z) matches local 22:00Z Lag-1 identically
+    rng = np.random.default_rng(983)
+    n = len(dates)
+    ctx_local = tmp_path / "ctx_lag1_local"
+    ctx_tv = tmp_path / "ctx_lag1_tv"
+    ctx_local.mkdir()
+    ctx_tv.mkdir()
+    for fname, px0, tv_offset_h in (
+        ("tv_ndx.parquet", 16000.0, 22.5),
+        ("tv_ndxe.parquet", 7500.0, 24.25),
+        ("tv_sox.parquet", 4500.0, 24.25),
+    ):
+        px = px0 * np.exp(np.cumsum(rng.normal(0.0002, 0.011, n)))
+        base_dt = pd.to_datetime(dates, utc=True)
+        df_loc = pd.DataFrame(
+            {
+                "date": dates,
+                "open": px,
+                "high": px,
+                "low": px,
+                "close": px,
+                "volume": np.ones(n),
+                "complete": np.ones(n, dtype=bool),
+                "available_at": (base_dt + pd.Timedelta(hours=22)).dt.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+            }
+        )
+        df_tv = df_loc.copy()
+        df_tv["available_at"] = (base_dt + pd.Timedelta(hours=tv_offset_h)).dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        df_loc.to_parquet(ctx_local / fname, index=False)
+        df_tv.to_parquet(ctx_tv / fname, index=False)
+
+    f_loc = nq_context.build_nq_macro_breadth_features(market, context_dir=ctx_local)
+    f_tv = nq_context.build_nq_macro_breadth_features(market, context_dir=ctx_tv)
+    for col in ("breadth_eq_cap_ret20_l1", "breadth_eq_cap_accel_l1", "semi_lead_ret20_l1", "semi_lead_z60_l1"):
+        np.testing.assert_array_equal(f_loc[col].to_numpy(dtype=float), f_tv[col].to_numpy(dtype=float))

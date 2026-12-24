@@ -86,17 +86,26 @@ def _conviction_detail_zh(item: dict[str, Any]) -> str | None:
 
 
 def _barrier_alert_suffix(item: dict[str, Any], stop_p: float | None, *, slash: bool = False) -> str:
+    rail_lbl = "支撑破位轨" if item.get("barrier_target_mode") == "support_breach" else "破位轨"
+    short_rail_lbl = "支撑轨" if item.get("barrier_target_mode") == "support_breach" else "轨"
     stop_txt = (
-        (f" / 破位轨 {_fmt_price(stop_p)}" if slash else f"（轨 `{_fmt_price(stop_p)}`）")
+        (f" / {rail_lbl} {_fmt_price(stop_p)}" if slash else f"（{short_rail_lbl} `{_fmt_price(stop_p)}`）")
         if (stop_p is not None and math.isfinite(stop_p))
         else ""
     )
-    if item.get("barrier_verified") is False:
+    bv = item.get("barrier_verified")
+    if bv is False:
         if slash:
             return f"{stop_txt}（近期区分度偏弱·仅供参考）"
         if stop_p is not None and math.isfinite(stop_p):
-            return f"（轨 `{_fmt_price(stop_p)}`，近期区分度偏弱·仅供参考）"
+            return f"（{short_rail_lbl} `{_fmt_price(stop_p)}`，近期区分度偏弱·仅供参考）"
         return "（近期区分度偏弱·仅供参考）"
+    if bv is None:
+        if slash:
+            return f"{stop_txt}（未启用回测核验）"
+        if stop_p is not None and math.isfinite(stop_p):
+            return f"（{short_rail_lbl} `{_fmt_price(stop_p)}`，未启用回测核验）"
+        return "（未启用回测核验）"
     return stop_txt
 
 
@@ -682,8 +691,14 @@ def render_html_chart(
         if conv_zh:
             extra_rows += f'<div class="card-row">信号排位：<b>{html.escape(conv_zh)}</b></div>'
         if breach_p is not None and math.isfinite(breach_p):
-            stop_txt = f"（轨 {_fmt_price(stop_p)}）" if (stop_p is not None and math.isfinite(stop_p)) else ""
-            weak_note = "·近期区分度偏弱，仅供参考" if item.get("barrier_verified") is False else ""
+            rail_lbl = "支撑轨" if item.get("barrier_target_mode") == "support_breach" else "轨"
+            stop_txt = f"（{rail_lbl} {_fmt_price(stop_p)}）" if (stop_p is not None and math.isfinite(stop_p)) else ""
+            bv = item.get("barrier_verified")
+            weak_note = (
+                "·近期区分度偏弱，仅供参考"
+                if bv is False
+                else ("·未启用回测核验" if bv is None else "")
+            )
             extra_rows += f'<div class="card-row">路径破位警报率：<b>{_fmt_pct(breach_p)}</b>{html.escape(stop_txt + weak_note)}</div>'
         if div_note:
             extra_rows += (

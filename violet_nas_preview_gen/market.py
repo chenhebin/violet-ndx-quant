@@ -858,7 +858,7 @@ def update_market(
             refresh_peer_contracts=bool(refresh_contracts or full),
             settlement_as_close=settlement_as_close,
             retain_snapshots=retain_context_snapshots,
-            provider=bundle.context,
+            provider=bundle,
             market_provider=bundle.market,
         )
     return {
