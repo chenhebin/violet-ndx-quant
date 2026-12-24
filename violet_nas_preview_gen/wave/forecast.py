@@ -136,9 +136,11 @@ def _signal_label(p_up: float) -> tuple[str, str]:
     edge = abs(p_up - 0.5)
     if edge < 0.03:
         return "五五开，先观望", "neutral"
+    if edge < 0.05:
+        return ("轻度偏涨（谨慎参考）" if p_up >= 0.5 else "轻度偏跌（谨慎参考）"), "moderate"
     if edge < 0.08:
-        return ("稍微偏涨（把握不大）" if p_up >= 0.5 else "稍微偏跌（把握不大）"), "moderate"
-    return ("偏看涨（把握相对大些）" if p_up >= 0.5 else "偏看跌（把握相对大些）"), "high"
+        return ("偏看涨（信号较明确）" if p_up >= 0.5 else "偏看跌（信号较明确）"), "moderate"
+    return ("明确看涨（把握相对大）" if p_up >= 0.5 else "明确看跌（把握相对大）"), "high"
 
 
 def _plain_wave_explanation(count: WaveCount) -> str:
@@ -201,7 +203,11 @@ def _serialize_count(
     ch_out: dict[str, Any] | None = None
     if count.channel is not None and count.channel.valid:
         ch = count.channel
-        start_t = float(count.pivots[0].index) if count.pivots else float(current_bar_index)
+        # Start channel at its true structural first anchor (Pivot 0 for 0-2||1, Pivot 1 for 1-3||2, Pivot 2 for 2-4||3)
+        anchor_start = min(float(ch.base_anchor_t), float(ch.target_anchor_t))
+        start_t = anchor_start if math.isfinite(anchor_start) else (
+            float(count.pivots[0].index) if count.pivots else float(current_bar_index)
+        )
         proj_steps = (1, 5) if is_weekly else (1, 5, 21)
         b0, t0 = ch.eval_index_prices(start_t)
         bn, tn = ch.eval_index_prices(float(current_bar_index))
@@ -216,6 +222,8 @@ def _serialize_count(
             "stage": ch.stage,
             "direction": int(ch.direction),
             "log_scale": bool(ch.log_scale),
+            "slope_coord": _clean_float(ch.slope),
+            "current_bar_index": int(current_bar_index),
             "channel_position": _clean_float(ch.channel_position),
             "throw_over": _clean_float(ch.throw_over),
             "channel_breakdown": _clean_float(ch.channel_breakdown),

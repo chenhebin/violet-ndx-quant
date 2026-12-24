@@ -1987,3 +1987,172 @@ def test_review_h3_m6_m8_barrier_verified_none_code_digest_and_tv_lag1_parity(tm
     f_tv = nq_context.build_nq_macro_breadth_features(market, context_dir=ctx_tv)
     for col in ("breadth_eq_cap_ret20_l1", "breadth_eq_cap_accel_l1", "semi_lead_ret20_l1", "semi_lead_z60_l1"):
         np.testing.assert_array_equal(f_loc[col].to_numpy(dtype=float), f_tv[col].to_numpy(dtype=float))
+
+
+def test_chart_channel_zero_slope_distortion_weekly_live_pivot_and_label_layout() -> None:
+    """Verify exact <0.5px channel-to-pivot alignment (linear & log), weekly live 5* rendering, and zero label overlap."""
+    import re
+    from violet_nas_preview_gen.wave.render import _build_svg_panel, _layout_right_labels, render_html_chart
+
+    # 1) Linear daily 1-3||2 channel with future["21"] present while future_count=8 (regression for 21% slope bug!)
+    # True slope = -100 pts/bar; Pivot 0 at idx=10 (31500), Pivot 1 at idx=30 (26600), Pivot 2 at idx=35 (29000), Pivot 3 at idx=45 (25100), now idx=60
+    bars_d = []
+    for i in range(61):
+        px = 28000.0 + 50.0 * np.sin(i / 4.0)
+        bars_d.append(
+            {"bar_index": 6890 + i, "date": f"2026-10-{i:03d}", "open": px, "high": px + 200, "low": px - 200, "close": px}
+        )
+    # Exact anchor prices on 1-3||2 with slope = -100/bar:
+    # Target rail through Pivot 1 (idx=30, p=26600) & Pivot 3 (idx=45, p=25100) -> at now (idx=60): 23600, at +1: 23500, at +21: 21500
+    # Base rail parallel through Pivot 2 (idx=35, p=29000) -> at now (idx=60): 26500, at +1: 26400, at +21: 24400
+    daily_wave = {
+        "phase_zh": "第 4 浪",
+        "invalidation_raw_price": 31500.0,
+        "upcoming_time_windows": [{"offset_bars": 7, "tag": "Lucas(29)", "plain_tag": "29日变盘"}],
+        "pivots": [
+            {"label": "0", "bar_index": 6900, "date": "2026-10-010", "kind": "high", "raw_price": 31500.0},
+            {"label": "1", "bar_index": 6920, "date": "2026-10-030", "kind": "low", "raw_price": 26600.0},
+            {"label": "2", "bar_index": 6925, "date": "2026-10-035", "kind": "high", "raw_price": 29000.0},
+            {"label": "3", "bar_index": 6935, "date": "2026-10-045", "kind": "low", "raw_price": 25100.0},
+            {"label": "4*", "bar_index": 6950, "date": "2026-10-060", "kind": "high", "raw_price": 28200.0},
+        ],
+        "channel": {
+            "stage": "1-3||2",
+            "direction": -1,
+            "log_scale": False,
+            "channel_breakdown": 1.1,
+            "throw_over": 0.0,
+            "start_bar_index": 6900,  # legacy payload starting at Pivot 0 — renderer must clamp up to Pivot 1!
+            "now_base_raw": 26500.0,
+            "now_target_raw": 23600.0,
+            "future": {
+                "1": {"base_raw": 26400.0, "target_raw": 23500.0},
+                "21": {"base_raw": 24400.0, "target_raw": 21500.0},
+            },
+        },
+    }
+    svg_d = _build_svg_panel(
+        "daily-svg",
+        "日线测试",
+        bars_d,
+        daily_wave,
+        None,
+        [{"offset": 0, "q10": 28000, "q50": 28000, "q90": 28000}, {"offset": 5, "q10": 26800, "q50": 28100, "q90": 29500}],
+        [{"offset": 0, "price": 28000}, {"offset": 5, "price": 27100}],
+        [{"offset": 0, "price": 28000}, {"offset": 5, "price": 29500}],
+        future_count=8,
+        log_scale=False,
+        forecast_horizons=[{"offset": 1, "short_label": "1日", "q10": 27600, "q50": 28050, "q90": 28500}],
+        support_stop_price=26500.0,
+        target_prefix="1周",
+    )
+    # Extract the two blue channel lines and the yellow pivot circles
+    ch_lines = re.findall(
+        r'<line x1="([\d.-]+)" y1="([\d.-]+)" x2="([\d.-]+)" y2="([\d.-]+)" stroke="#38bdf8"',
+        svg_d,
+    )
+    assert len(ch_lines) == 2
+    piv_circles = re.findall(r'<circle cx="([\d.-]+)" cy="([\d.-]+)" r="3\.5" fill="#facc15"', svg_d)
+    assert len(piv_circles) == 5  # Pivots 0, 1, 2, 3, 4*
+
+    def _y_on_line(line_tuple, x_q: float) -> float:
+        x1, y1, x2, y2 = map(float, line_tuple)
+        return y1 + ((x_q - x1) / (x2 - x1)) * (y2 - y1)
+
+    p1_x, p1_y = map(float, piv_circles[1])
+    p2_x, p2_y = map(float, piv_circles[2])
+    p3_x, p3_y = map(float, piv_circles[3])
+    # Channel MUST start at Pivot 1 (NOT Pivot 0!)
+    assert abs(float(ch_lines[0][0]) - p1_x) < 0.2
+    # Target rail (ch_lines[0]) passes through Pivot 1 AND Pivot 3 within 0.5 px; Base rail (ch_lines[1]) passes through Pivot 2!
+    assert abs(_y_on_line(ch_lines[0], p1_x) - p1_y) < 0.5
+    assert abs(_y_on_line(ch_lines[0], p3_x) - p3_y) < 0.5
+    assert abs(_y_on_line(ch_lines[1], p2_x) - p2_y) < 0.5
+    assert "支撑轨 26,500" in svg_d and "1周主看 27,100" in svg_d and "1周备选 29,500" in svg_d
+
+    # 2) Log-scale weekly 2-4||3 channel + live in-progress week pivot 5* (whose date is start_date, not end_date!)
+    bars_w = []
+    for i in range(40):
+        px = 27000.0 + 300.0 * np.sin(i / 3.0)
+        bars_w.append(
+            {
+                "bar_index": 1400 + i,
+                "start_date": f"2026-W{i:02d}-MON",
+                "date": f"2026-W{i:02d}-FRI" if i < 39 else "2026-12-23",
+                "open": px,
+                "high": px + 500,
+                "low": px - 500,
+                "close": px,
+            }
+        )
+    bars_w[-1]["start_date"] = "2026-12-21"
+    # Log channel through Pivot 2 (idx=18, p=27763) & Pivot 4 (idx=34, p=25236), parallel through Pivot 3 (idx=28, p=31945)
+    r_step = (25236.0 / 27763.0) ** (1.0 / 16.0)
+    b_now_w = 25236.0 * (r_step ** 5)  # idx 39 is +5 from idx 34
+    t_now_w = 31945.0 * (r_step ** 11)  # idx 39 is +11 from idx 28
+    weekly_wave = {
+        "phase_zh": "第 5 浪",
+        "invalidation_raw_price": 25236.0,
+        "upcoming_time_windows": [],
+        "pivots": [
+            {"label": "0", "bar_index": 1405, "date": "2026-W05-FRI", "kind": "low", "raw_price": 23664.0},
+            {"label": "1", "bar_index": 1412, "date": "2026-W12-FRI", "kind": "high", "raw_price": 31750.0},
+            {"label": "2", "bar_index": 1418, "date": "2026-W18-FRI", "kind": "low", "raw_price": 27763.0},
+            {"label": "3", "bar_index": 1428, "date": "2026-W28-FRI", "kind": "high", "raw_price": 31945.0},
+            {"label": "4", "bar_index": 1434, "date": "2026-W34-FRI", "kind": "low", "raw_price": 25236.0},
+            {"label": "5*", "bar_index": 1439, "date": "2026-12-21", "kind": "high", "raw_price": 28342.0},
+        ],
+        "channel": {
+            "stage": "2-4||3",
+            "direction": 1,
+            "log_scale": True,
+            "channel_breakdown": 0.0,
+            "throw_over": 0.0,
+            "start_bar_index": 1418,
+            "now_base_raw": b_now_w,
+            "now_target_raw": t_now_w,
+            "future": {
+                "1": {"base_raw": b_now_w * r_step, "target_raw": t_now_w * r_step},
+                "5": {"base_raw": b_now_w * (r_step ** 5), "target_raw": t_now_w * (r_step ** 5)},
+            },
+        },
+    }
+    svg_w = _build_svg_panel(
+        "weekly-svg",
+        "周线测试",
+        bars_w,
+        weekly_wave,
+        None,
+        [{"offset": 0, "q10": 28198, "q50": 28198, "q90": 28198}, {"offset": 4.2, "q10": 26094, "q50": 29049, "q90": 30892}],
+        [{"offset": 0, "price": 28198}, {"offset": 4.2, "price": 30892}],
+        [{"offset": 0, "price": 28198}, {"offset": 4.2, "price": 26094}],
+        future_count=6,
+        log_scale=True,
+        target_prefix="1月",
+    )
+    ch_w = re.findall(
+        r'<line x1="([\d.-]+)" y1="([\d.-]+)" x2="([\d.-]+)" y2="([\d.-]+)" stroke="#38bdf8"',
+        svg_w,
+    )
+    piv_w = re.findall(r'<circle cx="([\d.-]+)" cy="([\d.-]+)" r="3\.5" fill="#facc15"', svg_w)
+    assert len(piv_w) == 6  # Live weekly pivot 5* MUST be rendered!
+    assert ">5*<" in svg_w
+    wp2_x, wp2_y = map(float, piv_w[2])
+    wp3_x, wp3_y = map(float, piv_w[3])
+    wp4_x, wp4_y = map(float, piv_w[4])
+    assert abs(float(ch_w[0][0]) - wp2_x) < 0.2  # Starts at Pivot 2 (NOT Pivot 0!)
+    assert abs(_y_on_line(ch_w[0], wp3_x) - wp3_y) < 0.5  # Target rail hits Pivot 3 on log scale!
+    assert abs(_y_on_line(ch_w[1], wp2_x) - wp2_y) < 0.5  # Base rail hits Pivot 2 on log scale!
+    assert abs(_y_on_line(ch_w[1], wp4_x) - wp4_y) < 0.5  # Base rail hits Pivot 4 on log scale!
+
+    # 3) Anti-overlap right-margin label layout guarantees >= min_gap separation
+    crowded = [
+        {"true_y": 150.0, "text": "A", "priority": 5},
+        {"true_y": 152.0, "text": "B", "priority": 4},
+        {"true_y": 154.0, "text": "C", "priority": 3},
+        {"true_y": 156.0, "text": "D", "priority": 2},
+    ]
+    placed = _layout_right_labels(crowded, min_gap=21.0, y_min=54.0, y_max=380.0)
+    ys = [p["draw_y"] for p in placed]
+    assert all(ys[i] - ys[i - 1] >= 20.99 for i in range(1, len(ys)))
+    assert ys[0] >= 54.0 and ys[-1] <= 380.0
