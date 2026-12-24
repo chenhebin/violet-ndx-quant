@@ -97,6 +97,8 @@ def _fetch_tradingview_regular_session(
     raw_dir: Path,
     initial_bars: int = 8000,
     settlement_as_close: bool = False,
+    *,
+    attempt: int = 1,
 ) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any]]:
     """Fetch TradingView daily bars using ``session='regular'`` for equity indices/ETFs.
 
@@ -111,7 +113,7 @@ def _fetch_tradingview_regular_session(
     start_d, end_d = date.fromisoformat(str(start)), date.fromisoformat(str(end))
     if start_d > end_d:
         raise ValueError("Start must not follow end")
-    raw_path = Path(raw_dir) / "regular-attempt-1.jsonl.gz"
+    raw_path = Path(raw_dir) / f"regular-attempt-{int(attempt)}.jsonl.gz"
     raw_path.parent.mkdir(parents=True, exist_ok=True)
     settlement_as_close = bool(settlement_as_close)
     request = {
@@ -238,6 +240,60 @@ def _fetch_tradingview_regular_session(
     return pd.DataFrame(rows), metadata, provenance
 
 
+def _fetch_tradingview_regular_session_retry(
+    symbol: str,
+    start: str,
+    end: str,
+    raw_dir: Path,
+    initial_bars: int = 8000,
+    settlement_as_close: bool = False,
+    *,
+    attempts: int = 3,
+    backoff_base: float = 1.0,
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any]]:
+    """Retry wrapper around ``_fetch_tradingview_regular_session`` with exponential backoff."""
+    from ..project import now as iso_now, write_json
+
+    try:
+        import websocket
+
+        retryable: tuple[type[BaseException], ...] = (
+            OSError,
+            RuntimeError,
+            ValueError,
+            websocket.WebSocketException,
+        )
+    except ImportError:
+        retryable = (OSError, RuntimeError, ValueError)
+
+    directory = Path(raw_dir)
+    max_attempts = max(1, int(attempts))
+    for attempt in range(max_attempts):
+        try:
+            return _fetch_tradingview_regular_session(
+                symbol,
+                start,
+                end,
+                directory,
+                initial_bars=initial_bars,
+                settlement_as_close=settlement_as_close,
+                attempt=attempt + 1,
+            )
+        except retryable as error:
+            if isinstance(error, ValueError) and "Start must not follow end" in str(error):
+                raise
+            write_json(
+                directory / f"regular-attempt-{attempt + 1}-error.json",
+                {"error": str(error), "at": iso_now()},
+            )
+            if attempt == max_attempts - 1:
+                raise
+            delay = float(backoff_base) * (2 ** attempt)
+            if delay > 0.0:
+                clock.sleep(delay)
+    raise RuntimeError(f"Exhausted regular-session retries for {symbol}")
+
+
 class TradingViewMarketAdapter:
     """MarketDataProvider adapter for TradingView daily continuous & dated futures feeds."""
 
@@ -290,7 +346,7 @@ class TradingViewMarketAdapter:
                 and getattr(transport, "__name__", "") == "fetch_retry"
             )
         if is_live_default_transport and tv_symbol in _TV_REGULAR_SESSION_SYMBOLS:
-            bars, metadata, provenance = _fetch_tradingview_regular_session(
+            bars, metadata, provenance = _fetch_tradingview_regular_session_retry(
                 tv_symbol,
                 start,
                 end,
@@ -310,7 +366,7 @@ class TradingViewMarketAdapter:
             )
         except ValueError as exc:
             if is_live_default_transport and "Cannot map source timestamp" in str(exc):
-                bars, metadata, provenance = _fetch_tradingview_regular_session(
+                bars, metadata, provenance = _fetch_tradingview_regular_session_retry(
                     tv_symbol,
                     start,
                     end,
@@ -338,11 +394,39 @@ class PublicMacroContextAdapter:
         csv_urls: dict[str, str] | None = None,
         http_opener: Callable[..., Any] | None = None,
         user_agent: str = "violet-nas-preview-gen/1.0",
+        http_retries: int = 3,
+        http_backoff_base: float = 0.5,
     ) -> None:
         self.market_provider: MarketDataProvider = market_provider or TradingViewMarketAdapter()
         self._csv_urls = csv_urls
         self._http_opener = http_opener
         self._user_agent = user_agent
+        self._http_retries = max(1, int(http_retries))
+        self._http_backoff_base = max(0.0, float(http_backoff_base))
+
+    def _fetch_http_with_retry(self, opener: Callable[..., Any], url: str, *, timeout: float) -> bytes:
+        from http.client import HTTPException
+        from urllib.error import HTTPError, URLError
+
+        req = Request(url, headers={"User-Agent": self._user_agent})
+        for attempt in range(self._http_retries):
+            try:
+                with opener(req, timeout=timeout) as resp:
+                    data = resp.read()
+                if not data:
+                    raise ValueError(f"Empty response from {url}")
+                return data
+            except HTTPError as exc:
+                retryable_status = exc.code in {408, 429} or exc.code >= 500
+                if not retryable_status or attempt == self._http_retries - 1:
+                    raise
+            except (URLError, HTTPException, OSError, ValueError):
+                if attempt == self._http_retries - 1:
+                    raise
+            delay = self._http_backoff_base * (2 ** attempt)
+            if delay > 0.0:
+                clock.sleep(delay)
+        raise RuntimeError(f"Exhausted HTTP retries for {url}")
 
     def _resolve_url(self, spec: ContextSeriesSpec) -> str:
         if self._csv_urls and spec.key in self._csv_urls:
@@ -380,11 +464,7 @@ class PublicMacroContextAdapter:
                 from .. import nq_context as ctx_mod
 
                 opener = ctx_mod.urlopen
-            req = Request(url, headers={"User-Agent": self._user_agent})
-            with opener(req, timeout=timeout) as resp:
-                data = resp.read()
-            if not data:
-                raise ValueError(f"Empty response from {url}")
+            data = self._fetch_http_with_retry(opener, url, timeout=timeout)
             return ContextFetchResult(
                 key=spec.key,
                 storage_filename=spec.storage_filename,

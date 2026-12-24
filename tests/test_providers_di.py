@@ -599,3 +599,115 @@ def test_review_h1_h2_m1_m2_l5_phase3_converters_and_sync_persistence(tmp_path: 
     latest_dir = proj.data / "context" / "latest"
     assert (latest_dir / "intraday_summary.parquet").is_file()
     assert (latest_dir / "dealer_flow.parquet").is_file()
+
+
+def test_sync_retry_hardening_websocket_http_and_dynamic_source_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify WebSocketException retries in fetch_retry & regular-session, HTTP 429/503/404 retry policy, and dynamic 21-source wording."""
+    import io
+    from urllib.error import HTTPError, URLError
+    import websocket
+
+    from violet_nas_preview_gen.providers import DOMAIN_CONTEXT_SPECS, PublicMacroContextAdapter
+    from violet_nas_preview_gen.providers import adapters as adapters_mod
+
+    # 1) market.fetch_retry MUST catch and retry websocket.WebSocketTimeoutException & WebSocketConnectionClosedException
+    ws_calls: list[int] = []
+
+    def _flaky_ws_fetch(symbol, start, end, raw_path, initial_bars=8000, settlement_as_close=False):
+        ws_calls.append(len(ws_calls) + 1)
+        if len(ws_calls) == 1:
+            raise websocket.WebSocketTimeoutException("simulated recv timeout")
+        if len(ws_calls) == 2:
+            raise websocket.WebSocketConnectionClosedException("simulated remote close")
+        return pd.DataFrame({"date": ["2026-12-23"]}), {"symbol": symbol}, {"ok": True}
+
+    monkeypatch.setattr(market, "fetch", _flaky_ws_fetch)
+    raw_dir = tmp_path / "ws_retry"
+    df_ws, meta_ws, prov_ws = market.fetch_retry(
+        "CME_MINI:NQ1!", "2026-12-01", "2026-12-23", raw_dir, backoff_base=0.0
+    )
+    assert len(ws_calls) == 3
+    assert prov_ws["ok"] is True and meta_ws["symbol"] == "CME_MINI:NQ1!"
+    assert (raw_dir / "attempt-1-error.json").is_file()
+    assert (raw_dir / "attempt-2-error.json").is_file()
+
+    # Deterministic date-range ValueError fails fast without retrying
+    bad_range_calls = {"n": 0}
+
+    def _bad_range_fetch(*args, **kwargs):
+        bad_range_calls["n"] += 1
+        raise ValueError("Start must not follow end")
+
+    monkeypatch.setattr(market, "fetch", _bad_range_fetch)
+    with pytest.raises(ValueError, match="Start must not follow end"):
+        market.fetch_retry("CME_MINI:NQ1!", "2026-12-24", "2026-12-23", tmp_path / "bad_range", backoff_base=0.0)
+    assert bad_range_calls["n"] == 1
+
+    # 2) _fetch_tradingview_regular_session_retry retries WebSocketException / ConnectionError
+    reg_calls: list[int] = []
+
+    def _flaky_reg(symbol, start, end, directory, initial_bars=8000, settlement_as_close=False, *, attempt=1):
+        reg_calls.append(attempt)
+        if attempt < 3:
+            raise websocket.WebSocketTimeoutException(f"timeout #{attempt}")
+        return pd.DataFrame({"date": ["2026-12-23"]}), {"symbol": symbol}, {"attempt": attempt}
+
+    monkeypatch.setattr(adapters_mod, "_fetch_tradingview_regular_session", _flaky_reg)
+    reg_dir = tmp_path / "reg_retry"
+    _df_r, _meta_r, prov_r = adapters_mod._fetch_tradingview_regular_session_retry(
+        "NASDAQ:NDXE", "2026-12-01", "2026-12-23", reg_dir, backoff_base=0.0
+    )
+    assert reg_calls == [1, 2, 3]
+    assert prov_r["attempt"] == 3
+    assert (reg_dir / "regular-attempt-1-error.json").is_file()
+    assert (reg_dir / "regular-attempt-2-error.json").is_file()
+
+    # 3) PublicMacroContextAdapter HTTP retry: retries URLError & 503, succeeds on 3rd attempt; fails fast on 404
+    class _BytesResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    http_calls = {"n": 0}
+
+    def _flaky_http(req, timeout=15.0):
+        http_calls["n"] += 1
+        if http_calls["n"] == 1:
+            raise URLError("temporary DNS hiccup")
+        if http_calls["n"] == 2:
+            raise HTTPError(req.full_url, 503, "Service Unavailable", hdrs=None, fp=None)
+        return _BytesResp(b"DATE,VIX\n2026-12-23,15.5\n")
+
+    adapter_ok = PublicMacroContextAdapter(http_opener=_flaky_http, http_retries=3, http_backoff_base=0.0)
+    res_http = adapter_ok.fetch_series(
+        CONTEXT_SPECS_BY_KEY["vix"], "2026-12-01", "2026-12-23", tmp_path / "http_ok"
+    )
+    assert http_calls["n"] == 3
+    assert res_http.raw_bytes == b"DATE,VIX\n2026-12-23,15.5\n"
+
+    calls_404 = {"n": 0}
+
+    def _http_404(req, timeout=15.0):
+        calls_404["n"] += 1
+        raise HTTPError(req.full_url, 404, "Not Found", hdrs=None, fp=None)
+
+    adapter_404 = PublicMacroContextAdapter(http_opener=_http_404, http_retries=3, http_backoff_base=0.0)
+    with pytest.raises(HTTPError):
+        adapter_404.fetch_series(CONTEXT_SPECS_BY_KEY["vix"], "2026-12-01", "2026-12-23", tmp_path / "http_404")
+    assert calls_404["n"] == 1
+
+    # 4) Dynamic pre-sync note reflects exact DOMAIN_CONTEXT_SPECS count (21 sources)
+    note = market._format_pre_sync_note_zh(
+        previous_last_date="2026-12-22",
+        synced_last_date="2026-12-23",
+        rows_added=1,
+        offline_context=False,
+        session_status={"latest_completed_session": "2026-12-23"},
+    )
+    assert f"{len(DOMAIN_CONTEXT_SPECS)} 源" in note
+    assert len(DOMAIN_CONTEXT_SPECS) == 21
+    assert "15 源" not in note

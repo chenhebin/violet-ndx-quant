@@ -18,6 +18,7 @@ import pandas as pd
 from .project import Project, digest, now, write_json
 from .providers import (
     ContextDataProvider,
+    DOMAIN_CONTEXT_SPECS,
     InstrumentSpec,
     MarketDataProvider,
     ProviderBundle,
@@ -232,9 +233,30 @@ def validate_bars(bars):
     return {"valid": not errors, "rows": len(bars), "errors": errors, "warnings": warnings}
 
 
-def fetch_retry(symbol, start, end, directory, initial_bars=8000, settlement_as_close=False):
+def _retryable_ws_exceptions() -> tuple[type[BaseException], ...]:
+    try:
+        import websocket
+
+        return (OSError, RuntimeError, ValueError, websocket.WebSocketException)
+    except ImportError:
+        return (OSError, RuntimeError, ValueError)
+
+
+def fetch_retry(
+    symbol,
+    start,
+    end,
+    directory,
+    initial_bars=8000,
+    settlement_as_close=False,
+    *,
+    attempts: int = 3,
+    backoff_base: float = 1.0,
+):
     directory = Path(directory)
-    for attempt in range(3):
+    retryable = _retryable_ws_exceptions()
+    max_attempts = max(1, int(attempts))
+    for attempt in range(max_attempts):
         try:
             return fetch(
                 symbol,
@@ -244,11 +266,15 @@ def fetch_retry(symbol, start, end, directory, initial_bars=8000, settlement_as_
                 initial_bars,
                 settlement_as_close=settlement_as_close,
             )
-        except (OSError, RuntimeError, ValueError) as error:
-            write_json(directory / f"attempt-{attempt + 1}-error.json", {"error": str(error), "at": now()})
-            if attempt == 2:
+        except retryable as error:
+            if isinstance(error, ValueError) and "Start must not follow end" in str(error):
                 raise
-            time.sleep(2 ** attempt)
+            write_json(directory / f"attempt-{attempt + 1}-error.json", {"error": str(error), "at": now()})
+            if attempt == max_attempts - 1:
+                raise
+            delay = float(backoff_base) * (2 ** attempt)
+            if delay > 0:
+                time.sleep(delay)
 
 
 def merge_bars(previous, fresh):
@@ -920,7 +946,12 @@ def _format_pre_sync_note_zh(
     offline_context: bool,
     session_status: dict,
 ) -> str:
-    scope_zh = "纳指主连与到期合约（离线纯量价模式）" if offline_context else "纳指主连、跨期合约及 15 源期权/宏观快照"
+    n_ctx = len(DOMAIN_CONTEXT_SPECS)
+    scope_zh = (
+        "纳指主连与到期合约（离线纯量价模式）"
+        if offline_context
+        else f"纳指主连、跨期合约及 {n_ctx} 源期权/宏观/宽度快照"
+    )
     latest_completed = session_status.get("latest_completed_session")
     if previous_last_date is None:
         delta_zh = f"首次初始化同步至 `{synced_last_date}`"

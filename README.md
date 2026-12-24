@@ -1,10 +1,10 @@
 # violet-nas-preview-gen
 
-纳指 100 期货（`CME_MINI:NQ1!`）多周期因果量化与艾略特波浪预测系统。支持 **未来 1 天、1 周（5 交易日）、1 个月（21 交易日）** 的涨跌方向概率、80% 自适应价格区间（CQR + ACI）、三重障碍盘中破位警报率、二阶段今日出手/观望建议，以及零外部依赖的离线交互波浪图。
+纳指 100 期货（`CME_MINI:NQ1!`）多周期因果量化与艾略特波浪预测系统。支持 **未来 1 天、1 周（5 交易日）、1 个月（21 交易日）** 的涨跌方向概率（融合隔夜/日内行为分解、期权宏观与跨指数面板）、80% 自适应价格区间（Split-CQR + ACI）、全三周期左尾支撑破位风险预警（非对称 GJR-EWMA + Viterbi DP Jump Model + 在线正交化）、二阶段今日出手/观望建议，以及零外部依赖的离线交互波浪图。
 
 ## 日常实盘一键使用指南（推荐）
 
-所有预测入口（`wave-forecast` / `predict`）现已内置 **Stage-0 前置数据同步流程（`pre_forecast_sync`）**：每次发起实盘预测前都会**自动联网增量同步**最新已完结的美股交易日线、到期季月合约及 15 源跨市场快照，并校验 CME 交易所完结场次（无需再手动记忆 `--sync`；兼容保留 `--sync`，完全离线复查可显式加 `--no-sync`）。
+所有预测入口（`wave-forecast` / `predict`）现已内置 **Stage-0 前置数据同步流程（`pre_forecast_sync`）**：每次发起实盘预测前都会**自动联网增量同步**最新已完结的美股交易日线、到期季月合约及 21 源期权/宏观/宽度跨市场快照，并校验 CME 交易所完结场次（无需再手动记忆 `--sync`；兼容保留 `--sync`，完全离线复查可显式加 `--no-sync`）。
 
 ```bash
 # 每日主力命令（默认自动执行前置数据同步 + 生成 1天/1周/1月 中文报告 + 打开交互波浪图）
@@ -31,7 +31,7 @@
 # 完全断网环境（跳过前置联网同步 + 关闭外部上下文，纯本地运行）
 ./scripts/wave_forecast.sh --no-sync --offline-context --open
 
-# 仅单独同步纳指主连、跨年到期合约及 15 源外部上下文快照
+# 仅单独同步纳指主连、跨年到期合约及 21 源外部上下文快照
 ./scripts/sync_nq.sh
 
 # 核心量化引擎（ForecastEngine 1d/5d，同样默认自动执行前置同步）实盘预测
@@ -44,8 +44,8 @@
 ### 数据源分层与依赖注入（Ports & Adapters / IoC）扩展说明
 
 系统采用四层解耦设计（`violet_nas_preview_gen/providers/`）：
-1. **抽象端口（`providers/ports.py`）**：`MarketDataProvider`、`ContextDataProvider`、`SessionCalendarPort` 纯领域协议，不绑定任何供应商。
-2. **通用数据格式转换器（`providers/converters.py`）**：`BarFrameConverter` 与 `SeriesFrameConverter` 自动把第三方 CSV/Parquet/JSON/DataFrame（任意列名大小写、斜杠日期、缺失值或无时间戳日线）转换为标准落盘契约，并由纯规则 `RuleBasedCmeCalendar` 自动补齐 CME 收盘时间戳。
+1. **抽象端口（`providers/ports.py`）**：`MarketDataProvider`、`ContextDataProvider`、`SessionCalendarPort` 及 Phase-3 可选端口 `IntradayMicrostructureProvider` / `OptionsDealerFlowProvider` 纯领域协议，不绑定任何供应商。
+2. **通用数据格式转换器（`providers/converters.py`）**：`BarFrameConverter`、`SeriesFrameConverter`、`WeeklyMacroReleaseConverter`（强制周报 PIT 发布滞后含联邦假期顺延）及 `IntradaySummaryConverter` / `DealerFlowConverter`，自动把第三方 CSV/Parquet/JSON/DataFrame 转换为标准落盘契约，并由纯规则 `RuleBasedCmeCalendar` 自动补齐 CME 收盘时间戳。
 3. **可插拔适配器（`providers/adapters.py`）**：内置默认 `TradingViewMarketAdapter` + `PublicMacroContextAdapter`、零配置的本地目录适配器 `LocalDirectoryMarketAdapter` / `LocalDirectoryContextAdapter`，以及十行代码即可接入盈透 IBKR / Databento / Polygon / Wind SDK 的函数式适配器 `CallbackMarketAdapter` / `CallbackContextAdapter`。
 4. **注册表控制反转（`providers/registry.py`）**：通过 `DEFAULT_PROVIDER_REGISTRY.register("my_vendor", factory)` 注册新数据源后，业务入库与下游量化/波浪模型代码**零修改**即可通过 `--provider my_vendor` 或 `update_market(project, provider=...)` 运行。
 
