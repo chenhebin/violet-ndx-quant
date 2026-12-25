@@ -419,6 +419,8 @@ def run_historical_simulation(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     profiles: Sequence[InstrumentProfile] = DEFAULT_PROFILES,
     cost_multipliers: Sequence[float] = COST_STRESS_MULTIPLIERS,
+    extra_h1_scored: pd.DataFrame | None = None,
+    extra_h5_scored: pd.DataFrame | None = None,
     use_cache: bool = True,
     write_cache: bool = True,
 ) -> dict[str, Any] | None:
@@ -446,10 +448,16 @@ def run_historical_simulation(
     code_sha = sim_code_digest()
     mkt_sha = frame_digest(market_df)
     cache_path = resolved_study / SIM_CACHE_FILENAME
+    tail_last_date = (
+        str(extra_h5_scored["date"].max())
+        if (extra_h5_scored is not None and not extra_h5_scored.empty and "date" in extra_h5_scored.columns)
+        else ""
+    )
     expected_cache_key = {
         "study_id": study_id,
         "sim_code_sha256": code_sha,
         "market_sha256": mkt_sha,
+        "tail_last_date": tail_last_date,
         "initial_capital_usd": float(initial_capital),
         "profiles": [p.key for p in profiles],
         "cost_multipliers": [float(c) for c in cost_multipliers],
@@ -465,6 +473,10 @@ def run_historical_simulation(
 
     h1_df = pd.read_parquet(h1_path)
     h5_df = pd.read_parquet(h5_path)
+    if extra_h1_scored is not None and not extra_h1_scored.empty:
+        h1_df = pd.concat([h1_df, extra_h1_scored], ignore_index=True)
+    if extra_h5_scored is not None and not extra_h5_scored.empty:
+        h5_df = pd.concat([h5_df, extra_h5_scored], ignore_index=True)
     bars = build_bar_observations(market_df)
     signals = build_signals_from_study_tables(market_df, h1_df, h5_df, study_summary=study_summary)
     if not signals or len(bars) < 2:

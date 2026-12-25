@@ -451,8 +451,14 @@ def test_full_workbench_contains_all_roles_controls_and_valid_svg() -> None:
     ):
         assert attr in rendered, f"Missing control attribute {attr}"
 
-    # Methodology footnote and key regime labels (plain-Chinese copy)
+    # Methodology footnote, scheme tooltip hooks, and key regime labels (plain-Chinese copy)
     assert "算账铁律（绝不注水）：一律按今天收盘出信号、明天开盘价才成交" in rendered
+    assert 'data-sim-tip-sid="long_only_risk_managed"' in rendered
+    assert 'data-sim-tip-sid="vol_target_cta"' in rendered
+    assert 'data-sim-tip-sid="card_discipline"' in rendered
+    assert 'data-sim-tip-sid="benchmark_bh"' in rendered
+    assert 'class="sim-help-q"' in rendered
+    assert "SCHEME_TOOLTIPS" in SIM_WORKBENCH_JS
     assert "2022 暴力加息熊市" in rendered
     assert "2025 真题第1年" in rendered
 

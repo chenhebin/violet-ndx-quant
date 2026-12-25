@@ -47,6 +47,7 @@ from .constants import (
 from .features import build_enriched_wave_features, build_wave_features, resolve_wave_context_dir
 from .ledger import reconcile_forward_ledger, record_live_forecast
 from .nq_arms import NQ_WAVE_ARMS, build_peer_panel_cache
+from .sim_bridge import compute_tail_sim_predictions
 from .parser import DegreeAnalysis, analyze_snapshot
 from .playbook import (
     _build_strategy_playbooks,
@@ -401,12 +402,19 @@ def _deliver_forecast_artifacts(
     sim_study_dir = (
         Path(str(payload["backtest_report_path"])).parent if payload.get("backtest_report_path") else None
     )
+    tail_h1, tail_h5 = (
+        compute_tail_sim_predictions(project, market, sim_study_dir)
+        if sim_study_dir is not None
+        else (None, None)
+    )
     sim_bundle = generate_sim_workbench(
         project,
         market,
         as_of=effective_date,
         study_dir=sim_study_dir,
         forecast_payload=payload,
+        extra_h1_scored=tail_h1,
+        extra_h5_scored=tail_h5,
         include_historical_sim=(sim_study_dir is not None),
         allow_persist_ledger=is_live_run,
         promote_latest=is_live_run,

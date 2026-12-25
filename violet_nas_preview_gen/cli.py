@@ -431,14 +431,25 @@ def main():
             from .sim import evaluate_custom_range_from_summary, generate_sim_workbench, render_sim_terminal_report
             from .sim.html_report import format_sim_terminal_line
             from .sim.study_runner import render_custom_range_terminal_report
+            from .wave.sim_bridge import compute_tail_sim_predictions
 
             market_df = pd.read_parquet(load_market(project)).reset_index(drop=True)
+            eff_mkt = (
+                market_df[market_df["date"] <= str(args.as_of)].reset_index(drop=True)
+                if args.as_of != "latest"
+                else market_df
+            )
+            tail_h1, tail_h5 = compute_tail_sim_predictions(
+                project, eff_mkt, args.study, use_cache=not args.no_cache
+            )
             sim_bundle = generate_sim_workbench(
                 project,
                 market_df if args.as_of != "latest" else None,
                 as_of=args.as_of,
                 study_dir=args.study,
                 initial_capital=args.initial_capital,
+                extra_h1_scored=tail_h1,
+                extra_h5_scored=tail_h5,
                 use_cache=not args.no_cache,
                 allow_persist_ledger=(args.as_of == "latest"),
                 promote_latest=(args.as_of == "latest"),

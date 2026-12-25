@@ -889,8 +889,8 @@ def _render_range_profit_strip_html(
         verb = "净赚 " if (pnl is not None and pnl >= 0) else "净亏 "
         pnl_abs_txt = _fmt_usd(abs(pnl) if pnl is not None else None)
         tiles.append(
-            f'<div class="sim-profit-tile" data-sim-profit-tile="{html.escape(sid)}">'
-            f'<div class="sim-profit-tile-head"><i class="sim-tip-dot" style="background:{col}"></i><b>{short}</b></div>'
+            f'<div class="sim-profit-tile" data-sim-profit-tile="{html.escape(sid)}" data-sim-tip-sid="{html.escape(sid)}">'
+            f'<div class="sim-profit-tile-head"><span class="sim-tile-name"><i class="sim-tip-dot" style="background:{col}"></i><b>{short}</b></span><span class="sim-help-q" aria-label="方案详解">?</span></div>'
             f'<div class="sim-profit-tile-val mono sim-tone-{tone}">{verb}{html.escape(pnl_abs_txt)} ({html.escape(_fmt_pct(ret, digits=1, signed=True))})</div>'
             f'<div class="sim-profit-tile-sub mono">期末 {html.escape(_fmt_usd(eq))} · 最大坑 {html.escape(_fmt_dd(dd, digits=1))}</div>'
             "</div>"
@@ -899,6 +899,7 @@ def _render_range_profit_strip_html(
         '<div class="sim-range-profit-strip" data-role="sim-range-profit-strip">'
         '<div class="sim-range-profit-head" data-role="sim-range-profit-head">'
         f'<span>所选时间段算账结果：<b class="mono">{s_dt} → {e_dt}</b>（共 {sess} 个交易日 · 投入本金 <b class="mono">{html.escape(_fmt_usd(init_cap))}</b>）</span>'
+        '<span class="sim-scheme-tip-hint">💡 鼠标移到下方任意方案卡片或「?」上，可看该方案具体怎么买卖的大白话解释</span>'
         "</div>"
         f'<div class="sim-range-profit-grid" data-role="sim-range-profit-grid">{"".join(tiles)}</div>'
         "</div>"
@@ -1180,9 +1181,10 @@ def _render_dual_chart_block_html(
         swatch_cls = "sim-swatch sim-swatch-dashed" if is_dashed else "sim-swatch"
         legend_btns.append(
             f'<button type="button" class="sim-legend-btn active" aria-pressed="true" '
-            f'data-sim-strategy="{html.escape(sid)}">'
+            f'data-sim-strategy="{html.escape(sid)}" data-sim-tip-sid="{html.escape(sid)}">'
             f'<span class="{swatch_cls}" style="--sim-sw:{html.escape(col)}"></span>'
             f"<span>{html.escape(short + star)}</span>"
+            f'<span class="sim-help-q">?</span>'
             f"</button>"
         )
 
@@ -1383,8 +1385,9 @@ def _render_attribution_drawer_html(
     order = _resolve_strategy_order(sim_summary)
     meta = _resolve_strategy_meta(sim_summary)
     yearly_headers = "".join(
-        f'<th><span class="sim-th-dot" style="background:{html.escape(str((meta.get(sid) or {}).get("color") or "#94a3b8"))}"></span>'
-        f'{html.escape(str((meta.get(sid) or {}).get("short_zh") or sid))}</th>'
+        f'<th data-sim-tip-sid="{html.escape(sid)}" style="cursor:help">'
+        f'<span class="sim-th-dot" style="background:{html.escape(str((meta.get(sid) or {}).get("color") or "#94a3b8"))}"></span>'
+        f'{html.escape(str((meta.get(sid) or {}).get("short_zh") or sid))} <span class="sim-help-q">?</span></th>'
         for sid in order
     )
     yearly_rows = _render_yearly_table_rows(sim_summary, profile_key, cost_key, split_key, order)
@@ -1462,7 +1465,7 @@ def render_sim_workbench_section(
         study_span = (
             f'<span class="sim-pill sim-pill-info mono">'
             f'{html.escape(str(sim_summary["data_start"]))} ~ {html.escape(str(sim_summary["data_end"]))}'
-            f" · 前18年老账 {dev_n}天 / 近2年真题 {ho_n}天</span>"
+            f" · 已追平最新完结日（前18年老账 {dev_n}天 / 近2年真题 {ho_n}天）</span>"
         )
 
     embedded_payload = {
@@ -1535,9 +1538,9 @@ SIM_WORKBENCH_CSS: str = """
     position: relative;
     background: var(--surface, rgba(10, 17, 32, 0.78));
     border: 1px solid var(--border, rgba(148, 163, 184, 0.14));
-    border-radius: 16px;
-    padding: 18px 18px 16px;
-    margin-bottom: 16px;
+    border-radius: 18px;
+    padding: 22px 24px 20px;
+    margin-bottom: 18px;
     backdrop-filter: blur(14px);
     color: var(--text, #f1f5f9);
   }
@@ -1780,34 +1783,100 @@ SIM_WORKBENCH_CSS: str = """
   .sim-range-profit-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 9px;
+    gap: 12px;
   }
   @media (max-width: 880px) {
     .sim-range-profit-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
+  .sim-scheme-tip-hint {
+    font-size: 11.5px;
+    color: #7dd3fc;
+  }
   .sim-profit-tile {
-    padding: 8px 10px;
-    border-radius: 10px;
-    background: rgba(15, 23, 42, 0.68);
-    border: 1px solid rgba(148, 163, 184, 0.12);
+    padding: 10px 13px;
+    border-radius: 11px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.15);
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
+    cursor: help;
+    transition: border-color 0.18s ease, transform 0.18s ease, background 0.18s ease;
+  }
+  .sim-profit-tile:hover {
+    border-color: rgba(56, 189, 248, 0.48);
+    background: rgba(15, 27, 48, 0.90);
+    transform: translateY(-1px);
   }
   .sim-profit-tile-head {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 6px;
-    font-size: 11.5px;
+    font-size: 12px;
     color: #e2e8f0;
   }
+  .sim-tile-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
   .sim-profit-tile-val {
-    font-size: 13.5px;
+    font-size: 15px;
     font-weight: 700;
   }
   .sim-profit-tile-sub {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--muted, #94a3b8);
+  }
+  .sim-help-q {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    color: #bae6fd;
+    background: rgba(56, 189, 248, 0.16);
+    border: 1px solid rgba(56, 189, 248, 0.36);
+    flex: none;
+  }
+  .sim-scheme-tip {
+    max-width: 390px;
+    line-height: 1.55;
+  }
+  .sim-scheme-tip-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 700;
+    color: #f8fafc;
+    margin-bottom: 6px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  }
+  .sim-scheme-tip-one {
+    font-size: 12px;
+    color: #a7f3d0;
+    margin-bottom: 6px;
+    font-weight: 600;
+  }
+  .sim-scheme-tip-list {
+    margin: 0 0 6px;
+    padding-left: 16px;
+    font-size: 11.5px;
+    color: #e2e8f0;
+  }
+  .sim-scheme-tip-list li { margin-bottom: 3px; }
+  .sim-scheme-tip-fit {
+    font-size: 11px;
+    color: #93c5fd;
+    background: rgba(30, 58, 138, 0.28);
+    border-radius: 6px;
+    padding: 4px 8px;
   }
   /* Component B: BorderBeam Virtual Account & Next-Open Order Strip */
   .sim-order-beam {
@@ -1913,16 +1982,16 @@ SIM_WORKBENCH_CSS: str = """
   .sim-kpi-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 12px;
-    margin-bottom: 14px;
+    gap: 15px;
+    margin-bottom: 16px;
   }
   .sim-kpi-card {
     position: relative;
     overflow: hidden;
-    border-radius: 14px;
-    background: rgba(15, 23, 42, 0.64);
-    border: 1px solid rgba(148, 163, 184, 0.13);
-    padding: 13px 14px 12px;
+    border-radius: 15px;
+    background: rgba(15, 23, 42, 0.68);
+    border: 1px solid rgba(148, 163, 184, 0.15);
+    padding: 15px 17px 14px;
     display: flex;
     flex-direction: column;
     gap: 7px;
@@ -2299,6 +2368,51 @@ SIM_WORKBENCH_JS: str = """
     vol_target_cta: { short_zh: '方案B·按波动控仓', color: '#38bdf8', featured: false },
     card_discipline: { short_zh: '方案C·照卡片做', color: '#fbbf24', featured: false },
     benchmark_bh: { short_zh: '对照·一直死拿', color: '#94a3b8', featured: false }
+  };
+  const SCHEME_TOOLTIPS = {
+    long_only_risk_managed: {
+      title: '方案 A · 顺势跟涨 + 破位防雷 ★（推荐主力方案）',
+      color: '#34d399',
+      one: '一句话讲明白：只买涨、不做空；平时跟着纳指慢牛赚钱，一旦嗅到大跌危险立刻砍半仓或清仓躲大坑。',
+      bullets: [
+        '看 1 周预测定底仓：高把握看涨拿 100% 满仓，普通偏涨拿 85% 仓，方向五五开留 65% 底仓防踏空，明确看跌直接 0% 空仓休息。',
+        '防雷急刹车：只要 1 日或 1 周破位警报亮红灯，强制最高只留 50% 半仓（双红灯缩到 35%）。',
+        '防插针保命止损：硬止损放在「1 周盘中防插针下沿」再往下留一点安全垫，防正常洗盘扫损，真大崩盘先保本金。'
+      ],
+      fit: '适合谁：平时买纳指 ETF（如 QQQ）或只做多期货、不想做空、但不想在熊市硬扛腰斩的人。'
+    },
+    vol_target_cta: {
+      title: '方案 B · 按波动大小自动控仓（机构控回撤 / 可轻仓做空）',
+      color: '#38bdf8',
+      one: '一句话讲明白：行情越平稳越敢多拿，行情上蹿下跳就自动少买；确认走熊时还会最多拿半仓做空对冲。',
+      bullets: [
+        '看市场脾气下菜碟：根据最近 20 天真实波动大小自动缩放仓位，把账户全年震荡幅度按在 15% 左右。',
+        '涨跌都能应对：看涨最多 100% 满仓；明确看跌时最多反手拿 -50% 空单（在下跌市也能回血）。',
+        '省手续费忍手带：只要算出来的新仓位跟昨天相差不到 15%，就原地不动不折腾，省下买卖滑点手续费。'
+      ],
+      fit: '适合谁：最看重「曲线平稳、回撤坑浅」，且交易账户支持做空（比如做 MNQ 微型期货）的人。'
+    },
+    card_discipline: {
+      title: '方案 C · 照着预测卡片档位做（傻瓜式一比一跟单）',
+      color: '#fbbf24',
+      one: '一句话讲明白：完全不用自己算比例，上方「未来 1 周」卡片底下写什么档位，第二天开盘就照买几成仓。',
+      bullets: [
+        '标准顺势多头档 → 100% 满仓；轻仓顺势试多档 → 65% 仓位；',
+        '防雷降杠杆档 → 45% 仓位；区间档 / 观望档 → 25%～40% 轻底仓；',
+        '防守减仓 / 高危防守档 → 0% 空仓看戏（同样带盘中防插针保命止损）。'
+      ],
+      fit: '适合谁：每天只看一眼上方预测卡片结论，想按固定几成仓位简单省心手动跟做的人。'
+    },
+    benchmark_bh: {
+      title: '对照基准 · 一直满仓死拿不动（检验模型有没有用的尺子）',
+      color: '#94a3b8',
+      one: '一句话讲明白：第一天开盘 100% 全仓买进，之后不管遇到金融危机、疫情熔断还是加息熊市，闭眼死拿一天都不卖。',
+      bullets: [
+        '为什么要摆这条线：纳指长期慢牛，很多瞎折腾的策略最后还不如死拿。',
+        '公平起跑线：同样扣除了首日买进成本与期货每季度换合约费用；拿它跟 A/B/C 一比，就能诚实看出模型到底有没有帮你少摔大坑、提高赚钱性价比。'
+      ],
+      fit: '怎么看对比：熊市/震荡市看 A/B/C 能不能比死拿少亏很多钱；牛市看能不能跟住大部分涨幅。'
+    }
   };
   const REGIME_LABELS = {
     '2008': '2008 金融海啸暴跌',
@@ -3436,14 +3550,50 @@ SIM_WORKBENCH_JS: str = """
         const dd = num(st.max_drawdown);
         const verb = (pnl !== null && pnl < 0) ? '净亏 ' : '净赚 ';
         return (
-          '<div class="sim-profit-tile" data-sim-profit-tile="' + esc(sid) + '">' +
-            '<div class="sim-profit-tile-head"><i class="sim-tip-dot" style="background:' + esc(sm.color || '#94a3b8') + '"></i><b>' + esc(sm.short_zh || sid) + '</b></div>' +
+          '<div class="sim-profit-tile" data-sim-profit-tile="' + esc(sid) + '" data-sim-tip-sid="' + esc(sid) + '">' +
+            '<div class="sim-profit-tile-head"><span class="sim-tile-name"><i class="sim-tip-dot" style="background:' + esc(sm.color || '#94a3b8') + '"></i><b>' + esc(sm.short_zh || sid) + '</b></span><span class="sim-help-q">?</span></div>' +
             '<div class="sim-profit-tile-val mono sim-tone-' + toneOf(pnl) + '">' + verb + esc(fmtUsd(pnl !== null ? Math.abs(pnl) : null, false, 0)) + ' (' + esc(fmtPct(ret, 1, true)) + ')</div>' +
             '<div class="sim-profit-tile-sub mono">期末 ' + esc(fmtUsd(eq, false, 0)) + ' · 最大坑 ' + esc(fmtDd(dd, 1)) + '</div>' +
           '</div>'
         );
       }).join('');
     }
+    bindSchemeTooltips();
+  }
+
+  function renderSchemeTooltipHtml(sid) {
+    const info = SCHEME_TOOLTIPS[sid];
+    if (!info) return '';
+    const items = (info.bullets || []).map(function(b) { return '<li>' + esc(b) + '</li>'; }).join('');
+    return (
+      '<div class="sim-scheme-tip">' +
+        '<div class="sim-scheme-tip-title"><i class="sim-tip-dot" style="background:' + esc(info.color) + '"></i><span>' + esc(info.title) + '</span></div>' +
+        '<div class="sim-scheme-tip-one">' + esc(info.one) + '</div>' +
+        '<ul class="sim-scheme-tip-list">' + items + '</ul>' +
+        '<div class="sim-scheme-tip-fit">' + esc(info.fit) + '</div>' +
+      '</div>'
+    );
+  }
+
+  function bindSchemeTooltips() {
+    if (!tooltip) return;
+    root.querySelectorAll('[data-sim-tip-sid]').forEach(function(el) {
+      if (el.getAttribute('data-tip-bound') === '1') return;
+      el.setAttribute('data-tip-bound', '1');
+      el.addEventListener('mouseenter', function(e) {
+        const sid = el.getAttribute('data-sim-tip-sid');
+        const htmlContent = renderSchemeTooltipHtml(sid);
+        if (!htmlContent) return;
+        tooltip.innerHTML = htmlContent;
+        placeTooltip(e);
+      });
+      el.addEventListener('mousemove', function(e) {
+        if (tooltip.style.display === 'block') placeTooltip(e);
+      });
+      el.addEventListener('mouseleave', function() {
+        tooltip.style.display = 'none';
+      });
+    });
   }
 
   function syncDateInputsFromSplit() {
@@ -3503,6 +3653,7 @@ SIM_WORKBENCH_JS: str = """
     updateKpis();
     renderChart();
     updateTables();
+    bindSchemeTooltips();
   }
 
   // Bind spotlight mousemove
@@ -3748,9 +3899,10 @@ SIM_STANDALONE_PAGE_CSS = """
   .sim-page-wrap {
     position: relative;
     z-index: 1;
-    max-width: 1200px;
+    width: 100%;
+    max-width: min(97vw, 1920px);
     margin: 0 auto;
-    padding: 24px 20px 36px;
+    padding: clamp(18px, 1.8vw, 30px) clamp(16px, 2.2vw, 36px) 40px;
   }
   .mono {
     font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;

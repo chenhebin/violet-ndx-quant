@@ -46,9 +46,10 @@ WORKBENCH_CSS = """
   .wrap {
     position: relative;
     z-index: 1;
-    max-width: 1200px;
+    width: 100%;
+    max-width: min(97vw, 1920px);
     margin: 0 auto;
-    padding: 24px 20px 36px;
+    padding: clamp(18px, 1.8vw, 30px) clamp(16px, 2.2vw, 36px) 40px;
   }
   .mono {
     font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
@@ -153,16 +154,16 @@ WORKBENCH_CSS = """
   .bento-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 14px;
-    margin-bottom: 16px;
+    gap: 16px;
+    margin-bottom: 18px;
   }
   .bento-card {
     position: relative;
     overflow: hidden;
-    border-radius: 16px;
+    border-radius: 18px;
     background: var(--surface);
     border: 1px solid var(--border);
-    padding: 16px 17px 14px;
+    padding: 18px 20px 16px;
     backdrop-filter: blur(14px);
     display: flex;
     flex-direction: column;

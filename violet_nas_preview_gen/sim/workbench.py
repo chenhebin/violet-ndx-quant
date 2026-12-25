@@ -165,6 +165,8 @@ def generate_sim_workbench(
     study_dir: Path | str | None = None,
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     forecast_payload: Mapping[str, Any] | None = None,
+    extra_h1_scored: pd.DataFrame | None = None,
+    extra_h5_scored: pd.DataFrame | None = None,
     include_historical_sim: bool = True,
     use_cache: bool = True,
     allow_persist_ledger: bool | None = None,
@@ -197,6 +199,8 @@ def generate_sim_workbench(
             market,
             study_dir=study_dir,
             initial_capital=initial_capital,
+            extra_h1_scored=extra_h1_scored,
+            extra_h5_scored=extra_h5_scored,
             use_cache=use_cache,
         )
         if include_historical_sim
