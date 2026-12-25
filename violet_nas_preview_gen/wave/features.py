@@ -22,11 +22,13 @@ from ..intraday_proxy import (
     build_intraday_proxy_features,
 )
 from ..nq_context import (
+    DEFAULT_CONTEXT_DIR,
     NQ_CONTEXT_FEATURES,
     NQ_MACRO_BREADTH_FEATURES,
     OPTIONAL_MICRO_DEALER_FEATURES,
     PANEL_FEATURES,
     PURE_NQ_EXTRA_FEATURES,
+    _resolve_file,
     build_nq_context_features,
     build_nq_macro_breadth_features,
     build_panel_feature_matrix,
@@ -91,6 +93,10 @@ WAVE_PURE_EXTRA_NEW: tuple[str, ...] = tuple(
     c for c in PURE_NQ_EXTRA_FEATURES if c not in ALL_WAVE_FEATURES
 ) + ("p_stress",)
 
+SPOT_INTRADAY_PROXY_BASE_FEATURES: tuple[str, ...] = tuple(
+    f"spot_{c}" for c in INTRADAY_PROXY_BASE_FEATURES
+)
+
 WAVE_PURE_FEATURES: tuple[str, ...] = (
     ALL_WAVE_FEATURES
     + WAVE_PURE_EXTRA_NEW
@@ -104,6 +110,7 @@ WAVE_MACRO_FEATURES: tuple[str, ...] = (
     + INTRADAY_PROXY_PEER_FEATURES
     + NQ_MACRO_BREADTH_FEATURES
     + OPTIONAL_MICRO_DEALER_FEATURES
+    + SPOT_INTRADAY_PROXY_BASE_FEATURES
 )
 
 CORE_PURE_WAVE_COLS: tuple[str, ...] = (
@@ -387,6 +394,24 @@ def resolve_wave_context_dir(
     return None
 
 
+def lock_wave_context_snapshot(
+    project: Project | None,
+    context_dir: Path | str | None = None,
+) -> Path | None:
+    """Resolve and pin a symlinked ``latest`` context snapshot once per run."""
+    base = resolve_wave_context_dir(project, context_dir)
+    eff_base = base if base is not None else DEFAULT_CONTEXT_DIR
+    latest_candidate = eff_base / "latest"
+    if latest_candidate.is_symlink():
+        try:
+            resolved = latest_candidate.resolve()
+            if resolved.is_dir():
+                return resolved
+        except OSError:
+            pass
+    return base
+
+
 def build_enriched_wave_features(
     market: pd.DataFrame,
     *,
@@ -402,22 +427,27 @@ def build_enriched_wave_features(
     )
     new_panel_cols = [c for c in PANEL_FEATURES if c not in ALL_WAVE_FEATURES]
     if df.empty:
-        for col in (
-            *new_panel_cols,
-            "p_stress",
-            *JUMP_MODEL_FEATURE_COLUMNS,
-            *INTRADAY_PROXY_FEATURES,
-            *BARRIER_CORE_FEATURES,
-            *NQ_CONTEXT_FEATURES,
-            *NQ_MACRO_BREADTH_FEATURES,
-            *OPTIONAL_MICRO_DEALER_FEATURES,
-            "vxn_daily_vol_l1",
-            "support_stop_ret_h1",
-            "support_stop_ret_h5",
-            "support_stop_ret_h21",
-        ):
-            if col not in wave_df.columns:
-                wave_df[col] = pd.Series(dtype=float)
+        missing_empty = {
+            col: pd.Series(dtype=float)
+            for col in (
+                *new_panel_cols,
+                "p_stress",
+                *JUMP_MODEL_FEATURE_COLUMNS,
+                *INTRADAY_PROXY_FEATURES,
+                *SPOT_INTRADAY_PROXY_BASE_FEATURES,
+                *BARRIER_CORE_FEATURES,
+                *NQ_CONTEXT_FEATURES,
+                *NQ_MACRO_BREADTH_FEATURES,
+                *OPTIONAL_MICRO_DEALER_FEATURES,
+                "vxn_daily_vol_l1",
+                "support_stop_ret_h1",
+                "support_stop_ret_h5",
+                "support_stop_ret_h21",
+            )
+            if col not in wave_df.columns
+        }
+        if missing_empty:
+            wave_df = pd.concat([wave_df, pd.DataFrame(missing_empty)], axis=1)
         return wave_df
 
     panel_df = build_panel_feature_matrix(df)
@@ -428,6 +458,29 @@ def build_enriched_wave_features(
     jm_df = build_jump_model_features(df, context_df=ctx_df)
     peer_frames = build_peer_panel_frames(df, context_dir=context_dir)
     intraday_df = build_intraday_proxy_features(df, peer_frames=peer_frames)
+    spot_base_df: pd.DataFrame | None = None
+    ndx_path = _resolve_file("tv_ndx.parquet", context_dir=context_dir)
+    if ndx_path is not None:
+        try:
+            spot_ndx_df = (
+                pd.read_csv(ndx_path)
+                if ndx_path.suffix.lower() == ".csv"
+                else pd.read_parquet(ndx_path)
+            )
+            if spot_ndx_df is not None and not spot_ndx_df.empty:
+                spot_base_df = build_intraday_proxy_features(
+                    df,
+                    peer_frames=None,
+                    spot_ndx_df=spot_ndx_df,
+                    spot_session_verified_regular=True,
+                )[list(INTRADAY_PROXY_BASE_FEATURES)]
+        except Exception:
+            spot_base_df = None
+    if spot_base_df is None:
+        spot_base_df = intraday_df[list(INTRADAY_PROXY_BASE_FEATURES)].copy()
+    spot_base_df = spot_base_df.rename(
+        columns={c: f"spot_{c}" for c in INTRADAY_PROXY_BASE_FEATURES}
+    ).reset_index(drop=True)
     barrier_df = build_barrier_risk_features(
         df,
         context_df=ctx_df,
@@ -460,6 +513,7 @@ def build_enriched_wave_features(
             pd.DataFrame({"p_stress": p_stress}),
             jm_df[list(JUMP_MODEL_FEATURE_COLUMNS)].reset_index(drop=True),
             intraday_df[list(INTRADAY_PROXY_FEATURES)].reset_index(drop=True),
+            spot_base_df[list(SPOT_INTRADAY_PROXY_BASE_FEATURES)].reset_index(drop=True),
             barrier_df[list(BARRIER_CORE_FEATURES)].reset_index(drop=True),
             ctx_df[list(NQ_CONTEXT_FEATURES)].reset_index(drop=True),
             macro_breadth_df[list(NQ_MACRO_BREADTH_FEATURES)].reset_index(drop=True),

@@ -79,6 +79,20 @@ _H1_OVERNIGHT_RTH_COLS: tuple[str, ...] = (
     "nq_es_ov_spread_5",
 )
 
+_H1_SPOT_OVERNIGHT_RTH_COLS: tuple[str, ...] = (
+    "spot_overnight_ret_1",
+    "spot_rth_ret_1",
+    "spot_ov_rth_tug_5",
+    "spot_gap_fade_quadrant",
+    "spot_gap_fade_5",
+    "spot_rth_body_efficiency",
+    "spot_overnight_var_share_20",
+    "nq_es_ov_spread_5",
+)
+
+_H5_OVERNIGHT_RTH_COLS: tuple[str, ...] = _H1_OVERNIGHT_RTH_COLS + ("ov_rth_tug_20",)
+_H5_SPOT_OVERNIGHT_RTH_COLS: tuple[str, ...] = _H1_SPOT_OVERNIGHT_RTH_COLS + ("spot_ov_rth_tug_20",)
+
 _ORTHO_RIDGE_LAM: float = 25.0
 
 _BARRIER_RISK_COLS: tuple[str, ...] = (
@@ -1093,8 +1107,8 @@ def _fit_arm_experts(
             z_eval_parts.append(z_rw)
             base_rates.append(w_base_exp)
 
-        # M3: Orthogonalized Overnight/RTH Behavioral Proxy expert (strictly h == 1 verified positive)
-        if horizon == 1 and len(overnight_idx) > 0:
+        # M3: Orthogonalized Overnight/RTH Behavioral Proxy expert (active on h in (1, 5) for nq_macro_wave)
+        if horizon in (1, 5) and len(overnight_idx) > 0:
             exp_ov, z_ov = _fit_ortho_rsz_expert(
                 x_arm,
                 pure_idx,
@@ -1424,7 +1438,14 @@ def fit_nq_wave_components(
     wave_idx = tuple(col_idx[c] for c in ALL_WAVE_FEATURES if c in col_idx)
     ctx_idx = tuple(col_idx[c] for c in CORE_CTX_WAVE_COLS if c in col_idx)
     micro_idx = tuple(col_idx[c] for c in _H1_MICRO_COLS if c in col_idx)
-    overnight_idx = tuple(col_idx[c] for c in _H1_OVERNIGHT_RTH_COLS if c in col_idx)
+    if horizon == 1:
+        ov_cols = _H1_SPOT_OVERNIGHT_RTH_COLS if "spot_overnight_ret_1" in col_idx else _H1_OVERNIGHT_RTH_COLS
+        overnight_idx = tuple(col_idx[c] for c in ov_cols if c in col_idx)
+    elif horizon == 5:
+        ov_cols = _H5_SPOT_OVERNIGHT_RTH_COLS if "spot_overnight_ret_1" in col_idx else _H5_OVERNIGHT_RTH_COLS
+        overnight_idx = tuple(col_idx[c] for c in ov_cols if c in col_idx)
+    else:
+        overnight_idx = ()
     phase3_idx = tuple(col_idx[c] for c in OPTIONAL_MICRO_DEALER_FEATURES if c in col_idx)
     stress_col = col_idx["p_stress"]
 
