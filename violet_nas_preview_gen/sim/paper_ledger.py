@@ -1271,6 +1271,46 @@ def _reconcile_and_stage_impl(
 
     has_pending = any(pending_by_track[k] is not None for k in _TRACK_KEYS)
 
+    # Also compute preview next-open orders for all 4 comparison schemes so UI scheme-switching updates dynamically
+    all_policies: dict[str, PositionSizingPolicy] = {}
+    try:
+        from .policies import build_default_policies
+
+        all_policies = build_default_policies()
+    except Exception:
+        all_policies = {policy.strategy_id: policy}
+
+    ref_sig_for_all: SignalSnapshot | None = current_signal
+    if ref_sig_for_all is None and unsettled_visible:
+        raw_sig = unsettled_visible[-1].get("signal")
+        if isinstance(raw_sig, dict):
+            try:
+                ref_sig_for_all = SignalSnapshot(**raw_sig)
+            except Exception:
+                ref_sig_for_all = None
+
+    pending_by_strategy: dict[str, dict[str, dict[str, Any]]] = {k: {} for k in _TRACK_KEYS}
+    if ref_sig_for_all is not None:
+        for sid, pol in all_policies.items():
+            for k in _TRACK_KEYS:
+                if sid == policy.strategy_id and pending_by_track[k] is not None:
+                    pending_by_strategy[k][sid] = dict(pending_by_track[k])
+                    continue
+                p_ord = pol.decide(ref_sig_for_all, vis_states[k], profiles[k])
+                est_c = 0
+                if k == "mnq_futures":
+                    est_c, _ = _estimate_contracts(
+                        vis_states[k].equity_usd,
+                        float(p_ord.target_weight),
+                        float(ref_sig_for_all.anchor_close),
+                        profiles[k],
+                    )
+                pending_by_strategy[k][sid] = _format_pending_order(
+                    p_ord.to_dict(),
+                    sealed=bool(pending_is_sealed and sid == policy.strategy_id),
+                    target_contracts_est=est_c,
+                )
+
     tracks_summary: dict[str, dict[str, Any]] = {}
     for k in _TRACK_KEYS:
         prof = profiles[k]
@@ -1310,6 +1350,7 @@ def _reconcile_and_stage_impl(
             "win_rate": win_rate,
             "curves": track_curves[k],
             "pending_order": pending_by_track[k],
+            "pending_orders_by_strategy": pending_by_strategy[k],
             "recent_fills": recent_fills,
         }
 

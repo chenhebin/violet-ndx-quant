@@ -509,7 +509,7 @@ def _render_dual_deck_svg(
             f'text-anchor="end" class="mono">{html.escape(_fmt_compact_usd(tv))}</text>'
         )
 
-    # $100,000 initial capital baseline
+    # $100,000 initial capital baseline (label right-aligned so it never overlaps left curve start)
     y_base = y_eq_of(initial_capital)
     if y_base is not None and y_eq_top <= y_base <= y_eq_bot:
         elems.append(
@@ -517,8 +517,8 @@ def _render_dual_deck_svg(
             f'stroke="rgba(148,163,184,0.42)" stroke-dasharray="4,4" stroke-width="1"/>'
         )
         elems.append(
-            f'<text x="{pl + 8:.1f}" y="{max(y_eq_top + 12, y_base - 5):.1f}" fill="#94a3b8" '
-            f'font-size="10" opacity="0.85">{html.escape(_fmt_compact_usd(initial_capital))} 初始本金</text>'
+            f'<text x="{w - pr - 8:.1f}" y="{max(y_eq_top + 12, y_base - 5):.1f}" fill="#94a3b8" '
+            f'font-size="10" text-anchor="end" opacity="0.82">{html.escape(_fmt_compact_usd(initial_capital))} 起步本金线</text>'
         )
 
     # Lower deck grid & Y labels
@@ -867,6 +867,7 @@ def _render_range_profit_strip_html(
     order = _resolve_strategy_order(sim_summary)
     meta = _resolve_strategy_meta(sim_summary)
     init_cap = _f(sim_summary.get("initial_capital_usd")) or _DEFAULT_INITIAL_CAPITAL
+    feat_id = _resolve_featured_id(sim_summary)
     s_dt = html.escape(str(split.get("start_date") or "—"))
     e_dt = html.escape(str(split.get("end_date") or "—"))
     sess = _i(split.get("sessions"), 0)
@@ -879,6 +880,9 @@ def _render_range_profit_strip_html(
         sm = meta.get(sid) or {}
         short = html.escape(str(sm.get("short_zh") or sid))
         col = html.escape(str(sm.get("color") or "#94a3b8"))
+        is_sel = sid == feat_id
+        sel_cls = " is-selected" if is_sel else ""
+        sel_badge = '<span class="sim-sel-tag">当前查看</span>' if is_sel else ""
         eq = _f(st.get("ending_equity_usd"))
         pnl = _f(st.get("net_profit_usd"))
         if pnl is None and eq is not None:
@@ -889,8 +893,13 @@ def _render_range_profit_strip_html(
         verb = "净赚 " if (pnl is not None and pnl >= 0) else "净亏 "
         pnl_abs_txt = _fmt_usd(abs(pnl) if pnl is not None else None)
         tiles.append(
-            f'<div class="sim-profit-tile" data-sim-profit-tile="{html.escape(sid)}" data-sim-tip-sid="{html.escape(sid)}">'
-            f'<div class="sim-profit-tile-head"><span class="sim-tile-name"><i class="sim-tip-dot" style="background:{col}"></i><b>{short}</b></span><span class="sim-help-q" aria-label="方案详解">?</span></div>'
+            f'<div class="sim-profit-tile{sel_cls}" role="button" tabindex="0" '
+            f'aria-pressed="{"true" if is_sel else "false"}" style="--tile-accent:{col}" '
+            f'data-sim-profit-tile="{html.escape(sid)}" data-sim-select-strategy="{html.escape(sid)}">'
+            f'<div class="sim-profit-tile-head">'
+            f'<span class="sim-tile-name"><i class="sim-tip-dot" style="background:{col}"></i><b>{short}</b>{sel_badge}</span>'
+            f'<span class="sim-help-q" data-sim-tip-sid="{html.escape(sid)}" aria-label="方案详解">?</span>'
+            f"</div>"
             f'<div class="sim-profit-tile-val mono sim-tone-{tone}">{verb}{html.escape(pnl_abs_txt)} ({html.escape(_fmt_pct(ret, digits=1, signed=True))})</div>'
             f'<div class="sim-profit-tile-sub mono">期末 {html.escape(_fmt_usd(eq))} · 最大坑 {html.escape(_fmt_dd(dd, digits=1))}</div>'
             "</div>"
@@ -899,7 +908,7 @@ def _render_range_profit_strip_html(
         '<div class="sim-range-profit-strip" data-role="sim-range-profit-strip">'
         '<div class="sim-range-profit-head" data-role="sim-range-profit-head">'
         f'<span>所选时间段算账结果：<b class="mono">{s_dt} → {e_dt}</b>（共 {sess} 个交易日 · 投入本金 <b class="mono">{html.escape(_fmt_usd(init_cap))}</b>）</span>'
-        '<span class="sim-scheme-tip-hint">💡 鼠标移到下方任意方案卡片或「?」上，可看该方案具体怎么买卖的大白话解释</span>'
+        '<span class="sim-scheme-tip-hint">👆 点击任意方案卡片，下方 4 张详细账单与曲线立即同步切换 · 悬停「?」看方案大白话解释</span>'
         "</div>"
         f'<div class="sim-range-profit-grid" data-role="sim-range-profit-grid">{"".join(tiles)}</div>'
         "</div>"
@@ -970,13 +979,14 @@ def _render_order_beam_html(paper_portfolio: dict[str, Any] | None, profile_key:
 
         order_body = (
             '<div class="sim-beam-head">'
-            '<span class="sim-beam-kicker">T+1 开盘计划（明天怎么买）</span>'
-            f'<span class="sim-beam-date mono">基于 {sig_date} 收盘</span>'
+            '<span class="sim-beam-kicker">下个开盘日操作参考</span>'
+            '<span class="sim-help-q" data-sim-tip-sid="__next_open_help__" aria-label="说明">?</span>'
+            f'<span class="sim-beam-date mono">基于 {sig_date} 收盘算出</span>'
             f"{seal_pill}"
             f'<span class="sim-pill sim-pill-{s_tone}">{html.escape(stance_zh)}</span>'
             "</div>"
             '<div class="sim-beam-metrics">'
-            f'<span>建议仓位 <b class="mono">{html.escape(target_txt)}</b></span>'
+            f'<span>下个开盘建议仓位 <b class="mono">{html.escape(target_txt)}</b></span>'
             f'<span>盘中保命止损线（防插针） <b class="mono sim-tone-warn">{html.escape(stop_txt)}</b></span>'
             "</div>"
             f'<div class="sim-beam-reason">{html.escape(reason_zh)}</div>'
@@ -984,10 +994,11 @@ def _render_order_beam_html(paper_portfolio: dict[str, Any] | None, profile_key:
     else:
         order_body = (
             '<div class="sim-beam-head">'
-            '<span class="sim-beam-kicker">T+1 开盘计划（明天怎么买）</span>'
+            '<span class="sim-beam-kicker">下个开盘日操作参考</span>'
+            '<span class="sim-help-q" data-sim-tip-sid="__next_open_help__" aria-label="说明">?</span>'
             '<span class="sim-pill sim-pill-neutral">待出信号</span>'
             "</div>"
-            '<div class="sim-beam-reason">还没生成明天的买卖计划；每天收盘跑完预测后会自动在这里记下明天的仓位和保命止损价。</div>'
+            '<div class="sim-beam-reason">还没生成下个开盘日的买卖参考；每次收盘跑完预测后会自动在这里记下建议仓位和保命止损价。</div>'
         )
 
     return (
@@ -995,7 +1006,8 @@ def _render_order_beam_html(paper_portfolio: dict[str, Any] | None, profile_key:
         '<div class="sim-order-beam-inner">'
         '<div class="sim-beam-col sim-beam-acct">'
         '<div class="sim-beam-head">'
-        '<span class="sim-beam-kicker">我的 10 万美金虚拟账本</span>'
+        '<span class="sim-beam-kicker">从今往后每日跟单虚拟存折</span>'
+        '<span class="sim-help-q" data-sim-tip-sid="__next_open_help__" aria-label="说明">?</span>'
         f'<span class="sim-beam-track">{html.escape(track_label)}</span>'
         f"{status_badge}"
         "</div>"
@@ -1501,9 +1513,9 @@ def render_sim_workbench_section(
         "</div>"
         f"{controls_html}"
         f"{range_profit_html}"
-        f"{order_beam_html}"
         f"{kpi_grid_html}"
         f"{dual_chart_html}"
+        f"{order_beam_html}"
         f"{drawer_html}"
         '<div id="sim-tooltip" class="sim-tooltip" role="status" aria-live="polite"></div>'
         f'<script type="application/json" id="sim-workbench-data" data-role="sim-json">{safe_json}</script>'
@@ -1793,20 +1805,35 @@ SIM_WORKBENCH_CSS: str = """
     color: #7dd3fc;
   }
   .sim-profit-tile {
-    padding: 10px 13px;
-    border-radius: 11px;
+    padding: 11px 14px;
+    border-radius: 12px;
     background: rgba(15, 23, 42, 0.72);
-    border: 1px solid rgba(148, 163, 184, 0.15);
+    border: 1px solid rgba(148, 163, 184, 0.16);
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    cursor: help;
-    transition: border-color 0.18s ease, transform 0.18s ease, background 0.18s ease;
+    gap: 5px;
+    cursor: pointer;
+    user-select: none;
+    transition: border-color 0.18s ease, transform 0.18s ease, background 0.18s ease, box-shadow 0.18s ease;
   }
   .sim-profit-tile:hover {
     border-color: rgba(56, 189, 248, 0.48);
     background: rgba(15, 27, 48, 0.90);
     transform: translateY(-1px);
+  }
+  .sim-profit-tile.is-selected {
+    border-color: var(--tile-accent, #34d399);
+    background: linear-gradient(145deg, rgba(15, 29, 52, 0.95), rgba(10, 20, 38, 0.92));
+    box-shadow: 0 0 0 1px var(--tile-accent, #34d399), 0 10px 24px -14px rgba(56, 189, 248, 0.55);
+  }
+  .sim-sel-tag {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    color: #030712;
+    background: var(--tile-accent, #34d399);
+    margin-left: 2px;
   }
   .sim-profit-tile-head {
     display: flex;
@@ -2021,15 +2048,18 @@ SIM_WORKBENCH_CSS: str = """
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 6px;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    min-width: 0;
   }
   .sim-kpi-label {
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--muted, #94a3b8);
+    min-width: 0;
   }
   .sim-kpi-val {
-    font-size: 20px;
+    font-size: 22px;
     font-weight: 700;
     letter-spacing: -0.02em;
     color: #f8fafc;
@@ -2299,7 +2329,7 @@ SIM_WORKBENCH_CSS: str = """
     line-height: 1.55;
     color: #f1f5f9;
     min-width: 210px;
-    max-width: 310px;
+    max-width: 400px;
     backdrop-filter: blur(12px);
   }
   .sim-tip-date {
@@ -2412,6 +2442,17 @@ SIM_WORKBENCH_JS: str = """
         '公平起跑线：同样扣除了首日买进成本与期货每季度换合约费用；拿它跟 A/B/C 一比，就能诚实看出模型到底有没有帮你少摔大坑、提高赚钱性价比。'
       ],
       fit: '怎么看对比：熊市/震荡市看 A/B/C 能不能比死拿少亏很多钱；牛市看能不能跟住大部分涨幅。'
+    },
+    __next_open_help__: {
+      title: '什么是「下个开盘日操作参考」与「每日跟单虚拟存折」？',
+      color: '#38bdf8',
+      one: '一句话讲明白：这不是 A 股那个 T+1 限制！而是「盘后刚算完信号，下个开盘日一开盘该拿几成仓」的操作单。',
+      bullets: [
+        '为什么等下个开盘日才买？因为每天的预测是收盘后才算出来的（今天已经收盘关门了，没法穿越回今天收盘买），所以真实模拟跟单只能等下一个交易日开盘价成交。',
+        '跟着你选的方案变：你在上方点击切换方案 A / 方案 B / 方案 C，这里也会同步切换成对应方案的下个开盘建议仓位和保命止损线。',
+        '左边 10 万虚拟存折怎么记账？上面的大图算的是「过去 20 年历史老账」；而这一栏是专门从你第一次跑实盘预测那天起、往后每天按真开盘价一笔笔攒出来的未来真实跟单存折，绝不拿历史成绩充数。'
+      ],
+      fit: '日常用法：盘后看一眼这里的建议仓位与保命止损价，下个交易日开盘即可对照参考。'
     }
   };
   const REGIME_LABELS = {
@@ -2447,6 +2488,7 @@ SIM_WORKBENCH_JS: str = """
     split: DEFAULT_STATE.split || (SIM && SIM.profiles ? 'holdout' : 'paper'),
     cost: String(DEFAULT_STATE.cost || '1.0'),
     logScale: Boolean(DEFAULT_STATE.log_scale),
+    selectedStrategy: (SIM && SIM.featured_strategy_id) ? SIM.featured_strategy_id : 'long_only_risk_managed',
     customStart: '',
     customEnd: '',
     customCap: null,
@@ -2557,6 +2599,7 @@ SIM_WORKBENCH_JS: str = """
   }
 
   function getFeaturedId() {
+    if (state && state.selectedStrategy) return state.selectedStrategy;
     return (SIM && SIM.featured_strategy_id) ? SIM.featured_strategy_id : 'long_only_risk_managed';
   }
 
@@ -2872,49 +2915,60 @@ SIM_WORKBENCH_JS: str = """
       ? '当前拿着 <b>' + curC + ' 手 MNQ</b>（约占 ' + fmtPct(curW, 0, false) + ' 仓位） · 押的保证金 <b>' + fmtUsd(marginUsd, false, 0) + '</b> · 离最高点回落 ' + fmtDd(ddPct, 2)
       : '当前拿着 <b>' + fmtPct(curW, 0, false) + ' 仓位</b> · 账上闲钱 <b>' + fmtUsd(cash, false, 0) + '</b> · 离最高点回落 ' + fmtDd(ddPct, 2);
 
-    const pending = (track && track.pending_order && typeof track.pending_order === 'object') ? track.pending_order : null;
+    const selSid = getFeaturedId();
+    const selMeta = getStrategyMeta(selSid);
+    const byStrat = (track && track.pending_orders_by_strategy && typeof track.pending_orders_by_strategy === 'object')
+      ? track.pending_orders_by_strategy
+      : null;
+    const pending = (byStrat && byStrat[selSid])
+      ? byStrat[selSid]
+      : ((track && track.pending_order && typeof track.pending_order === 'object') ? track.pending_order : null);
     let orderHtml;
     if (pending) {
       const sigDate = esc(pending.signal_date || '最新收盘');
       const sealed = Boolean(pending.sealed !== undefined ? pending.sealed : (PAPER && PAPER.pending_order_sealed));
       const sealPill = sealed
         ? '<span class="sim-pill sim-pill-bull">已锁定记账</span>'
-        : '<span class="sim-pill sim-pill-warn">历史复盘预演</span>';
+        : '<span class="sim-pill sim-pill-warn">按所选方案预演</span>';
       const tw = num(pending.target_weight);
       const tc = Math.round(num(pending.target_contracts_est) || 0);
       const stopPx = num(pending.stop_price_raw);
       const stanceZh = String(pending.stance_label_zh || '待信号确认');
       const sTone = stanceTone(stanceZh, tw);
       let targetTxt = tw !== null ? fmtPct(tw, 0, false) : '—';
-      if (state.profile === 'mnq_futures') targetTxt += ' · 约买 ' + tc + ' 手 MNQ';
-      const stopTxt = stopPx !== null ? fmtPrice(stopPx) : '空仓休息（无需止损）';
-      const reasonZh = esc(pending.reason_zh || '按今天收盘信号，等明天开盘价一出来就自动照此执行。');
+      if (state.profile === 'mnq_futures') targetTxt += ' · 约 ' + tc + ' 手 MNQ';
+      const stopTxt = stopPx !== null ? fmtPrice(stopPx) : '不设止损 / 空仓';
+      const reasonZh = esc(pending.reason_zh || '按最新收盘信号，在下一个交易日开盘价照此仓位执行。');
       orderHtml =
         '<div class="sim-beam-head">' +
-          '<span class="sim-beam-kicker">T+1 开盘计划（明天怎么买）</span>' +
+          '<span class="sim-beam-kicker">下个开盘日操作参考</span>' +
+          '<span class="sim-help-q" data-sim-tip-sid="__next_open_help__">?</span>' +
+          '<span class="sim-pill sim-pill-info">' + esc(selMeta.short_zh || selSid) + '</span>' +
           '<span class="sim-beam-date mono">基于 ' + sigDate + ' 收盘</span>' +
           sealPill +
           '<span class="sim-pill sim-pill-' + sTone + '">' + esc(stanceZh) + '</span>' +
         '</div>' +
         '<div class="sim-beam-metrics">' +
-          '<span>建议仓位 <b class="mono">' + esc(targetTxt) + '</b></span>' +
+          '<span>下个开盘建议仓位 <b class="mono">' + esc(targetTxt) + '</b></span>' +
           '<span>盘中保命止损线（防插针） <b class="mono sim-tone-warn">' + esc(stopTxt) + '</b></span>' +
         '</div>' +
         '<div class="sim-beam-reason">' + reasonZh + '</div>';
     } else {
       orderHtml =
         '<div class="sim-beam-head">' +
-          '<span class="sim-beam-kicker">T+1 开盘计划（明天怎么买）</span>' +
+          '<span class="sim-beam-kicker">下个开盘日操作参考</span>' +
+          '<span class="sim-help-q" data-sim-tip-sid="__next_open_help__">?</span>' +
           '<span class="sim-pill sim-pill-neutral">待出信号</span>' +
         '</div>' +
-        '<div class="sim-beam-reason">还没生成明天的买卖计划；每天收盘跑完预测后会自动在这里记下明天的仓位和保命止损价。</div>';
+        '<div class="sim-beam-reason">还没生成下个开盘日的买卖参考；每次收盘跑完预测后会自动在这里记下建议仓位和保命止损价。</div>';
     }
 
     beam.innerHTML =
       '<div class="sim-order-beam-inner">' +
         '<div class="sim-beam-col sim-beam-acct">' +
           '<div class="sim-beam-head">' +
-            '<span class="sim-beam-kicker">我的 10 万美金虚拟账本</span>' +
+            '<span class="sim-beam-kicker">从今往后每日跟单虚拟存折</span>' +
+            '<span class="sim-help-q" data-sim-tip-sid="__next_open_help__">?</span>' +
             '<span class="sim-beam-track">' + esc(trackLabel) + '</span>' +
             statusBadge +
           '</div>' +
@@ -3160,8 +3214,8 @@ SIM_WORKBENCH_JS: str = """
         id: sid,
         short_zh: sm.short_zh || sid,
         color: sm.color || '#94a3b8',
-        featured: sid === featId || Boolean(sm.featured),
-        dashed: sid === 'benchmark_bh',
+        featured: sid === featId,
+        dashed: sid === 'benchmark_bh' && sid !== featId,
         equity: sc.equity,
         drawdown: Array.isArray(sc.drawdown) ? sc.drawdown : computeDdFromEquity(sc.equity)
       });
@@ -3322,19 +3376,20 @@ SIM_WORKBENCH_JS: str = """
       return yDdTop + Math.max(0, Math.min(1, r)) * (yDdBot - yDdTop);
     }
 
+    const featColor = (getStrategyMeta(getFeaturedId()).color) || '#34d399';
     const elems = [
       '<defs>',
       '<linearGradient id="sim-eq-grad" x1="0" y1="0" x2="0" y2="1">',
-      '<stop offset="0%" stop-color="#34d399" stop-opacity="0.24"/>',
-      '<stop offset="100%" stop-color="#34d399" stop-opacity="0.01"/>',
+      '<stop offset="0%" stop-color="' + esc(featColor) + '" stop-opacity="0.24"/>',
+      '<stop offset="100%" stop-color="' + esc(featColor) + '" stop-opacity="0.01"/>',
       '</linearGradient>',
       '<linearGradient id="sim-dd-bh-grad" x1="0" y1="0" x2="0" y2="1">',
       '<stop offset="0%" stop-color="#fb7185" stop-opacity="0.04"/>',
       '<stop offset="100%" stop-color="#fb7185" stop-opacity="0.22"/>',
       '</linearGradient>',
       '<linearGradient id="sim-dd-feat-grad" x1="0" y1="0" x2="0" y2="1">',
-      '<stop offset="0%" stop-color="#34d399" stop-opacity="0.04"/>',
-      '<stop offset="100%" stop-color="#34d399" stop-opacity="0.24"/>',
+      '<stop offset="0%" stop-color="' + esc(featColor) + '" stop-opacity="0.04"/>',
+      '<stop offset="100%" stop-color="' + esc(featColor) + '" stop-opacity="0.24"/>',
       '</linearGradient>',
       '</defs>',
       '<rect x="' + PL + '" y="' + yEqTop + '" width="' + plotW + '" height="' + (yEqBot - yEqTop) + '" rx="8" fill="rgba(15,23,42,0.46)" stroke="rgba(148,163,184,0.12)" stroke-width="1"/>',
@@ -3351,7 +3406,7 @@ SIM_WORKBENCH_JS: str = """
     const yBase = yEqOf(initCap);
     if (yBase !== null && yBase >= yEqTop && yBase <= yEqBot) {
       elems.push('<line x1="' + PL + '" y1="' + yBase.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + yBase.toFixed(1) + '" stroke="rgba(148,163,184,0.42)" stroke-dasharray="4,4" stroke-width="1"/>');
-      elems.push('<text x="' + (PL + 8) + '" y="' + Math.max(yEqTop + 12, yBase - 5).toFixed(1) + '" fill="#94a3b8" font-size="10" opacity="0.85">' + esc(fmtCompactUsd(initCap)) + ' 初始本金</text>');
+      elems.push('<text x="' + (W - PR - 8) + '" y="' + Math.max(yEqTop + 12, yBase - 5).toFixed(1) + '" fill="#94a3b8" font-size="10" text-anchor="end" opacity="0.82">' + esc(fmtCompactUsd(initCap)) + ' 起步本金线</text>');
     }
 
     [0, ddFloor * 0.5, ddFloor].forEach(function(dv) {
@@ -3540,23 +3595,47 @@ SIM_WORKBENCH_JS: str = """
     if (gridEl) {
       const order = getStrategyOrder();
       const strats = sp.strategies || {};
+      const selSid = getFeaturedId();
       gridEl.innerHTML = order.map(function(sid) {
         const st = strats[sid];
         if (!st) return '';
         const sm = getStrategyMeta(sid);
+        const col = sm.color || '#94a3b8';
+        const isSel = sid === selSid;
+        const selCls = isSel ? ' is-selected' : '';
+        const selBadge = isSel ? '<span class="sim-sel-tag">当前查看</span>' : '';
         const eq = num(st.ending_equity_usd);
         const pnl = num(st.net_profit_usd) !== null ? num(st.net_profit_usd) : (eq !== null ? eq - cap : null);
         const ret = num(st.total_return);
         const dd = num(st.max_drawdown);
         const verb = (pnl !== null && pnl < 0) ? '净亏 ' : '净赚 ';
         return (
-          '<div class="sim-profit-tile" data-sim-profit-tile="' + esc(sid) + '" data-sim-tip-sid="' + esc(sid) + '">' +
-            '<div class="sim-profit-tile-head"><span class="sim-tile-name"><i class="sim-tip-dot" style="background:' + esc(sm.color || '#94a3b8') + '"></i><b>' + esc(sm.short_zh || sid) + '</b></span><span class="sim-help-q">?</span></div>' +
+          '<div class="sim-profit-tile' + selCls + '" role="button" tabindex="0" aria-pressed="' + (isSel ? 'true' : 'false') + '" style="--tile-accent:' + esc(col) + '" data-sim-profit-tile="' + esc(sid) + '" data-sim-select-strategy="' + esc(sid) + '">' +
+            '<div class="sim-profit-tile-head"><span class="sim-tile-name"><i class="sim-tip-dot" style="background:' + esc(col) + '"></i><b>' + esc(sm.short_zh || sid) + '</b>' + selBadge + '</span><span class="sim-help-q" data-sim-tip-sid="' + esc(sid) + '">?</span></div>' +
             '<div class="sim-profit-tile-val mono sim-tone-' + toneOf(pnl) + '">' + verb + esc(fmtUsd(pnl !== null ? Math.abs(pnl) : null, false, 0)) + ' (' + esc(fmtPct(ret, 1, true)) + ')</div>' +
             '<div class="sim-profit-tile-sub mono">期末 ' + esc(fmtUsd(eq, false, 0)) + ' · 最大坑 ' + esc(fmtDd(dd, 1)) + '</div>' +
           '</div>'
         );
       }).join('');
+      gridEl.querySelectorAll('[data-sim-select-strategy]').forEach(function(tile) {
+        tile.addEventListener('click', function() {
+          const sid = tile.getAttribute('data-sim-select-strategy');
+          if (!sid) return;
+          state.selectedStrategy = sid;
+          state.hidden[sid] = false;
+          root.querySelectorAll('[data-sim-strategy="' + sid + '"]').forEach(function(b) {
+            b.classList.add('active');
+            b.setAttribute('aria-pressed', 'true');
+          });
+          refreshAll();
+        });
+        tile.addEventListener('keydown', function(ev) {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            tile.click();
+          }
+        });
+      });
     }
     bindSchemeTooltips();
   }

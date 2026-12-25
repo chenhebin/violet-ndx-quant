@@ -533,7 +533,8 @@ def test_unseeded_and_seeded_paper_portfolio_states() -> None:
     html_unseeded = render_sim_workbench_section(sim, unseeded)
     assert "待首笔实盘运行自动建账" in html_unseeded
     assert "暂无已核销实盘虚拟成交" in html_unseeded
-    assert "T+1 开盘计划" in html_unseeded
+    assert "下个开盘日操作参考" in html_unseeded
+    assert 'data-sim-select-strategy="vol_target_cta"' in html_unseeded
     assert "20,980.50" in html_unseeded
 
     # Case 2: unseeded paper ONLY (no sim_summary) -> renders clean paper empty-state card in chart stage
