@@ -292,7 +292,7 @@ def test_full_label_mask_precedes_expanded_and_interval_training(monkeypatch, un
     monkeypatch.setattr(nq_arms, "compute_afml_sample_weights", weights)
     monkeypatch.setattr(nq_arms, "weighted_quantiles", quantile)
     # Deliberately supply unmasked labels and unfiltered rolling/calibration indices.
-    _, _, _, iv = nq_arms.fit_nq_wave_components(**args)
+    clf, calibrator, _, iv = nq_arms.fit_nq_wave_components(**args)
     valid = np.flatnonzero(np.isfinite(masked))
     np.testing.assert_array_equal(expanded[0], valid[valid + 5 < args["calibration"][0]])
     for batch in expanded:
@@ -304,7 +304,13 @@ def test_full_label_mask_precedes_expanded_and_interval_training(monkeypatch, un
     )
     np.testing.assert_array_equal(interval_training[0], masked[tr_iv] / scale[tr_iv])
     z = masked[cal_iv] / scale[cal_iv]
-    np.testing.assert_array_equal(iv.cal_scores_sym, np.maximum(iv.q10_norm - z, z - iv.q90_norm))
+    raw_p_iv = clf.predict_proba(args["x_arm"][cal_iv])[:, 1]
+    p_cal_iv = calibrator.predict_proba(raw_p_iv)
+    mu_cal = iv.conditional_median_norm(p_cal_iv)
+    np.testing.assert_array_equal(
+        iv.cal_scores_sym,
+        np.maximum((mu_cal + iv.q10_eps) - z, z - (mu_cal + iv.q90_eps)),
+    )
 
 
 @pytest.mark.parametrize("peer", ["ES", "YM", "RTY"])
@@ -1461,8 +1467,9 @@ def test_review_fixes_checklist_chronology_meta_edge_guardrail_and_barrier_hones
     }
     playbooks, checklist = _build_strategy_playbooks(28198.5, horizons_out, degrees_out)
     row5 = next(r for r in checklist if r["horizon"] == 5)
-    assert row5["date"] == "2026-12-31～2027-01-05"
-    assert row5["tag"] == "1周验收 / 29日变盘"
+    assert row5["date"] == "2026-12-31"
+    assert row5["tag"] == "1周收盘结算"
+    assert row5["wave_window_note"] == "2027-01-05（29日变盘）"
 
     payload = {
         "id": "revfix",
@@ -1486,7 +1493,7 @@ def test_review_fixes_checklist_chronology_meta_edge_guardrail_and_barrier_hones
     eng, _ = run_swings(mkt)
     html_out = render_html_chart(payload, mkt, eng.weekly.completed_weeks_frame(include_live=True))
 
-    assert "2026-12-31～2027-01-05" in term and "2027-01-05～2026-12-31" not in term
+    assert "到期结算 2026-12-31（1周收盘结算）" in term and "波浪变盘窗：2027-01-05（29日变盘）" in term
     assert "近期区分度偏弱" in term and "近期区分度偏弱" in md and "近期区分度偏弱" in html_out
     # Ambiguous "看错线 / 看错止损线" wording removed in favor of structural wave invalidation labels
     assert "看错线" not in html_out and "看错止损线" not in html_out
@@ -1539,10 +1546,10 @@ def test_phase2_m2_support_breach_and_m3_overnight_activation_contract(tmp_path)
         assert bm.target_mode == "support_breach"
 
         ortho_experts = [e for e in fitted.classifier.experts if isinstance(e, _OrthoRszExpert)]
-        if h == 1:
-            assert len(ortho_experts) == 1  # M3 overnight_rth active at h=1 only (Phase-3 absent)
+        if h in (1, 5):
+            assert len(ortho_experts) == 1  # M3 overnight_rth active at h in (1, 5) (Phase-3 absent)
         else:
-            assert len(ortho_experts) == 0  # M3 excluded at h=5, 21 per strict positive-gain gate
+            assert len(ortho_experts) == 0  # M3 excluded at h=21 per strict positive-gain gate
 
         row_idx = len(market) - 1
         pred_single = predict_wave_arm(fitted, feats.iloc[row_idx], float(market["close"].iloc[row_idx]))
@@ -1693,7 +1700,7 @@ def test_phase2_phase3_optional_micro_dealer_offline_di_plug_and_play(tmp_path) 
         _peer_cache=pc,
         context_dir=ctx_p3,
     )
-    assert sum(isinstance(e, _OrthoRszExpert) for e in fit_h5_p3.classifier.experts) == 1
+    assert sum(isinstance(e, _OrthoRszExpert) for e in fit_h5_p3.classifier.experts) == 2
 
     pred_clean = predict_wave_arm(fit_h1_p3, feats_p3.iloc[cutoff_idx], float(market["close"].iloc[cutoff_idx]))
     pred_mut = predict_wave_arm(fit_h1_p3_mut, feats_p3_mut.iloc[cutoff_idx], float(market["close"].iloc[cutoff_idx]))

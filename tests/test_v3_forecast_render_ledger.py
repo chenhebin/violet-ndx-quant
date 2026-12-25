@@ -765,3 +765,71 @@ def test_v3_09_v3_10_live_ledger_sealing_progressive_reconciliation_and_single_h
         "reason": "historical_or_override_run",
     }
     assert len(load_ledger_entries(project, verify_integrity=True)) == 2
+
+
+def test_v3_01_end_to_end_forecast_wave_matches_backtest_scored_rows(tmp_path: Path) -> None:
+    """Real unmocked forecast_wave(as_of=d) matches backtest_wave scored rows to < 1e-12."""
+    from test_v3_engine_parity import _write_v3_context
+
+    market = synthetic_ohlcv(540, seed=2026)
+    ctx_dir = tmp_path / "ctx_e2e"
+    _write_v3_context(ctx_dir, market["date"], seed=2026, include_spot_ndx=True)
+    proj = Project(tmp_path / "proj_e2e")
+
+    bt = bt_mod.backtest_wave(
+        proj,
+        market,
+        training_sessions=80,
+        calibration_sessions=30,
+        holdout_sessions=35,
+        retrain_cadence=21,
+        context_dir=ctx_dir,
+    )
+    study_dir = Path(bt["directory"])
+
+    # Pick a date that is present in Holdout across all 3 horizons (1, 5, 21)
+    ho_sets = []
+    scored_by_h: dict[int, pd.DataFrame] = {}
+    for h in (1, 5, 21):
+        df_h = pd.read_parquet(study_dir / f"h{h}-scored.parquet")
+        ho_h = df_h[df_h["split"] == "holdout"].set_index("date")
+        scored_by_h[h] = ho_h
+        ho_sets.append(set(ho_h.index))
+    common_dates = sorted(set.intersection(*ho_sets))
+    assert len(common_dates) >= 10
+    check_date = common_dates[-2]
+
+    # Run real forecast_wave as of check_date
+    res = forecast_wave(
+        proj,
+        as_of=check_date,
+        market_override=market,
+        sync_first=False,
+        offline_context=False,
+        run_backtest=False,
+        training_sessions=80,
+        calibration_sessions=30,
+        holdout_sessions=35,
+        context_dir=ctx_dir,
+    )
+    assert res["effective_date"] == check_date
+
+    for h in (1, 5, 21):
+        selected_arm = bt["summary"]["horizons"][str(h)]["selected_wave_arm"]
+        item = res["horizons"][str(h)]
+        if item["model_arm"] == selected_arm:
+            bt_row = scored_by_h[h].loc[check_date]
+            assert item["fit_date"] == bt_row["fit_date"]
+            for key in (
+                "p_up",
+                "q10_return",
+                "q50_return",
+                "q90_return",
+                "path_low_q20_return",
+                "p_downside_breach",
+                "barrier_elevated_threshold",
+                "meta_confidence",
+            ):
+                if key in bt_row.index and pd.notna(bt_row[key]):
+                    assert abs(float(item[key]) - float(bt_row[key])) < 1e-12, f"h={h} {key} mismatch"
+
