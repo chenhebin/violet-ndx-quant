@@ -52,6 +52,16 @@ def write_json(path, value):
     os.replace(temporary, path)
 
 
+def atomic_symlink(parent_dir, target_name, link_name="latest"):
+    """Atomically replace ``parent_dir / link_name`` with a symlink pointing to ``target_name``."""
+    parent = Path(parent_dir)
+    parent.mkdir(parents=True, exist_ok=True)
+    link_path = parent / link_name
+    tmp_link = parent / f".{link_name}.{uuid.uuid4().hex}.tmp"
+    os.symlink(str(target_name), tmp_link)
+    os.replace(tmp_link, link_path)
+
+
 class Project:
     def __init__(self, root=ROOT):
         self.root = Path(root).resolve()

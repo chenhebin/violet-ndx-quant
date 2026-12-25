@@ -10,9 +10,18 @@ import time as clock
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-import websocket
 
-ENDPOINT = "wss://data.tradingview.com/socket.io/websocket"
+from .providers.transport import (
+    DEFAULT_TV_WS_ENDPOINT,
+    _has_pysocks,
+    _normalize_proxy_url,
+    open_tradingview_websocket,
+    resolve_proxy_config,
+    urlopen_with_proxy,
+    websocket_proxy_kwargs,
+)
+
+ENDPOINT = DEFAULT_TV_WS_ENDPOINT
 
 
 def frames(message):
@@ -98,7 +107,7 @@ def fetch(symbol, start, end, raw_path, initial_bars=8000, settlement_as_close=F
         def record(direction, event):
             log.write(json.dumps({"received_at": datetime.now(timezone.utc).isoformat(), "direction": direction, "event": event}) + "\n")
 
-        socket = websocket.create_connection(ENDPOINT, origin="https://www.tradingview.com", timeout=20)
+        socket = open_tradingview_websocket(ENDPOINT, origin="https://www.tradingview.com", timeout=20)
         def send(method, values):
             event = {"m": method, "p": values}
             payload = json.dumps(event, separators=(",", ":"), ensure_ascii=True)

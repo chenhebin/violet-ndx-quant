@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import time
 import uuid
 from zoneinfo import ZoneInfo
@@ -30,6 +31,30 @@ from .providers import (
 from .tradingview import fetch, session_calendar
 
 CANONICAL_NQ_STORAGE_SLOT = "CME_MINI:NQ1!"
+
+
+def load_continuous_market(project) -> Path:
+    """Return checksum-verified continuous NQ market parquet path for ``project``."""
+    proj = project if isinstance(project, Project) else Project(project)
+    source = proj.latest_snapshot()
+    manifest_path = source.parent / "continuous-manifest.json"
+    if not manifest_path.exists():
+        raise ValueError("Run prepare-data after syncing contracts")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    path = proj.root / manifest["path"] if "path" in manifest else source.parent / "continuous.parquet"
+    if digest(path) != manifest["sha256"]:
+        raise ValueError("Continuous market data checksum mismatch")
+    return path
+
+
+def resolve_market_path(project) -> Path:
+    """Resolve continuous market parquet path while honoring test monkeypatches on ``cli.load_market``."""
+    cli_mod = sys.modules.get("violet_nas_preview_gen.cli")
+    if cli_mod is not None:
+        hook = getattr(cli_mod, "load_market", None)
+        if callable(hook) and hook is not load_continuous_market:
+            return hook(project)
+    return load_continuous_market(project)
 
 
 def _coerce_utc(moment: datetime | None = None) -> datetime:
@@ -918,9 +943,7 @@ def update_market(
 def _local_market_last_date(project: Project) -> str | None:
     """Return last trading date in local continuous market data, or ``None`` if unavailable."""
     try:
-        from . import cli as cli_mod
-
-        market_path = cli_mod.load_market(project)
+        market_path = resolve_market_path(project)
         dates = pd.read_parquet(market_path, columns=["date"])
         if not dates.empty:
             return str(dates["date"].iloc[-1])
@@ -1030,9 +1053,7 @@ def pre_forecast_sync(
     previous_rows = None
     if previous_last_date is not None:
         try:
-            from . import cli as cli_mod
-
-            previous_rows = len(pd.read_parquet(cli_mod.load_market(project), columns=["date"]))
+            previous_rows = len(pd.read_parquet(resolve_market_path(project), columns=["date"]))
         except Exception:
             previous_rows = None
 

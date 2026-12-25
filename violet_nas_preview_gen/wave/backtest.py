@@ -6,53 +6,54 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import hashlib
-import json
 import math
-import os
 from pathlib import Path
-import shutil
 from typing import Any
-import uuid
 
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
-from violet_nas_preview_gen.evaluation import (
-    block_interval,
-    direction_diagnostics,
-    reality_check,
-    selective_classification_diagnostics,
-)
+from violet_nas_preview_gen.evaluation import reality_check
 from violet_nas_preview_gen.features import matured_labels
-from violet_nas_preview_gen.project import Project, content_digest, digest, frame_digest, now, write_json
+from violet_nas_preview_gen.project import Project, content_digest, frame_digest, now
 
-from ..barrier_risk import compute_support_breach_labels
 from ..calibration import (
     AdaptiveConformalInterval,
     MonotonicShrinkageCalibrator,
     NAT_NS,
     compute_holding_period_low_returns,
-    compute_triple_barrier_labels,
     conformal_quantile,
     matured_label_mask,
     parse_avail_ns,
     validate_market_timeline,
 )
-from ..nq_context import (
-    DEALER_FLOW_FILENAMES,
-    INTRADAY_SUMMARY_FILENAMES,
-    PANEL_FEATURES,
-    TV_SYMBOLS,
-    _CSV_SERIES_SPECS,
-    _TV_SERIES_SPECS,
-    _resolve_file,
+from ..nq_context import PANEL_FEATURES
+from .artifacts import (
+    _context_fingerprint,
+    _promote_wave_symlink,
+    _try_reuse_latest_epoch_study,
+    _verify_cached_study,
+    prune_wave_studies,
+    seal_wave_study,
+)
+from .constants import (
+    ARMS,
+    ARM_LABELS_ZH,
+    CALIBRATION_SESSIONS,
+    HOLDOUT_SESSIONS,
+    HORIZON_LABELS_ZH,
+    REALITY_CHECK_ARMS,
+    RETRAIN_CADENCE,
+    SEED,
+    TRAINING_SESSIONS,
+    WAVE_CANDIDATE_ARMS,
+    WAVE_HORIZONS,
 )
 from .features import (
     ALL_WAVE_FEATURES,
@@ -62,7 +63,6 @@ from .features import (
     build_enriched_wave_features,
     build_wave_features,
     lock_wave_context_snapshot,
-    resolve_wave_context_dir,
 )
 from .nq_arms import (
     NQ_WAVE_ARMS,
@@ -73,65 +73,19 @@ from .nq_arms import (
     compute_nq_vol_scale,
     fit_nq_wave_components,
 )
-
-WAVE_HORIZONS: tuple[int, ...] = (1, 5, 21)
-TRAINING_SESSIONS: int = 1260
-CALIBRATION_SESSIONS: int = 252
-RETRAIN_CADENCE: int = 21
-HOLDOUT_SESSIONS: int = 504
-SEED: int = 73142
-
-ARMS: tuple[str, ...] = (
-    "always_up",
-    "frequency",
-    "price_basic",
-    "wave_faithful_logit",
-    "wave_faithful_boost",
-    "wave_ordinary_control",
-    "nq_pure_wave",
-    "nq_macro_wave",
-)
-
-WAVE_CANDIDATE_ARMS: tuple[str, ...] = (
-    "wave_faithful_logit",
-    "wave_faithful_boost",
-    "nq_pure_wave",
-    "nq_macro_wave",
-)
-
-REALITY_CHECK_ARMS: tuple[str, ...] = (
-    "price_basic",
-    "wave_faithful_logit",
-    "wave_faithful_boost",
-    "wave_ordinary_control",
-    "nq_pure_wave",
-    "nq_macro_wave",
-)
-
-ARM_LABELS_ZH: dict[str, str] = {
-    "always_up": "闭眼一直猜涨（基准线）",
-    "frequency": "按过去涨跌老规律猜",
-    "price_basic": "只看涨跌和波动（不数浪）",
-    "wave_faithful_logit": "波浪打分（简单版）",
-    "wave_faithful_boost": "波浪打分（进阶版）",
-    "wave_ordinary_control": "随便凑数对照（防自欺欺人）",
-    "nq_pure_wave": "纳指纯量价+波浪校准版",
-    "nq_macro_wave": "纳指期权宏观+波浪融合版",
-}
-
-HORIZON_LABELS_ZH: dict[int, str] = {
-    1: "未来 1 天（下一个交易日）",
-    5: "未来 1 周（5 个交易日）",
-    21: "未来 1 个月（21 个交易日）",
-}
-
+from .scoring import _score_arm, _summarize_bucket, compute_event_stats, render_backtest_markdown
 
 _MODEL_FILES: tuple[str, ...] = (
+    "constants.py",
     "swings.py",
     "rules.py",
     "parser.py",
     "features.py",
     "nq_arms.py",
+    "policy.py",
+    "playbook.py",
+    "artifacts.py",
+    "scoring.py",
     "backtest.py",
     "forecast.py",
 )
@@ -146,6 +100,7 @@ _PARENT_MODEL_FILES: tuple[str, ...] = (
     "providers/converters.py",
     "providers/ports.py",
     "providers/calendar.py",
+    "providers/transport.py",
 )
 
 
@@ -173,30 +128,6 @@ def arm_feature_columns(arm: str) -> tuple[str, ...]:
     if arm == "nq_macro_wave":
         return WAVE_MACRO_FEATURES
     return ALL_WAVE_FEATURES
-
-
-def _context_fingerprint(context_dir: Path | str | None) -> str:
-    from ..nq_context import _AUX_CSV_SERIES_SPECS
-
-    seen: set[str] = set()
-    filenames: list[str] = []
-    for _, fname, *_ in (*_CSV_SERIES_SPECS, *_AUX_CSV_SERIES_SPECS, *_TV_SERIES_SPECS):
-        if fname not in seen:
-            seen.add(fname)
-            filenames.append(fname)
-    for fname in (*TV_SYMBOLS.keys(), *INTRADAY_SUMMARY_FILENAMES, *DEALER_FLOW_FILENAMES):
-        if fname not in seen:
-            seen.add(fname)
-            filenames.append(fname)
-
-    entries: list[str] = []
-    for fname in filenames:
-        path = _resolve_file(fname, context_dir=context_dir)
-        if path is not None:
-            entries.append(f"{fname}:{hashlib.sha256(path.read_bytes()).hexdigest()}")
-    if not entries:
-        return "offline"
-    return hashlib.sha256("|".join(entries).encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass
@@ -1475,341 +1406,6 @@ def warm_nq_aci_for_live_origin(
     return aci_state
 
 
-def _score_arm(
-    predictions: pd.DataFrame,
-    market: pd.DataFrame,
-    horizon: int,
-) -> tuple[dict[str, Any], pd.DataFrame]:
-    block = max(20, 2 * horizon)
-    truth = pd.DataFrame(
-        {
-            "date": market["date"],
-            "realized_return": matured_labels(market, horizon),
-            "matured_date": market["date"].shift(-horizon),
-        }
-    )
-    past_ret = market["index_close"].pct_change(20, fill_method=None)
-    past_vol = market["index_close"].pct_change(fill_method=None).rolling(20).std()
-    vol_med = past_vol.rolling(252, min_periods=60).median()
-    truth["trend_state"] = np.where(past_ret >= 0.0, "rising", "falling")
-    truth["volatility_state"] = np.where(past_vol >= vol_med, "high", "low")
-
-    merged = predictions.merge(truth, on="date", validate="one_to_one")
-    mature = merged[merged["realized_return"].notna()].copy()
-    directional = mature[mature["realized_return"] != 0.0].copy()
-    if directional.empty:
-        return {"status": "empty", "n": 0}, merged
-
-    actual = (directional["realized_return"] > 0.0).to_numpy()
-    prob = directional["p_up"].to_numpy(dtype=float)
-    correct = (prob >= 0.5) == actual
-    always_up = actual.astype(float)
-    brier = (prob - actual) ** 2
-    diag = direction_diagnostics(actual, prob)
-
-    yearly: dict[str, Any] = {}
-    for year, grp in directional.groupby(directional["date"].str[:4]):
-        y_act = (grp["realized_return"] > 0.0).to_numpy()
-        y_pr = grp["p_up"].to_numpy(dtype=float)
-        yearly[str(year)] = {
-            "n": int(len(grp)),
-            "accuracy": float(((y_pr >= 0.5) == y_act).mean()),
-            "always_up_accuracy": float(y_act.mean()),
-            "brier": float(((y_pr - y_act) ** 2).mean()),
-        }
-
-    regimes: dict[str, Any] = {}
-    for col in ("trend_state", "volatility_state"):
-        for state, grp in directional.groupby(col):
-            r_act = (grp["realized_return"] > 0.0).to_numpy()
-            r_pr = grp["p_up"].to_numpy(dtype=float)
-            regimes[f"{col}:{state}"] = {
-                "n": int(len(grp)),
-                "accuracy": float(((r_pr >= 0.5) == r_act).mean()),
-                "always_up_accuracy": float(r_act.mean()),
-                "brier": float(((r_pr - r_act) ** 2).mean()),
-            }
-
-    summary: dict[str, Any] = {
-        "status": "scored",
-        "n": int(len(directional)),
-        "flat_cases": int((mature["realized_return"] == 0.0).sum()),
-        "accuracy": float(correct.mean()),
-        "accuracy_ci95": block_interval(correct, seed=SEED, block=block),
-        "always_up_accuracy": float(actual.mean()),
-        "accuracy_gain_vs_always_up": float((correct - always_up).mean()),
-        "accuracy_gain_vs_always_up_ci95": block_interval(correct - always_up, seed=SEED, block=block),
-        "balanced_accuracy": diag["balanced_accuracy"],
-        "down_recall": diag["down_recall"],
-        "down_precision": diag["down_precision"],
-        "actual_down": diag["actual_down"],
-        "correct_down": diag["correct_down"],
-        "predicted_down": diag["predicted_down"],
-        "roc_auc": diag["roc_auc"],
-        "brier": float(brier.mean()),
-        "selective": selective_classification_diagnostics(
-            actual,
-            prob,
-            directional["meta_confidence"].to_numpy(dtype=float)
-            if "meta_confidence" in directional.columns
-            else None,
-            block=block,
-        ),
-        "yearly": yearly,
-        "regimes": regimes,
-    }
-
-    if "q10_return" in mature.columns and mature["q10_return"].notna().any():
-        iv = mature[mature["q10_return"].notna()]
-        y_v = iv["realized_return"].to_numpy(dtype=float)
-        lo = iv["q10_return"].to_numpy(dtype=float)
-        hi = iv["q90_return"].to_numpy(dtype=float)
-        iv_score = hi - lo + 10.0 * np.maximum(lo - y_v, 0.0) + 10.0 * np.maximum(y_v - hi, 0.0)
-        summary["interval"] = {
-            "nominal_coverage": 0.80,
-            "coverage": float(((y_v >= lo) & (y_v <= hi)).mean()),
-            "mean_width_return": float((hi - lo).mean()),
-            "interval_score": float(iv_score.mean()),
-        }
-
-    if (
-        "path_low_q20_return" in mature.columns
-        and mature["path_low_q20_return"].notna().any()
-        and (
-            {"index_close", "index_low"}.issubset(market.columns)
-            or {"close", "low"}.issubset(market.columns)
-        )
-    ):
-        mkt_reset_low = market.reset_index(drop=True)
-        if {"index_close", "index_low"}.issubset(mkt_reset_low.columns):
-            c_col_l, l_col_l = "index_close", "index_low"
-        else:
-            c_col_l, l_col_l = "close", "low"
-        seg_arr_l = mkt_reset_low["segment"].to_numpy() if "segment" in mkt_reset_low.columns else None
-        avail_ns_mkt_l = (
-            parse_avail_ns(mkt_reset_low["available_at"])
-            if "available_at" in mkt_reset_low.columns
-            else None
-        )
-        real_low_arr = compute_holding_period_low_returns(
-            mkt_reset_low[c_col_l].to_numpy(dtype=float),
-            mkt_reset_low[l_col_l].to_numpy(dtype=float),
-            horizon,
-            segments=seg_arr_l,
-            avail_ns=avail_ns_mkt_l,
-            fit_idx=len(mkt_reset_low) - 1,
-        )
-        low_truth = pd.DataFrame(
-            {"date": mkt_reset_low["date"], "realized_min_low_return": real_low_arr}
-        )
-        pl_merged = mature.loc[
-            mature["path_low_q20_return"].notna(), ["date", "path_low_q20_return"]
-        ].merge(low_truth, on="date", validate="one_to_one")
-        pl_valid = pl_merged[pl_merged["realized_min_low_return"].notna()]
-        if not pl_valid.empty:
-            real_low = pl_valid["realized_min_low_return"].to_numpy(dtype=float)
-            pred_low = pl_valid["path_low_q20_return"].to_numpy(dtype=float)
-            summary.setdefault("interval", {})
-            summary["interval"]["path_low_nominal_coverage"] = 0.90
-            summary["interval"]["path_low_coverage"] = float(np.mean(real_low >= pred_low))
-
-    if (
-        "p_downside_breach" in predictions.columns
-        and predictions["p_downside_breach"].notna().any()
-        and (
-            {"index_close", "index_high", "index_low"}.issubset(market.columns)
-            or {"close", "high", "low"}.issubset(market.columns)
-        )
-    ):
-        mkt_reset = market.reset_index(drop=True)
-        if {"index_close", "index_high", "index_low"}.issubset(mkt_reset.columns):
-            c_col, h_col, l_col = "index_close", "index_high", "index_low"
-        else:
-            c_col, h_col, l_col = "close", "high", "low"
-        seg_arr = mkt_reset["segment"].to_numpy() if "segment" in mkt_reset.columns else None
-        avail_ns_mkt = parse_avail_ns(mkt_reset["available_at"]) if "available_at" in mkt_reset.columns else None
-        if "barrier_target_mode" in predictions.columns:
-            row_modes = predictions["barrier_target_mode"].fillna("triple_barrier").astype(str)
-        else:
-            row_modes = pd.Series("triple_barrier", index=predictions.index)
-        has_support = bool((row_modes == "support_breach").any())
-        has_triple = bool((row_modes != "support_breach").any())
-        if "barrier_elevated_threshold" in predictions.columns:
-            pred_thr_series = pd.to_numeric(predictions["barrier_elevated_threshold"], errors="coerce")
-        else:
-            pred_thr_series = pd.Series(0.30, index=predictions.index, dtype=float)
-        preds_br = predictions.assign(_barrier_elevated_threshold=pred_thr_series)
-
-        truth_parts: list[pd.DataFrame] = []
-        if has_support:
-            sb = compute_support_breach_labels(
-                mkt_reset[c_col].to_numpy(dtype=float),
-                mkt_reset[l_col].to_numpy(dtype=float),
-                horizon,
-                sl_mult=1.10,
-                segments=seg_arr,
-                avail_ns=avail_ns_mkt,
-                fit_idx=len(mkt_reset) - 1,
-            )
-            sb_df = pd.DataFrame({"date": mkt_reset["date"], "downside_breach": sb["support_breach"]})
-            sup_preds = preds_br.loc[
-                row_modes == "support_breach",
-                ["date", "p_downside_breach", "_barrier_elevated_threshold"],
-            ]
-            truth_parts.append(sup_preds.merge(sb_df, on="date", validate="one_to_one"))
-        if has_triple:
-            tb_preds = preds_br.loc[row_modes != "support_breach"]
-            if "barrier_stop_return" in tb_preds.columns and tb_preds["barrier_stop_return"].notna().any():
-                stop_map = pd.Series(
-                    -tb_preds["barrier_stop_return"].to_numpy(dtype=float) / 1.10,
-                    index=tb_preds["date"].to_numpy(),
-                )
-                vol_scale_mkt = mkt_reset["date"].map(stop_map).to_numpy(dtype=float)
-            else:
-                close_s = mkt_reset[c_col].astype(float)
-                high_s = mkt_reset[h_col].astype(float)
-                low_s = mkt_reset[l_col].astype(float)
-                prev_s = close_s.shift(1)
-                tr_s = pd.concat(
-                    [high_s - low_s, (high_s - prev_s).abs(), (low_s - prev_s).abs()], axis=1
-                ).max(axis=1)
-                vol_scale_mkt = (tr_s.rolling(14, min_periods=14).mean() / close_s).to_numpy(dtype=float) * np.sqrt(
-                    float(horizon)
-                )
-            tb = compute_triple_barrier_labels(
-                mkt_reset[c_col].to_numpy(dtype=float),
-                mkt_reset[h_col].to_numpy(dtype=float),
-                mkt_reset[l_col].to_numpy(dtype=float),
-                vol_scale_mkt,
-                horizon,
-                pt_mult=1.35,
-                sl_mult=1.10,
-                segments=seg_arr,
-                avail_ns=avail_ns_mkt,
-                fit_idx=len(mkt_reset) - 1,
-            )
-            tb_df = pd.DataFrame({"date": mkt_reset["date"], "downside_breach": tb["downside_breach"]})
-            truth_parts.append(
-                tb_preds[["date", "p_downside_breach", "_barrier_elevated_threshold"]].merge(
-                    tb_df, on="date", validate="one_to_one"
-                )
-            )
-
-        if has_support and has_triple:
-            barrier_mode_label = "mixed"
-        elif has_support:
-            barrier_mode_label = "support_breach"
-        else:
-            barrier_mode_label = "triple_barrier"
-
-        br_merged = (
-            pd.concat(truth_parts, ignore_index=True)
-            if truth_parts
-            else pd.DataFrame(
-                columns=["date", "p_downside_breach", "_barrier_elevated_threshold", "downside_breach"]
-            )
-        )
-        br_valid = br_merged[
-            br_merged["p_downside_breach"].notna() & br_merged["downside_breach"].notna()
-        ]
-        if not br_valid.empty:
-            y_b = br_valid["downside_breach"].to_numpy(dtype=float)
-            p_b = br_valid["p_downside_breach"].to_numpy(dtype=float)
-            ev_rate = float(np.mean(y_b))
-            brier_b = float(np.mean((p_b - y_b) ** 2))
-            base_brier = float(np.mean((ev_rate - y_b) ** 2))
-            auc_b = float(roc_auc_score(y_b > 0.5, p_b)) if np.unique(y_b > 0.5).size == 2 else None
-            breach_mask = y_b > 0.5
-            thr_raw = br_valid["_barrier_elevated_threshold"].to_numpy(dtype=float)
-            thr_arr = np.where(np.isfinite(thr_raw), thr_raw, 0.30)
-            flagged = p_b >= thr_arr
-            high_risk_recall = float(np.mean(flagged[breach_mask])) if np.any(breach_mask) else None
-            high_risk_precision = float(np.mean(breach_mask[flagged])) if np.any(flagged) else None
-            summary["downside_barrier"] = {
-                "n": int(len(br_valid)),
-                "target_mode": barrier_mode_label,
-                "event_rate": ev_rate,
-                "brier": brier_b,
-                "baseline_brier": base_brier,
-                "roc_auc": auc_b,
-                "high_risk_recall": high_risk_recall,
-                "high_risk_precision": high_risk_precision,
-                "mean_elevated_threshold": float(np.mean(thr_arr)),
-                "alerts_fired": int(np.sum(flagged)),
-                "true_breaches": int(np.sum(breach_mask)),
-            }
-    return summary, merged
-
-
-def _summarize_bucket(df: pd.DataFrame, horizon: int) -> dict[str, Any]:
-    block = max(20, 2 * horizon)
-    sub = df[df["realized_return"].notna() & (df["realized_return"] != 0.0)]
-    if sub.empty:
-        return {
-            "n_days": 0,
-            "distinct_episodes": 0,
-            "observed_up_rate": None,
-            "model_hit_rate": None,
-            "hit_rate_ci95": [None, None],
-            "mean_return": None,
-            "median_return": None,
-            "low_sample": True,
-        }
-    actual = (sub["realized_return"] > 0.0).to_numpy()
-    pred_up = (sub["p_up"] >= 0.5).to_numpy()
-    hits = (pred_up == actual).astype(float)
-    episodes = int(sub.loc[sub["meta_di_episode_id"] != "unresolved", "meta_di_episode_id"].nunique())
-    if episodes == 0:
-        episodes = int(sub["meta_di_episode_id"].nunique())
-    rets = sub["realized_return"].to_numpy(dtype=float)
-    return {
-        "n_days": int(len(sub)),
-        "distinct_episodes": episodes,
-        "observed_up_rate": float(actual.mean()),
-        "model_hit_rate": float(hits.mean()),
-        "hit_rate_ci95": block_interval(hits, seed=SEED, block=block) if len(hits) >= 4 else [None, None],
-        "mean_return": float(np.mean(rets)),
-        "median_return": float(np.median(rets)),
-        "low_sample": episodes < 15,
-    }
-
-
-def compute_event_stats(
-    scored_arm: pd.DataFrame,
-    features_with_date: pd.DataFrame,
-    horizon: int,
-) -> dict[str, Any]:
-    """Evaluate accuracy stratified by model confidence tier and Elliott Wave structural events."""
-    joined = scored_arm.merge(features_with_date, on="date", validate="one_to_one")
-    edge = (joined["p_up"] - 0.5).abs()
-    tiers = {
-        "high": _summarize_bucket(joined[edge >= 0.08], horizon),
-        "moderate": _summarize_bucket(joined[(edge >= 0.03) & (edge < 0.08)], horizon),
-        "neutral": _summarize_bucket(joined[edge < 0.03], horizon),
-    }
-
-    events = {
-        "multi_degree_aligned": _summarize_bucket(joined[joined["degree_alignment"].abs() >= 0.60], horizon),
-        "anchored_retracement_zone": _summarize_bucket(joined[joined["anchored_ret_hit"].abs() >= 0.50], horizon),
-        "channel_extreme_or_break": _summarize_bucket(
-            joined[(joined["ch_throw_over_di"].abs() > 0.0) | (joined["ch_breakdown_di"].abs() > 0.0)],
-            horizon,
-        ),
-        "ext5_active_stage2plus": _summarize_bucket(joined[joined["meta_ext5_stage"].abs() >= 2], horizon),
-        "ext5_irregular_b_live": _summarize_bucket(joined[joined["meta_ext5_stage"].abs() == 3], horizon),
-        "anchored_time_window_hit": _summarize_bucket(
-            joined[(joined["anchored_fib_time_hit"].abs() >= 0.50) | (joined["anchored_lucas_time_hit"].abs() >= 0.50)],
-            horizon,
-        ),
-    }
-
-    by_phase: dict[str, Any] = {}
-    for phase, grp in joined.groupby("meta_di_phase", sort=True):
-        by_phase[str(phase)] = _summarize_bucket(grp, horizon)
-
-    return {"confidence_tiers": tiers, "structural_events": events, "by_phase": by_phase}
-
-
 def _run_horizon_backtest(
     market: pd.DataFrame,
     std_features: pd.DataFrame,
@@ -2032,146 +1628,6 @@ def _run_horizon_backtest(
     return horizon, h_summary, event_stats, combined_scored, aci_ckpts_by_arm
 
 
-def render_backtest_markdown(summary: dict[str, Any], event_stats: dict[str, Any]) -> str:
-    lines = [
-        "# 纳指 100 期货（NQ1!）波浪预测 27 年历史考试成绩单（大白话版）",
-        "",
-        "这份成绩单回答一个最实在的问题：**这套波浪预测方法，放在过去 27 年真实行情里到底准不准？**",
-        "",
-        f"- **用了多少年真实数据**：`{summary['data_start']}` 到 `{summary['data_end']}`（共 {summary['rows']:,} 个交易日，已去掉期货换合约造成的假跳空）",
-        f"- **前 18 年模拟考**（用来挑哪套打分方法更好）：`{summary['development_start']}` 到 `{summary['development_end']}`",
-        f"- **近 2 年闭卷真题考**（真正算数的实战成绩）：`{summary['holdout_start']}` 到 `{summary['holdout_end']}`（{summary['holdout_sessions']} 天，和前面故意隔开 1 个月，绝不偷看未来答案）",
-        "- **怎么看懂下面的数字**：",
-        "  1. **猜对率**：猜涨跌猜对了多少，重点看有没有超过「闭眼一直猜涨」（因为纳指长期牛市，光闭眼猜涨就有五成多正确率）。",
-        "  2. **大跌预警率**：市场真的跌了的时候，它提前猜到下跌的比例。",
-        "  3. **概率准不准**：打分越低越靠谱（意思是它说 60% 涨，事后真的差不多六成涨，不吹牛）。",
-        "",
-    ]
-    for h_str in tuple(summary["horizons"].keys()):
-        item = summary["horizons"][h_str]
-        best = item["selected_wave_arm"]
-        ho = item["holdout"]
-        dev = item["development"]
-        verdict = (
-            "近 2 年闭卷考通过：比「闭眼一直猜涨」更准、概率也更靠谱"
-            if item["holdout_verified"]
-            else "近 2 年每天硬猜整体没稳赢「闭眼一直猜涨」；建议别天天猜，重点看价格波动范围、止损红线和把握大的少数日子"
-        )
-        lines += [
-            f"## {item['label']}",
-            "",
-            f"- **大白话结论**：当前选用的打分方式是「{ARM_LABELS_ZH[best]}」—— {verdict}。",
-            "",
-            "### 1. 所有交易日混在一起考的成绩",
-            "",
-            "| 对比方法 | 前18年猜对率 | 前18年大跌预警率 | 近2年真题猜对率 | 近2年大跌预警率 | 近2年概率准不准(越低越好) |",
-            "|---|---:|---:|---:|---:|---:|",
-        ]
-        for arm in ARMS:
-            dm = dev[arm]
-            hm = ho[arm]
-            d_acc = f"{dm['accuracy']:.2%}" if dm.get("accuracy") is not None else "—"
-            d_dr = f"{dm['down_recall']:.1%}" if dm.get("down_recall") is not None else "—"
-            h_acc = f"{hm['accuracy']:.2%}" if hm.get("accuracy") is not None else "—"
-            h_dr = f"{hm['down_recall']:.1%}" if hm.get("down_recall") is not None else "—"
-            h_br = f"{hm['brier']:.4f}" if hm.get("brier") is not None else "—"
-            mark = " ★主力" if arm == best else ""
-            lines.append(f"| {ARM_LABELS_ZH[arm]}{mark} | {d_acc} | {d_dr} | {h_acc} | {h_dr} | {h_br} |")
-
-        iv = ho[best].get("interval")
-        if iv:
-            pl_note = (
-                f"（盘中防插针单侧 90% 目标实际守住率 **{iv['path_low_coverage']:.1%}**）"
-                if iv.get("path_low_coverage") is not None
-                else ""
-            )
-            lines += [
-                "",
-                f"- **八成价格范围准不准**：系统画出来的「八成可能落入的价格范围」，近 2 年实际有 **{iv['coverage']:.1%}** 的时间真的落在了范围里（范围平均宽约 {iv['mean_width_return']:.2%}）{pl_note}。",
-            ]
-        sel = ho[best].get("selective")
-        if sel and sel.get("n", 0) > 0:
-            b50 = (sel.get("buckets") or {}).get("50%")
-            if b50:
-                aurc_txt = f"{sel['aurc']:.4f}" if sel.get("aurc") is not None else "—"
-                lines.append(
-                    f"- **高把握出手 vs 观望（精选前 50% 交易日）**：50% 覆盖率猜对率 **{b50['accuracy']:.2%}**，"
-                    f"相对同期「闭眼一直猜涨」（{b50['always_up_accuracy']:.2%}）净胜率 **{b50['gain_vs_always_up']:+.2%}**，"
-                    f"风险-覆盖面积 AURC = `{aurc_txt}`（越低越好）。"
-                )
-        db_stat = ho[best].get("downside_barrier")
-        if db_stat and db_stat.get("n", 0) > 0:
-            auc_txt = f"{db_stat['roc_auc']:.3f}" if db_stat.get("roc_auc") is not None else "—"
-            rec_txt = f"{db_stat['high_risk_recall']:.1%}" if db_stat.get("high_risk_recall") is not None else "—"
-            prec_txt = (
-                f"，高危精确率 {db_stat['high_risk_precision']:.1%}"
-                if db_stat.get("high_risk_precision") is not None
-                else ""
-            )
-            mode_zh = (
-                "结构支撑+非对称左尾"
-                if db_stat.get("target_mode") == "support_breach"
-                else "三重障碍"
-            )
-            lines.append(
-                f"- **路径防暴跌破位预警（{mode_zh}）**：近 2 年路径跌破支撑破位轨频率 {db_stat['event_rate']:.1%}，"
-                f"预警 Brier = **{db_stat['brier']:.4f}**（基准 {db_stat['baseline_brier']:.4f}），"
-                f"区分度 ROC-AUC = `{auc_txt}`，高危预警召回率 {rec_txt}{prec_txt}。"
-            )
-
-        ev = event_stats[h_str]["development"]
-        ev_ho = event_stats[h_str]["holdout"]
-        lines += [
-            "",
-            "### 2. 拆开来看：哪些情况下更准、哪些情况别信？",
-            "",
-            "| 什么情况 / 出现什么波浪信号 | 前18年遇到几次 | 前18年猜对率 | 近2年遇到几次 | 近2年猜对率 | 够不够有说服力 |",
-            "|---|---:|---:|---:|---:|---|",
-        ]
-        bucket_labels = [
-            ("confidence_tiers", "high", "模型最有把握的日子（看涨/看跌 ≥ 58%）"),
-            ("confidence_tiers", "moderate", "模型有点把握的日子（53%～58%）"),
-            ("confidence_tiers", "neutral", "模棱两可的日子（五五开，建议观望）"),
-            ("structural_events", "multi_degree_aligned", "短期（日线）和大趋势（周线）方向一致"),
-            ("structural_events", "anchored_retracement_zone", "回调刚好跌/涨到黄金分割关键位"),
-            ("structural_events", "channel_extreme_or_break", "价格冲出轨道上沿，或跌破轨道下沿"),
-            ("structural_events", "ext5_active_stage2plus", "拉过头（第5浪延长）后开始回头防雷"),
-            ("structural_events", "ext5_irregular_b_live", "拉过头回落后又「假突破」创新高/新低"),
-            ("structural_events", "anchored_time_window_hit", "正好走到经典变盘时间点附近"),
-        ]
-        for group, key, label in bucket_labels:
-            db = ev[group][key]
-            hb = ev_ho[group][key]
-            d_hit = f"{db['model_hit_rate']:.1%}" if db["model_hit_rate"] is not None else "—"
-            h_hit = f"{hb['model_hit_rate']:.1%}" if hb["model_hit_rate"] is not None else "—"
-            note = "遇到次数较少（<15轮），仅供参考" if db["low_sample"] else "历史次数充足"
-            lines.append(
-                f"| {label} | {db['n_days']}天（{db['distinct_episodes']}轮） | {d_hit} | {hb['n_days']}天（{hb['distinct_episodes']}轮） | {h_hit} | {note} |"
-            )
-        lines.append("")
-    return "\n".join(lines)
-
-
-def _verify_cached_study(
-    directory: Path, expected_request: dict[str, Any]
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
-    seal_path = directory / "seal.json"
-    if not seal_path.exists():
-        return None
-    seal = json.loads(seal_path.read_text(encoding="utf-8"))
-    if seal.get("request") != expected_request:
-        return None
-    for name, expected_sha in seal.get("files", {}).items():
-        path = directory / name
-        if not path.exists() or digest(path) != expected_sha:
-            raise ValueError(f"Sealed wave backtest artifact tampered or missing: {name}")
-    summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
-    events = json.loads((directory / "event-stats.json").read_text(encoding="utf-8"))
-    ckpt_path = directory / "aci-checkpoints.json"
-    aci_checkpoints = json.loads(ckpt_path.read_text(encoding="utf-8")) if ckpt_path.exists() else {}
-    return summary, events, aci_checkpoints
-
-
 def backtest_wave(
     project: Project,
     market: pd.DataFrame,
@@ -2186,6 +1642,8 @@ def backtest_wave(
     horizons: tuple[int, ...] = WAVE_HORIZONS,
     context_dir: Path | str | None = None,
     promote_latest: bool | None = None,
+    allow_epoch_reuse: bool = False,
+    retain_studies: int | None = 10,
 ) -> dict[str, Any]:
     """Run (or verify-and-reuse cached) strictly causal walk-forward backtest for h ∈ (1, 5, 21)."""
     raw_df = market.reset_index(drop=True)
@@ -2217,11 +1675,12 @@ def backtest_wave(
 
     m_hash = market_sha256 or frame_digest(df)
     resolved_ctx = lock_wave_context_snapshot(project, context_dir)
+    ctx_fp = _context_fingerprint(resolved_ctx)
     code_hash = wave_code_digest()
     request = {
         "market_sha256": m_hash,
         "wave_code_sha256": code_hash,
-        "context_fingerprint": _context_fingerprint(resolved_ctx),
+        "context_fingerprint": ctx_fp,
         "data_end": str(df["date"].iloc[-1]),
         "horizons": list(horizons),
         "training_sessions": training_sessions,
@@ -2244,10 +1703,27 @@ def backtest_wave(
                 "directory": str(directory),
                 "report_path": str(directory / "report.md"),
                 "cached": True,
+                "reused_epoch_study": False,
+                "study_lag_sessions": 0,
                 "summary": summary,
                 "event_stats": events,
                 "aci_checkpoints": aci_checkpoints,
             }
+        if allow_epoch_reuse:
+            reused = _try_reuse_latest_epoch_study(
+                project,
+                df,
+                code_hash=code_hash,
+                ctx_fp=ctx_fp,
+                horizons=horizons,
+                training_sessions=training_sessions,
+                calibration_sessions=calibration_sessions,
+                retrain_cadence=retrain_cadence,
+                holdout_sessions=holdout_sessions,
+                dev_first=dev_first,
+            )
+            if reused is not None:
+                return reused
 
     base_std_features = build_wave_features(df, ordinary_control=False)
     std_features = build_enriched_wave_features(df, context_dir=resolved_ctx, base_wave=base_std_features)
@@ -2313,119 +1789,31 @@ def backtest_wave(
         "horizons": {str(h): horizon_summaries[str(h)] for h in horizons},
     }
 
-    directory.mkdir(parents=True, exist_ok=True)
-    sealed_files: list[str] = ["summary.json", "event-stats.json", "aci-checkpoints.json", "report.md"]
-    write_json(directory / "summary.json", summary)
-    write_json(directory / "event-stats.json", {str(h): event_stats[str(h)] for h in horizons})
-    write_json(directory / "aci-checkpoints.json", aci_checkpoints)
-    for h in horizons:
-        fname = f"h{h}-scored.parquet"
-        scored_tables[h].to_parquet(directory / fname, index=False)
-        sealed_files.append(fname)
     report_text = render_backtest_markdown(summary, event_stats)
-    (directory / "report.md").write_text(report_text, encoding="utf-8")
-
-    write_json(
-        directory / "seal.json",
-        {
-            "sealed_at": now(),
-            "request": request,
-            "files": {name: digest(directory / name) for name in sealed_files},
-        },
+    seal_wave_study(
+        directory,
+        request=request,
+        df=df,
+        summary=summary,
+        event_stats=event_stats,
+        aci_checkpoints=aci_checkpoints,
+        scored_tables=scored_tables,
+        horizons=horizons,
+        report_text=report_text,
     )
     if do_promote:
         _promote_wave_symlink(project.artifacts / "wave-studies", study_id)
-    prune_wave_studies(project, keep=20, protect_ids={study_id})
+    prune_wave_studies(project, keep=retain_studies, protect_ids={study_id})
     return {
         "study_id": study_id,
         "directory": str(directory),
         "report_path": str(directory / "report.md"),
         "cached": False,
+        "reused_epoch_study": False,
+        "study_lag_sessions": 0,
         "summary": summary,
         "event_stats": event_stats,
         "aci_checkpoints": aci_checkpoints,
     }
 
 
-def _promote_wave_symlink(parent_dir: Path, target_name: str, link_name: str = "latest") -> None:
-    """Atomically point ``parent_dir / link_name`` at relative directory ``target_name``."""
-    try:
-        parent_dir.mkdir(parents=True, exist_ok=True)
-        link_path = parent_dir / link_name
-        tmp_link = parent_dir / f".{link_name}.{uuid.uuid4().hex}.tmp"
-        os.symlink(target_name, tmp_link)
-        os.replace(tmp_link, link_path)
-    except OSError:
-        pass
-
-
-def prune_wave_studies(
-    project: Project,
-    *,
-    keep: int | None = 20,
-    protect_ids: set[str] | None = None,
-) -> list[str]:
-    """Prune old ``artifacts/wave-studies`` folders while protecting ``latest`` and forecast references."""
-    if keep is None or int(keep) <= 0:
-        return []
-    studies_root = project.artifacts / "wave-studies"
-    if not studies_root.is_dir():
-        return []
-
-    protected: set[str] = set(protect_ids or ())
-    latest_link = studies_root / "latest"
-    if latest_link.is_symlink():
-        try:
-            protected.add(latest_link.resolve().name)
-        except OSError:
-            pass
-
-    wf_root = project.artifacts / "wave-forecasts"
-    if wf_root.is_dir():
-        import re as _re
-
-        study_attr_re = _re.compile(r'data-backtest-study-id="([^"]+)"')
-        for entry in wf_root.iterdir():
-            if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
-                continue
-            fjson = entry / "forecast.json"
-            if fjson.is_file():
-                try:
-                    fdata = json.loads(fjson.read_text(encoding="utf-8"))
-                    bs = fdata.get("backtest_summary")
-                    if isinstance(bs, dict) and bs.get("study_id"):
-                        protected.add(str(bs["study_id"]))
-                    brp = fdata.get("backtest_report_path")
-                    if brp:
-                        protected.add(Path(str(brp)).parent.name)
-                except Exception:
-                    pass
-            fhtml = entry / "chart.html"
-            if fhtml.is_file():
-                try:
-                    htext = fhtml.read_text(encoding="utf-8", errors="ignore")
-                    for m in study_attr_re.finditer(htext):
-                        sid = m.group(1).strip()
-                        if sid:
-                            protected.add(sid)
-                except Exception:
-                    pass
-
-    candidates: list[tuple[float, Path]] = []
-    for entry in studies_root.iterdir():
-        if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
-            continue
-        try:
-            mtime = (entry / "seal.json").stat().st_mtime if (entry / "seal.json").is_file() else entry.stat().st_mtime
-        except OSError:
-            mtime = 0.0
-        candidates.append((mtime, entry))
-
-    candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
-    kept_names = {entry.name for _m, entry in candidates[: int(keep)]} | protected
-    pruned: list[str] = []
-    for _m, entry in candidates:
-        if entry.name not in kept_names:
-            shutil.rmtree(entry, ignore_errors=True)
-            pruned.append(entry.name)
-    return sorted(pruned)

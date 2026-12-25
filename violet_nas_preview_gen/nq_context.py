@@ -2262,6 +2262,135 @@ def check_context_freshness(
     }
 
 
+def check_spot_ndx_freshness(
+    market_df: pd.DataFrame,
+    context_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Non-blocking freshness inspection for spot ``NASDAQ:NDX`` (``tv_ndx.parquet``)."""
+    if market_df.empty:
+        return {
+            "fresh": True,
+            "active_on_latest": True,
+            "status": "empty",
+            "effective_date": None,
+            "last_valid_date": None,
+            "lag_sessions": None,
+            "warning_zh": None,
+        }
+
+    _validate_market_dates(market_df)
+    effective_date = str(market_df["date"].iloc[-1])
+    ndx_path = _resolve_file("tv_ndx.parquet", context_dir=context_dir)
+    missing_warn = (
+        "纳指现货源（NASDAQ:NDX / tv_ndx.parquet）缺失，未来 1 天模型已自动回退至期货隔夜代理特征；"
+        "建议执行同步补齐现货快照。"
+    )
+    if ndx_path is None:
+        return {
+            "fresh": False,
+            "active_on_latest": False,
+            "status": "missing",
+            "effective_date": effective_date,
+            "last_valid_date": None,
+            "lag_sessions": None,
+            "warning_zh": missing_warn,
+        }
+
+    try:
+        spot_df = (
+            pd.read_csv(ndx_path)
+            if ndx_path.suffix.lower() == ".csv"
+            else pd.read_parquet(ndx_path)
+        )
+    except Exception:
+        spot_df = None
+    if spot_df is None or spot_df.empty:
+        return {
+            "fresh": False,
+            "active_on_latest": False,
+            "status": "missing",
+            "effective_date": effective_date,
+            "last_valid_date": None,
+            "lag_sessions": None,
+            "warning_zh": missing_warn,
+        }
+
+    from .intraday_proxy import (
+        _align_spot_ndx_ohlc,
+        _segment_run_ids,
+        _validate_market_timeline,
+    )
+
+    tail_df = market_df.tail(min(len(market_df), 60)).reset_index(drop=True)
+    dates_ns, market_avail_ns = _validate_market_timeline(tail_df)
+    market_dates_iso = (
+        pd.to_datetime(dates_ns, unit="ns").strftime("%Y-%m-%d").to_numpy()
+        if dates_ns is not None
+        else None
+    )
+    seg_ids = _segment_run_ids(tail_df)
+    aligned = _align_spot_ndx_ohlc(
+        tail_df,
+        spot_df,
+        market_dates_iso,
+        market_avail_ns,
+        seg_ids,
+        spot_session_verified_regular=True,
+    )
+    if aligned is None:
+        return {
+            "fresh": False,
+            "active_on_latest": False,
+            "status": "missing",
+            "effective_date": effective_date,
+            "last_valid_date": None,
+            "lag_sessions": None,
+            "warning_zh": missing_warn,
+        }
+
+    _so, _sh, _sl, _sc, spot_valid, spot_seg = aligned
+    n_t = len(tail_df)
+    latest_pair_ok = bool(spot_valid[-1]) and (
+        n_t < 2 or (bool(spot_valid[-2]) and spot_seg[-1] == spot_seg[-2])
+    )
+    valid_idx = np.flatnonzero(spot_valid)
+    last_valid_date = str(tail_df["date"].iloc[int(valid_idx[-1])]) if len(valid_idx) > 0 else None
+    lag_sessions = int((n_t - 1) - int(valid_idx[-1])) if len(valid_idx) > 0 else None
+
+    if latest_pair_ok:
+        return {
+            "fresh": True,
+            "active_on_latest": True,
+            "status": "fresh",
+            "effective_date": effective_date,
+            "last_valid_date": effective_date,
+            "lag_sessions": 0,
+            "warning_zh": None,
+        }
+
+    if lag_sessions == 0:
+        status = "gap_fallback"
+        warn = (
+            f"纳指现货源（NASDAQ:NDX）在 {effective_date} 前一交易日存在缺口，"
+            "未来 1 天模型当日已自动回退至期货隔夜代理特征。"
+        )
+    else:
+        status = "stale"
+        warn = (
+            f"纳指现货源（NASDAQ:NDX）最新有效日期为 {last_valid_date}"
+            f"（滞后 {lag_sessions} 个交易日），未来 1 天模型当日已自动回退至期货隔夜代理特征。"
+        )
+    return {
+        "fresh": False,
+        "active_on_latest": False,
+        "status": status,
+        "effective_date": effective_date,
+        "last_valid_date": last_valid_date,
+        "lag_sessions": lag_sessions,
+        "warning_zh": warn,
+    }
+
+
 __all__ = [
     "CBOE_URLS",
     "CONTEXT_SERIES_COLUMNS",
@@ -2280,6 +2409,7 @@ __all__ = [
     "build_peer_panel_frames",
     "build_pure_nq_extra_features",
     "check_context_freshness",
+    "check_spot_ndx_freshness",
     "get_lagged_implied_daily_vol",
     "load_aligned_nq_context",
     "load_optional_micro_dealer_features",

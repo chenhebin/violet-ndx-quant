@@ -17,6 +17,7 @@ from .market import (
     check_market_staleness,
     download_contracts,
     exchange_today,
+    load_continuous_market as load_market,
     pre_forecast_sync,
     prepare_market,
     sync,
@@ -29,18 +30,6 @@ from .project import Project, ROOT, code_digest, digest, now, write_json
 from .research import create_study, develop, holdout, report
 from .study import open_study
 from .tradingview import session_calendar
-
-
-def load_market(project):
-    source = project.latest_snapshot()
-    manifest_path = source.parent / "continuous-manifest.json"
-    if not manifest_path.exists():
-        raise ValueError("Run prepare-data after syncing contracts")
-    manifest = json.loads(manifest_path.read_text())
-    path = project.root / manifest["path"] if "path" in manifest else source.parent / "continuous.parquet"
-    if digest(path) != manifest["sha256"]:
-        raise ValueError("Continuous market data checksum mismatch")
-    return path
 
 
 def selected_config(study, horizon, as_of, project=None):
@@ -272,7 +261,13 @@ def parser():
     _add_pre_sync_flags(wf)
     wf.add_argument("--offline-context", action="store_true", help="Degrade explicitly to pure-NQ wave mode without external context")
     wf.add_argument("--skip-backtest", action="store_true", help="Skip 27-year historical accuracy verification")
+    wf.add_argument(
+        "--refresh-backtest",
+        action="store_true",
+        help="Force full 27-year backtest recomputation instead of reusing active 21-day epoch study",
+    )
     wf.add_argument("--keep-forecasts", type=int, default=60, help="Number of recent wave-forecasts folders to retain (0 disables pruning)")
+    wf.add_argument("--keep-studies", type=int, default=10, help="Number of recent wave-studies folders to retain (0 disables pruning)")
     _add_provider_flags(wf)
     wf.add_argument("--open", dest="open_chart", action="store_true", help="Open generated interactive chart.html in browser")
     wf.add_argument("--json", dest="as_json", action="store_true", help="Print JSON payload instead of Chinese summary")
@@ -281,6 +276,7 @@ def parser():
     wb.add_argument("--sync", action="store_true", help="Sync latest market and context data before running backtest")
     wb.add_argument("--offline-context", action="store_true", help="Run backtest in pure-NQ offline mode without external context")
     wb.add_argument("--force", action="store_true", help="Recompute instead of reusing sealed cache")
+    wb.add_argument("--keep-studies", type=int, default=10, help="Number of recent wave-studies folders to retain (0 disables pruning)")
     _add_provider_flags(wb)
     wb.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON summary")
     return command
@@ -366,13 +362,17 @@ def main():
             from .wave.forecast import forecast_wave
             from .wave.render import render_terminal_summary
 
+            if args.skip_backtest and args.refresh_backtest:
+                raise ValueError("--skip-backtest and --refresh-backtest cannot be used together")
             result = forecast_wave(
                 project,
                 as_of=args.as_of,
                 sync_first=args.sync,
                 offline_context=args.offline_context,
                 run_backtest=not args.skip_backtest,
+                refresh_backtest=args.refresh_backtest,
                 retain_forecasts=args.keep_forecasts,
+                retain_studies=args.keep_studies,
                 provider=args.provider,
                 provider_dir=args.provider_dir,
             )
@@ -406,6 +406,7 @@ def main():
                 as_of=cutoff,
                 force=args.force,
                 context_dir=ctx_override,
+                retain_studies=args.keep_studies,
             )
             if args.as_json:
                 print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))

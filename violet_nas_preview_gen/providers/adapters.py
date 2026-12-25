@@ -110,6 +110,7 @@ def _fetch_tradingview_regular_session(
     import websocket
 
     from ..tradingview import ENDPOINT, frames, session_calendar
+    from .transport import open_tradingview_websocket
 
     start_d, end_d = date.fromisoformat(str(start)), date.fromisoformat(str(end))
     if start_d > end_d:
@@ -140,7 +141,7 @@ def _fetch_tradingview_regular_session(
                 + "\n"
             )
 
-        socket = websocket.create_connection(ENDPOINT, origin="https://www.tradingview.com", timeout=20)
+        socket = open_tradingview_websocket(ENDPOINT, origin="https://www.tradingview.com", timeout=20)
 
         def send(method: str, values: list[Any]) -> None:
             event = {"m": method, "p": values}
@@ -408,11 +409,15 @@ class PublicMacroContextAdapter:
     def _fetch_http_with_retry(self, opener: Callable[..., Any], url: str, *, timeout: float) -> bytes:
         from http.client import HTTPException
         from urllib.error import HTTPError, URLError
+        from urllib.request import urlopen as _stdlib_urlopen
 
+        from .transport import urlopen_with_proxy
+
+        effective_call = urlopen_with_proxy if opener is _stdlib_urlopen else opener
         req = Request(url, headers={"User-Agent": self._user_agent})
         for attempt in range(self._http_retries):
             try:
-                with opener(req, timeout=timeout) as resp:
+                with effective_call(req, timeout=timeout) as resp:
                     data = resp.read()
                 if not data:
                     raise ValueError(f"Empty response from {url}")
