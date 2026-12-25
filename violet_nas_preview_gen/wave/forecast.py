@@ -836,6 +836,7 @@ def forecast_wave(
             calibration_sessions=calibration_sessions,
             holdout_sessions=holdout_sessions,
             context_dir=resolved_ctx,
+            promote_latest=(as_of == "latest" and market_override is None),
         )
 
     # 4. Fit exact same causal models as backtest_wave strictly on matured data up to effective_date
@@ -1156,7 +1157,7 @@ def forecast_wave(
         ledger_status = record_live_forecast(project, payload)
     else:
         ledger_status = {"recorded": False, "reason": "historical_or_override_run"}
-    ledger_summary = reconcile_forward_ledger(project, full_market)
+    ledger_summary = reconcile_forward_ledger(project, market, as_of_date=effective_date)
     payload["ledger_record_status"] = ledger_status
     payload["forward_ledger_summary"] = ledger_summary
 

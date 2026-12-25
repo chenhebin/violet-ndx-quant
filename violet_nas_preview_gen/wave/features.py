@@ -398,9 +398,16 @@ def lock_wave_context_snapshot(
     project: Project | None,
     context_dir: Path | str | None = None,
 ) -> Path | None:
-    """Resolve and pin a symlinked ``latest`` context snapshot once per run."""
+    """Resolve and pin a symlinked context directory or ``latest`` context snapshot once per run."""
     base = resolve_wave_context_dir(project, context_dir)
     eff_base = base if base is not None else DEFAULT_CONTEXT_DIR
+    if eff_base.is_symlink():
+        try:
+            resolved_self = eff_base.resolve()
+            if resolved_self.is_dir():
+                return resolved_self
+        except OSError:
+            pass
     latest_candidate = eff_base / "latest"
     if latest_candidate.is_symlink():
         try:

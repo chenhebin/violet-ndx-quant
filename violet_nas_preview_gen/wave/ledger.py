@@ -24,6 +24,7 @@ from violet_nas_preview_gen.calibration import (
     validate_market_timeline,
 )
 from violet_nas_preview_gen.project import Project, content_digest, now
+from violet_nas_preview_gen.providers.converters import _parse_strict_boolean_series
 
 LEDGER_FILENAME = "wave_forward_ledger.jsonl"
 LEDGER_SCHEMA = "violet-nas-wave-ledger-v1"
@@ -351,7 +352,7 @@ def _prepare_market_truth(
 
     complete_arr: np.ndarray | None = None
     if "complete" in market.columns:
-        complete_arr = market["complete"].fillna(False).astype(bool).to_numpy(dtype=bool)
+        complete_arr = _parse_strict_boolean_series(market["complete"], "complete").to_numpy(dtype=bool)
 
     segment_vals: np.ndarray | None = None
     if "segment" in market.columns:
@@ -392,6 +393,7 @@ def reconcile_forward_ledger(
     market_df: pd.DataFrame,
     *,
     ledger_path: Path | None = None,
+    as_of_date: str | None = None,
 ) -> dict[str, Any]:
     """Reconcile sealed forward ledger entries against strictly matured market truth.
 
@@ -399,12 +401,29 @@ def reconcile_forward_ledger(
     originating at ``origin_idx`` is scored only when all sessions
     ``origin_idx .. origin_idx + h`` exist in ``market_df``, are marked complete
     (if a ``complete`` column is present), satisfy ``available_at`` maturity, and
-    remain within an unbroken contract ``segment``.
+    remain within an unbroken contract ``segment``. When ``as_of_date`` is provided,
+    both ledger origins and market bars are strictly capped at ``<= as_of_date``.
     """
     entries = load_ledger_entries(project, ledger_path=ledger_path, verify_integrity=True)
+    if as_of_date is not None:
+        cutoff_str = str(as_of_date)
+        entries = [e for e in entries if str(e.get("effective_date", "")) <= cutoff_str]
     date_strs, date_to_idx, close_arr, low_arr, complete_arr, segment_vals, avail_ns = (
         _prepare_market_truth(market_df)
     )
+    if as_of_date is not None:
+        cutoff_str = str(as_of_date)
+        keep_n = sum(1 for d in date_strs if d <= cutoff_str)
+        date_strs = date_strs[:keep_n]
+        date_to_idx = {d: idx for idx, d in enumerate(date_strs)}
+        close_arr = close_arr[:keep_n]
+        low_arr = low_arr[:keep_n]
+        if complete_arr is not None:
+            complete_arr = complete_arr[:keep_n]
+        if segment_vals is not None:
+            segment_vals = segment_vals[:keep_n]
+        if avail_ns is not None:
+            avail_ns = avail_ns[:keep_n]
     n_bars = len(date_strs)
 
     accum: dict[str, dict[str, Any]] = {
@@ -507,8 +526,10 @@ def reconcile_forward_ledger(
                 not math.isfinite(c0)
                 or c0 <= 0.0
                 or not math.isfinite(ch)
+                or ch <= 0.0
                 or low_slice.size == 0
                 or not bool(np.all(np.isfinite(low_slice)))
+                or bool(np.any(low_slice <= 0.0))
             ):
                 h_detail["status"] = "invalid_price_unscored"
                 bucket["unscored_n"] += 1

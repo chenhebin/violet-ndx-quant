@@ -35,7 +35,22 @@ def _selective_action_zh(
     *,
     meta_rank_tier: str | None = None,
     p_up: float | None = None,
+    item: dict[str, Any] | None = None,
+    is_month: bool | None = None,
 ) -> str:
+    if isinstance(item, dict):
+        if item.get("direction_median_conflict"):
+            return "★☆☆ 模型分歧（建议观望）"
+        bt = item.get("backtest") if isinstance(item.get("backtest"), dict) else None
+        ho_ver = bt.get("holdout_verified") if bt else None
+        dev_qual = (
+            item.get("dev_qualified")
+            if item.get("dev_qualified") is not None
+            else (bt.get("dev_qualified") if bt else None)
+        )
+        eff_is_month = (int(item.get("horizon", 0) or 0) == 21) if is_month is None else bool(is_month)
+        if (dev_qual is False and ho_ver is False) or (eff_is_month and ho_ver is False):
+            return "★☆☆ 侧重区间（方向仅供参考）"
     if not action:
         return "常规参考"
     edge = abs(float(p_up) - 0.5) if (p_up is not None and math.isfinite(p_up)) else None
@@ -239,6 +254,7 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
             item.get("selective_action"),
             meta_rank_tier=item.get("meta_rank_tier"),
             p_up=item.get("p_up"),
+            item=item,
         )
         conv_zh = _conviction_detail_zh(item)
         breach_p = item.get("p_downside_breach")
@@ -338,6 +354,7 @@ def render_markdown(payload: dict[str, Any]) -> str:
                 item.get("selective_action"),
                 meta_rank_tier=item.get("meta_rank_tier"),
                 p_up=item.get("p_up"),
+                item=item,
             )
             conv_zh = _conviction_detail_zh(item)
             breach_p = item.get("p_downside_breach")
@@ -1105,6 +1122,7 @@ def render_html_chart(
                 item.get("selective_action"),
                 meta_rank_tier=item.get("meta_rank_tier"),
                 p_up=item.get("p_up"),
+                item=item,
             ),
             "p_downside_breach": item.get("p_downside_breach"),
             "barrier_stop_price": item.get("barrier_stop_price"),

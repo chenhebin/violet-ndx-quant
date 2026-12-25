@@ -101,30 +101,50 @@ def _coerce_complete_mask(series: pd.Series) -> np.ndarray:
     return out
 
 
+def _is_us_equity_half_day(d_obj: _dt.date) -> bool:
+    """Return True for scheduled 13:00 ET US cash-equity early-close sessions."""
+    if d_obj.weekday() >= 5:
+        return False
+    # Day before Independence Day (weekday July 3; when July 4 is Sat, July 3 is full holiday with no bar)
+    if d_obj.month == 7 and d_obj.day == 3:
+        return True
+    # Friday immediately after Thanksgiving (4th Thursday of November)
+    if d_obj.month == 11 and d_obj.weekday() == 4:
+        nov1_wd = _dt.date(d_obj.year, 11, 1).weekday()
+        fourth_thu = 1 + ((3 - nov1_wd) % 7) + 21
+        if d_obj.day == fourth_thu + 1:
+            return True
+    # Christmas Eve (weekday Dec 24)
+    if d_obj.month == 12 and d_obj.day == 24:
+        return True
+    return False
+
+
 def _regular_cash_close_and_eod_ns(iso_dates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return UTC int64-ns timestamps for 16:00 ET regular close and 23:59:59.999999 ET day end."""
+    """Return UTC int64-ns timestamps for US cash regular close (16:00 ET, or 13:00 ET on half-days) and 19:30 ET vendor dissemination ceiling."""
     n = len(iso_dates)
     close_ns = np.full(n, _NAT_NS, dtype=np.int64)
-    eod_ns = np.full(n, _NAT_NS, dtype=np.int64)
+    dissem_ceil_ns = np.full(n, _NAT_NS, dtype=np.int64)
     cache: dict[str, tuple[int, int]] = {}
     for i, d_str in enumerate(iso_dates):
         key = str(d_str)
         cached = cache.get(key)
         if cached is None:
             d_obj = _dt.date.fromisoformat(key)
-            c_utc = _dt.datetime(d_obj.year, d_obj.month, d_obj.day, 16, 0, tzinfo=_US_EASTERN_TZ).astimezone(
-                _dt.timezone.utc
-            )
+            close_hour = 13 if _is_us_equity_half_day(d_obj) else 16
+            c_utc = _dt.datetime(
+                d_obj.year, d_obj.month, d_obj.day, close_hour, 0, tzinfo=_US_EASTERN_TZ
+            ).astimezone(_dt.timezone.utc)
             e_utc = _dt.datetime(
-                d_obj.year, d_obj.month, d_obj.day, 23, 59, 59, 999999, tzinfo=_US_EASTERN_TZ
+                d_obj.year, d_obj.month, d_obj.day, 19, 30, 0, tzinfo=_US_EASTERN_TZ
             ).astimezone(_dt.timezone.utc)
             cached = (
                 int(pd.Timestamp(c_utc).as_unit("ns").value),
                 int(pd.Timestamp(e_utc).as_unit("ns").value),
             )
             cache[key] = cached
-        close_ns[i], eod_ns[i] = cached
-    return close_ns, eod_ns
+        close_ns[i], dissem_ceil_ns[i] = cached
+    return close_ns, dissem_ceil_ns
 
 
 def _mask_raw_numeric_temporal_inputs(values: Any) -> pd.Series:
@@ -652,7 +672,9 @@ def _align_spot_ndx_ohlc(
     aligned_l = np.full(n_mkt, np.nan, dtype=np.float64)
     aligned_c = np.full(n_mkt, np.nan, dtype=np.float64)
     aligned_src_seg: np.ndarray | None = np.full(n_mkt, np.nan, dtype=object) if has_spot_seg else None
-    aligned_spot_ord: np.ndarray | None = None
+    s_dates_for_gap: np.ndarray | None = None
+    s_avail_for_gap: np.ndarray | None = None
+    use_avail_gate = False
     ok_mask = np.zeros(n_mkt, dtype=bool)
 
     if market_dates_iso is not None and "date" in raw.columns:
@@ -678,33 +700,42 @@ def _align_spot_ndx_ohlc(
             assert market_avail_ns is not None
             if has_spot_avail:
                 raw_avail = _parse_avail_ns(raw["available_at"])[valid_dt]
+                work["_raw_avail"] = raw_avail
+                work = work.loc[work["_raw_avail"] != _NAT_NS].copy()
+                if work.empty:
+                    return None
+                work = work.sort_values(["_date_iso", "_raw_avail"], kind="mergesort").reset_index(drop=True)
+                sorted_raw = work["_raw_avail"].to_numpy(dtype=np.int64)
                 if spot_session_verified_regular:
-                    cash_close_ns, et_eod_ns = _regular_cash_close_and_eod_ns(work["_date_iso"].to_numpy())
-                    # Same-ET-session vendor dissemination timestamps (e.g., 17:16/19:00 ET + 15m delay)
-                    # are evaluated at the true 16:00 ET cash close; later-date revisions retain their
-                    # explicit available_at so revision lookahead remains strictly blocked.
+                    cash_close_ns, dissem_ceil_ns = _regular_cash_close_and_eod_ns(
+                        work["_date_iso"].to_numpy()
+                    )
+                    # Normalize ONLY the earliest vintage per session date when its vendor timestamp
+                    # falls within the regular dissemination window (<= 19:30 ET) to true cash close
+                    # (16:00 ET, or 13:00 ET on US equity half-days). Subsequent same-day restatements
+                    # and late (> 19:30 ET) publications keep their raw available_at untouched.
+                    is_first_vintage = ~work["_date_iso"].duplicated(keep="first").to_numpy(dtype=bool)
                     eff_avail = np.where(
-                        raw_avail == _NAT_NS,
-                        _NAT_NS,
-                        np.where(raw_avail <= et_eod_ns, cash_close_ns, raw_avail),
+                        is_first_vintage & (sorted_raw <= dissem_ceil_ns),
+                        cash_close_ns,
+                        sorted_raw,
                     )
                 else:
-                    eff_avail = raw_avail
+                    eff_avail = sorted_raw
+                work["_avail_ns"] = eff_avail
             else:
                 cash_close_ns, _ = _regular_cash_close_and_eod_ns(work["_date_iso"].to_numpy())
-                eff_avail = cash_close_ns
+                work["_avail_ns"] = cash_close_ns
+                work = work.loc[work["_avail_ns"] != _NAT_NS]
+                if work.empty:
+                    return None
 
-            work["_avail_ns"] = eff_avail
-            work = work.loc[work["_avail_ns"] != _NAT_NS]
-            if work.empty:
-                return None
-            # Build causal ordinal over unique valid spot dates (rank(d) counts only dates < d).
-            uniq_spot_dates = np.unique(work["_date_iso"].to_numpy())
-            work["_spot_ord"] = np.searchsorted(uniq_spot_dates, work["_date_iso"].to_numpy()).astype(np.int64)
             work = work.sort_values(["_date_iso", "_avail_ns"], kind="mergesort").reset_index(drop=True)
 
             s_dates = work["_date_iso"].to_numpy()
             s_avail_sorted = work["_avail_ns"].to_numpy(dtype=np.int64)
+            s_dates_for_gap = s_dates
+            s_avail_for_gap = s_avail_sorted
             selected = np.full(n_mkt, -1, dtype=np.int64)
 
             lo = np.searchsorted(s_dates, market_dates_iso, side="left")
@@ -723,9 +754,8 @@ def _align_spot_ndx_ohlc(
                 .drop_duplicates("_date_iso", keep="last")
                 .reset_index(drop=True)
             )
-            uniq_spot_dates = np.unique(work["_date_iso"].to_numpy())
-            work["_spot_ord"] = np.searchsorted(uniq_spot_dates, work["_date_iso"].to_numpy()).astype(np.int64)
             s_dates = work["_date_iso"].to_numpy()
+            s_dates_for_gap = s_dates
             pos = np.searchsorted(s_dates, market_dates_iso, side="left")
             matched = (pos < len(s_dates)) & (
                 s_dates[np.minimum(pos, max(len(s_dates) - 1, 0))] == market_dates_iso
@@ -733,14 +763,12 @@ def _align_spot_ndx_ohlc(
             selected = np.where(matched, pos, -1).astype(np.int64)
 
         ok_mask = selected >= 0
-        aligned_spot_ord = np.full(n_mkt, -1, dtype=np.int64)
         if np.any(ok_mask):
             sel_ok = selected[ok_mask]
             aligned_o[ok_mask] = work["_o"].to_numpy(dtype=np.float64)[sel_ok]
             aligned_h[ok_mask] = work["_h"].to_numpy(dtype=np.float64)[sel_ok]
             aligned_l[ok_mask] = work["_l"].to_numpy(dtype=np.float64)[sel_ok]
             aligned_c[ok_mask] = work["_c"].to_numpy(dtype=np.float64)[sel_ok]
-            aligned_spot_ord[ok_mask] = work["_spot_ord"].to_numpy(dtype=np.int64)[sel_ok]
             if aligned_src_seg is not None:
                 aligned_src_seg[ok_mask] = work["_seg"].to_numpy()[sel_ok]
     else:
@@ -787,12 +815,25 @@ def _align_spot_ndx_ohlc(
         broke = (base_spot_seg[i] != base_spot_seg[i - 1]) or (market_seg_ids[i] != market_seg_ids[i - 1])
         if (
             not broke
-            and aligned_spot_ord is not None
+            and s_dates_for_gap is not None
+            and market_dates_iso is not None
             and spot_valid[i]
             and spot_valid[i - 1]
-            and aligned_spot_ord[i] != aligned_spot_ord[i - 1] + 1
         ):
-            broke = True
+            d_prev = str(market_dates_iso[i - 1])
+            d_curr = str(market_dates_iso[i])
+            if d_curr <= d_prev:
+                broke = True
+            else:
+                mid_lo = int(np.searchsorted(s_dates_for_gap, d_prev, side="right"))
+                mid_hi = int(np.searchsorted(s_dates_for_gap, d_curr, side="left"))
+                if mid_lo < mid_hi:
+                    if use_avail_gate and s_avail_for_gap is not None and market_avail_ns is not None:
+                        m_ts_i = int(market_avail_ns[i])
+                        if bool(np.any(s_avail_for_gap[mid_lo:mid_hi] <= m_ts_i)):
+                            broke = True
+                    else:
+                        broke = True
         if broke:
             cur_seg += 1
         spot_seg[i] = cur_seg

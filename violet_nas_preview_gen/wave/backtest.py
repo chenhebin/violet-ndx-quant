@@ -892,6 +892,12 @@ def _serialize_aci_state(
     return {
         "date": str(fit_date),
         "index_close": float(index_close),
+        "alpha": float(aci.alpha),
+        "gamma": float(aci.gamma),
+        "mode": str(aci.mode),
+        "alpha_min": float(aci.alpha_min),
+        "alpha_max": float(aci.alpha_max),
+        "damping": float(aci.damping),
         "alpha_lo": float(aci.alpha_lo),
         "alpha_hi": float(aci.alpha_hi),
         "alpha_sym": float(aci.alpha_sym),
@@ -902,7 +908,15 @@ def _serialize_aci_state(
 
 
 def _restore_aci_state(horizon: int, data: dict[str, Any]) -> AdaptiveConformalInterval:
-    aci = AdaptiveConformalInterval.for_horizon(horizon, alpha=0.20, mode="symmetric")
+    base = AdaptiveConformalInterval.for_horizon(horizon, alpha=0.20, mode="symmetric")
+    aci = AdaptiveConformalInterval(
+        alpha=float(data.get("alpha", base.alpha)),
+        gamma=float(data.get("gamma", base.gamma)),
+        mode=str(data.get("mode", base.mode)),
+        alpha_min=float(data.get("alpha_min", base.alpha_min)),
+        alpha_max=float(data.get("alpha_max", base.alpha_max)),
+        damping=float(data.get("damping", base.damping)),
+    )
     aci.alpha_lo = float(data["alpha_lo"])
     aci.alpha_hi = float(data["alpha_hi"])
     aci.alpha_sym = float(data["alpha_sym"])
@@ -1245,13 +1259,28 @@ def predict_scheduled_wave_horizon(
             if target_idx >= anchor
             else target_idx
         )
-        arm_ckpts = ((aci_checkpoints or {}).get(str(horizon)) or {}).get(arm) or {}
+        ckpt_meta = (aci_checkpoints or {}).get("_meta") if isinstance(aci_checkpoints, dict) else None
+        meta_matches = True
+        if isinstance(ckpt_meta, dict):
+            meta_matches = (
+                int(ckpt_meta.get("schedule_anchor", -1)) == int(anchor)
+                and int(ckpt_meta.get("retrain_cadence", -1)) == int(retrain_cadence)
+                and int(ckpt_meta.get("training_sessions", -1)) == int(training_sessions)
+                and int(ckpt_meta.get("calibration_sessions", -1)) == int(calibration_sessions)
+            )
+        arm_ckpts = (
+            (((aci_checkpoints or {}).get(str(horizon)) or {}).get(arm) or {})
+            if meta_matches
+            else {}
+        )
+        expected_aci = AdaptiveConformalInterval.for_horizon(horizon, alpha=0.20, mode="symmetric")
         close_col = (
             "index_close"
             if {"index_close", "index_high", "index_low"}.issubset(df.columns)
             else "close"
         )
         best_ckpt_pos: int | None = None
+        best_ckpt_epoch: int | None = None
         best_ckpt_data: dict[str, Any] | None = None
         for raw_k, ckpt in arm_ckpts.items():
             if not isinstance(ckpt, dict):
@@ -1260,9 +1289,30 @@ def predict_scheduled_wave_horizon(
                 ckpt_pos = int(raw_k)
                 ckpt_close = float(ckpt["index_close"])
                 ckpt_date = str(ckpt["date"])
+                ckpt_cutoff_ns = int(ckpt["last_cutoff_ns"])
             except (TypeError, ValueError, KeyError):
                 continue
             if ckpt_pos > target_epoch or not (0 <= ckpt_pos < len(df)):
+                continue
+            # Validate schedule-grid alignment: ckpt_pos must equal the first eligible bar of its snapped epoch
+            ckpt_epoch = (
+                anchor + ((ckpt_pos - anchor) // retrain_cadence) * retrain_cadence
+                if ckpt_pos >= anchor
+                else ckpt_pos
+            )
+            ckpt_epoch_limit = min(target_idx + 1, ckpt_epoch + retrain_cadence)
+            first_elig = ckpt_epoch
+            while first_elig < ckpt_epoch_limit and not eligible[first_elig]:
+                first_elig += 1
+            if first_elig != ckpt_pos:
+                continue
+            if ckpt_cutoff_ns > int(avail_ns[ckpt_pos]):
+                continue
+            if "gamma" in ckpt and (
+                abs(float(ckpt.get("alpha", expected_aci.alpha)) - expected_aci.alpha) > 1e-12
+                or abs(float(ckpt.get("gamma", expected_aci.gamma)) - expected_aci.gamma) > 1e-12
+                or str(ckpt.get("mode", expected_aci.mode)) != expected_aci.mode
+            ):
                 continue
             if ckpt_date != str(df["date"].iloc[ckpt_pos]):
                 continue
@@ -1273,9 +1323,10 @@ def predict_scheduled_wave_horizon(
                 continue
             if best_ckpt_pos is None or ckpt_pos > best_ckpt_pos:
                 best_ckpt_pos = ckpt_pos
+                best_ckpt_epoch = ckpt_epoch
                 best_ckpt_data = ckpt
 
-        if best_ckpt_pos is not None and best_ckpt_data is not None:
+        if best_ckpt_pos is not None and best_ckpt_epoch is not None and best_ckpt_data is not None:
             init_aci = _restore_aci_state(horizon, best_ckpt_data)
             df_out = _walk_forward_arm(
                 df,
@@ -1293,7 +1344,7 @@ def predict_scheduled_wave_horizon(
                 peer_cache=eff_peer_cache,
                 context_dir=context_dir,
                 schedule_anchor=anchor,
-                walk_from=best_ckpt_pos,
+                walk_from=best_ckpt_epoch,
                 initial_aci=init_aci,
             )
         else:
@@ -2070,20 +2121,29 @@ def backtest_wave(
     holdout_sessions: int = HOLDOUT_SESSIONS,
     horizons: tuple[int, ...] = WAVE_HORIZONS,
     context_dir: Path | str | None = None,
+    promote_latest: bool | None = None,
 ) -> dict[str, Any]:
     """Run (or verify-and-reuse cached) strictly causal walk-forward backtest for h ∈ (1, 5, 21)."""
-    df = market.reset_index(drop=True)
-    if as_of is not None:
-        df = df[df["date"] <= as_of].reset_index(drop=True)
+    raw_df = market.reset_index(drop=True)
+    if raw_df.empty:
+        raise ValueError("Empty market dataframe for wave backtest")
+    full_market_end = str(raw_df["date"].iloc[-1])
+    df = raw_df[raw_df["date"] <= as_of].reset_index(drop=True) if as_of is not None else raw_df
     if df.empty:
         raise ValueError("Empty market dataframe for wave backtest")
+    do_promote = (
+        (as_of is None or str(as_of) >= full_market_end)
+        if promote_latest is None
+        else bool(promote_latest)
+    )
 
     max_h = max(horizons)
+    anchor_max_h = max(max_h, max(WAVE_HORIZONS))
     last_origin = len(df) - max_h - 1
     holdout_first = last_origin - holdout_sessions + 1
     dev_last = holdout_first - max_h - 1
-    # Need 252 warmup + training + h purge + calibration + h maturity before dev_first
-    dev_first = default_schedule_anchor(training_sessions, calibration_sessions, max_horizon=max_h)
+    # Anchor global schedule grid on max(WAVE_HORIZONS)=21 regardless of subset horizons
+    dev_first = default_schedule_anchor(training_sessions, calibration_sessions, max_horizon=anchor_max_h)
     if dev_first > dev_last:
         raise ValueError(
             f"Insufficient market length ({len(df)}) for training={training_sessions}, "
@@ -2113,7 +2173,8 @@ def backtest_wave(
         cached = _verify_cached_study(directory, request)
         if cached is not None:
             summary, events, aci_checkpoints = cached
-            _promote_wave_symlink(project.artifacts / "wave-studies", study_id)
+            if do_promote:
+                _promote_wave_symlink(project.artifacts / "wave-studies", study_id)
             return {
                 "study_id": study_id,
                 "directory": str(directory),
@@ -2161,7 +2222,15 @@ def backtest_wave(
             scored_tables[h] = scored_df
             aci_checkpoints_raw[str(h)] = h_aci_ckpts
 
-    aci_checkpoints = {str(h): aci_checkpoints_raw[str(h)] for h in horizons}
+    aci_checkpoints = {
+        "_meta": {
+            "schedule_anchor": int(dev_first),
+            "retrain_cadence": int(retrain_cadence),
+            "training_sessions": int(training_sessions),
+            "calibration_sessions": int(calibration_sessions),
+        },
+        **{str(h): aci_checkpoints_raw[str(h)] for h in horizons},
+    }
 
     summary = {
         "study_id": study_id,
@@ -2200,7 +2269,8 @@ def backtest_wave(
             "files": {name: digest(directory / name) for name in sealed_files},
         },
     )
-    _promote_wave_symlink(project.artifacts / "wave-studies", study_id)
+    if do_promote:
+        _promote_wave_symlink(project.artifacts / "wave-studies", study_id)
     prune_wave_studies(project, keep=20, protect_ids={study_id})
     return {
         "study_id": study_id,
