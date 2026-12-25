@@ -617,7 +617,13 @@ def predict_wave_arm(
             for name, ret in zip(("q10", "q50", "q90"), (lo_r, md_r, hi_r)):
                 result[f"{name}_return"] = ret
                 result[f"{name}_price"] = float(anchor_close) * (1.0 + ret)
-            plow_r = float(iv_m.predict_path_low_return(float(nq_sc), q10_terminal_return=lo_r, alpha=0.20))
+            plow_r = float(
+                iv_m.predict_path_low_return(
+                    float(nq_sc),
+                    q10_terminal_return=lo_r,
+                    alpha=aci_eff.alpha_path_low,
+                )
+            )
             result["path_low_q20_return"] = plow_r
             result["path_low_q20_price"] = float(anchor_close) * (1.0 + plow_r)
         elif fitted.quantiles:
@@ -654,6 +660,7 @@ def _predict_batch(
     support_stop_ret_batch: np.ndarray | None = None,
     aci: AdaptiveConformalInterval | None = None,
     full_labels: np.ndarray | None = None,
+    full_low_labels: np.ndarray | None = None,
     avail_ns: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     n = len(dates_batch)
@@ -755,17 +762,27 @@ def _predict_batch(
         for k in range(n):
             if aci is not None and batch_indices is not None and full_labels is not None:
                 aci.update_matured(int(batch_indices[k]), full_labels, fitted.horizon, avail_ns=avail_ns)
+            if aci is not None and batch_indices is not None and full_low_labels is not None:
+                aci.update_matured_path_low(
+                    int(batch_indices[k]), full_low_labels, fitted.horizon, avail_ns=avail_ns
+                )
             pad_k = conformal_quantile(iv_m.cal_scores_sym, aci_eff.alpha_sym)
             scale_k = float(nq_scale_batch[k])
             pv_k = float(p_up[k])
             lo_arr, md_arr, hi_arr = iv_m.predict_interval_returns(scale_k, p_up=pv_k, pad_norm=pad_k)
             lo_r, md_r, hi_r = float(lo_arr), float(md_arr), float(hi_arr)
             q_mat[k, 0], q_mat[k, 1], q_mat[k, 2] = lo_r, md_r, hi_r
+            plow_k = float(
+                iv_m.predict_path_low_return(
+                    scale_k,
+                    q10_terminal_return=lo_r,
+                    alpha=aci_eff.alpha_path_low,
+                )
+            )
+            path_low_batch[k] = plow_k
             if aci is not None and batch_indices is not None:
                 aci.record_prediction(int(batch_indices[k]), lo_r, hi_r)
-            path_low_batch[k] = float(
-                iv_m.predict_path_low_return(scale_k, q10_terminal_return=lo_r, alpha=0.20)
-            )
+                aci.record_path_low_prediction(int(batch_indices[k]), plow_k)
     elif fitted.quantiles:
         has_non_nq_quantiles = True
         scale = np.maximum(np.where(np.isfinite(atr_batch), atr_batch, 0.01), 0.001) * np.sqrt(fitted.horizon)
@@ -901,9 +918,13 @@ def _serialize_aci_state(
         "alpha_lo": float(aci.alpha_lo),
         "alpha_hi": float(aci.alpha_hi),
         "alpha_sym": float(aci.alpha_sym),
+        "path_low_alpha_target": float(aci.path_low_alpha_target),
+        "alpha_path_low": float(aci.alpha_path_low),
         "n_updates": int(aci.n_updates),
+        "n_path_low_updates": int(aci.n_path_low_updates),
         "last_cutoff_ns": int(aci._last_cutoff_ns),
         "pending": [[int(o), float(lo), float(hi)] for o, lo, hi in aci._pending],
+        "pending_path_low": [[int(o), float(pl)] for o, pl in aci._pending_path_low],
     }
 
 
@@ -920,9 +941,13 @@ def _restore_aci_state(horizon: int, data: dict[str, Any]) -> AdaptiveConformalI
     aci.alpha_lo = float(data["alpha_lo"])
     aci.alpha_hi = float(data["alpha_hi"])
     aci.alpha_sym = float(data["alpha_sym"])
+    aci.path_low_alpha_target = float(data.get("path_low_alpha_target", base.path_low_alpha_target))
+    aci.alpha_path_low = float(data.get("alpha_path_low", aci.path_low_alpha_target))
     aci.n_updates = int(data["n_updates"])
+    aci.n_path_low_updates = int(data.get("n_path_low_updates", 0))
     aci._last_cutoff_ns = int(data["last_cutoff_ns"])
     aci._pending = deque((int(o), float(lo), float(hi)) for o, lo, hi in data.get("pending", ()))
+    aci._pending_path_low = deque((int(o), float(pl)) for o, pl in data.get("pending_path_low", ()))
     return aci
 
 
@@ -938,9 +963,13 @@ def _clone_aci_state(aci: AdaptiveConformalInterval) -> AdaptiveConformalInterva
     cloned.alpha_lo = float(aci.alpha_lo)
     cloned.alpha_hi = float(aci.alpha_hi)
     cloned.alpha_sym = float(aci.alpha_sym)
+    cloned.path_low_alpha_target = float(aci.path_low_alpha_target)
+    cloned.alpha_path_low = float(aci.alpha_path_low)
     cloned.n_updates = int(aci.n_updates)
+    cloned.n_path_low_updates = int(aci.n_path_low_updates)
     cloned._last_cutoff_ns = int(aci._last_cutoff_ns)
     cloned._pending = deque(aci._pending)
+    cloned._pending_path_low = deque(aci._pending_path_low)
     return cloned
 
 
@@ -1008,6 +1037,16 @@ def _walk_forward_arm(
     else:
         mkt_close_full = mkt_high_full = mkt_low_full = None
     mkt_seg_full = market["segment"].to_numpy() if (is_nq_arm and "segment" in market.columns) else None
+    full_low_labels = (
+        compute_holding_period_low_returns(
+            mkt_close_full,
+            mkt_low_full,
+            horizon,
+            segments=mkt_seg_full,
+        )
+        if (is_nq_arm and fit_intervals and mkt_close_full is not None and mkt_low_full is not None)
+        else None
+    )
     sup_col = f"support_stop_ret_h{horizon}"
     support_stop_ret_full = (
         features[sup_col].to_numpy(dtype=float) if (is_nq_arm and sup_col in features.columns) else None
@@ -1112,6 +1151,7 @@ def _walk_forward_arm(
                         ),
                         aci=aci_state,
                         full_labels=full_labels,
+                        full_low_labels=full_low_labels,
                         avail_ns=avail_ns,
                     )
                     rows.extend(r for idx, r in zip(batch_idx, batch_rows) if int(idx) >= first_origin)
@@ -1178,6 +1218,7 @@ def _walk_forward_arm(
                         ),
                         aci=aci_state,
                         full_labels=full_labels,
+                        full_low_labels=full_low_labels,
                         avail_ns=avail_ns,
                     )
                     if pos >= first_origin:
@@ -1419,6 +1460,18 @@ def warm_nq_aci_for_live_origin(
     )
     if aci_state is not None:
         aci_state.update_matured(last_idx, matured_only, horizon, avail_ns=avail_ns)
+        if {"index_close", "index_low"}.issubset(market.columns):
+            c_arr = market["index_close"].to_numpy(dtype=float)
+            l_arr = market["index_low"].to_numpy(dtype=float)
+        elif {"close", "low"}.issubset(market.columns):
+            c_arr = market["close"].to_numpy(dtype=float)
+            l_arr = market["low"].to_numpy(dtype=float)
+        else:
+            c_arr = l_arr = None
+        if c_arr is not None and l_arr is not None:
+            seg_arr = market["segment"].to_numpy() if "segment" in market.columns else None
+            matured_low_only = compute_holding_period_low_returns(c_arr, l_arr, horizon, segments=seg_arr)
+            aci_state.update_matured_path_low(last_idx, matured_low_only, horizon, avail_ns=avail_ns)
     return aci_state
 
 
@@ -1557,7 +1610,7 @@ def _score_arm(
             real_low = pl_valid["realized_min_low_return"].to_numpy(dtype=float)
             pred_low = pl_valid["path_low_q20_return"].to_numpy(dtype=float)
             summary.setdefault("interval", {})
-            summary["interval"]["path_low_nominal_coverage"] = 0.80
+            summary["interval"]["path_low_nominal_coverage"] = 0.90
             summary["interval"]["path_low_coverage"] = float(np.mean(real_low >= pred_low))
 
     if (
@@ -1874,11 +1927,17 @@ def _run_horizon_backtest(
             -float(dev_metrics[a].get("brier", float("inf"))),
         ),
     )
-    freq_dev_brier = dev_metrics["frequency"].get("brier", float("inf"))
-    best_dev_brier = dev_metrics[best_wave_arm].get("brier", float("inf"))
-    best_dev_acc = dev_metrics[best_wave_arm].get("accuracy", 0.0)
-    always_up_dev_acc = dev_metrics["always_up"].get("accuracy", 0.0)
-    dev_qualified = bool(best_dev_brier < freq_dev_brier and best_dev_acc > always_up_dev_acc)
+    best_dm = dev_metrics[best_wave_arm]
+    freq_dm = dev_metrics["frequency"]
+    ctrl_dm = dev_metrics["wave_ordinary_control"]
+    dev_qualified = bool(
+        (best_dm.get("balanced_accuracy") or 0.0) > 0.50
+        and (best_dm.get("balanced_accuracy") or 0.0) >= (freq_dm.get("balanced_accuracy") or 0.0)
+        and (best_dm.get("accuracy") or 0.0) > (freq_dm.get("accuracy") or 0.0)
+        and (best_dm.get("accuracy") or 0.0) > (ctrl_dm.get("accuracy") or 0.0)
+        and best_dm.get("brier", float("inf")) < ctrl_dm.get("brier", float("inf"))
+        and best_dm.get("brier", float("inf")) <= freq_dm.get("brier", float("inf")) + 0.00020
+    )
 
     # Multiple-comparison reality check vs frequency baseline on dev
     base_dev = dev_frames["frequency"]
@@ -2021,9 +2080,14 @@ def render_backtest_markdown(summary: dict[str, Any], event_stats: dict[str, Any
 
         iv = ho[best].get("interval")
         if iv:
+            pl_note = (
+                f"（盘中防插针单侧 90% 目标实际守住率 **{iv['path_low_coverage']:.1%}**）"
+                if iv.get("path_low_coverage") is not None
+                else ""
+            )
             lines += [
                 "",
-                f"- **八成价格范围准不准**：系统画出来的「八成可能落入的价格范围」，近 2 年实际有 **{iv['coverage']:.1%}** 的时间真的落在了范围里（范围平均宽约 {iv['mean_width_return']:.2%}）。",
+                f"- **八成价格范围准不准**：系统画出来的「八成可能落入的价格范围」，近 2 年实际有 **{iv['coverage']:.1%}** 的时间真的落在了范围里（范围平均宽约 {iv['mean_width_return']:.2%}）{pl_note}。",
             ]
         sel = ho[best].get("selective")
         if sel and sel.get("n", 0) > 0:

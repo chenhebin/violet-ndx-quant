@@ -955,8 +955,12 @@ class AdaptiveConformalInterval:
     alpha_lo: float = field(init=False)
     alpha_hi: float = field(init=False)
     alpha_sym: float = field(init=False)
+    path_low_alpha_target: float = field(init=False)
+    alpha_path_low: float = field(init=False)
     n_updates: int = field(default=0, init=False)
+    n_path_low_updates: int = field(default=0, init=False)
     _pending: deque[tuple[int, float, float]] = field(default_factory=deque, init=False, repr=False)
+    _pending_path_low: deque[tuple[int, float]] = field(default_factory=deque, init=False, repr=False)
     _tail_max: float = field(init=False, repr=False)
     _sym_max: float = field(init=False, repr=False)
     _last_cutoff_ns: int = field(default=NAT_NS, init=False, repr=False)
@@ -986,6 +990,8 @@ class AdaptiveConformalInterval:
         self.alpha_lo = float(np.clip(0.5 * self.alpha, self.alpha_min, self._tail_max))
         self.alpha_hi = float(np.clip(0.5 * self.alpha, self.alpha_min, self._tail_max))
         self.alpha_sym = float(np.clip(self.alpha, self.alpha_min, self._sym_max))
+        self.path_low_alpha_target = float(0.5 * self.alpha)
+        self.alpha_path_low = self.path_low_alpha_target
 
     @classmethod
     def for_horizon(
@@ -1021,6 +1027,11 @@ class AdaptiveConformalInterval:
         """Number of predictions currently awaiting label maturity."""
         return len(self._pending)
 
+    @property
+    def pending_path_low_count(self) -> int:
+        """Number of path-low predictions currently awaiting full-path maturity."""
+        return len(self._pending_path_low)
+
     @staticmethod
     def conformal_quantile(scores: ArrayLike, alpha_level: float) -> float:
         """Finite-sample conformal order statistic helper."""
@@ -1029,6 +1040,67 @@ class AdaptiveConformalInterval:
     def record_prediction(self, origin_idx: int, q10_ret: float, q90_ret: float) -> None:
         """Enqueue a prediction interval for delayed feedback upon maturity."""
         self._pending.append((int(origin_idx), float(q10_ret), float(q90_ret)))
+
+    def record_path_low_prediction(self, origin_idx: int, path_low_ret: float) -> None:
+        """Enqueue a one-sided holding-period path-low prediction for delayed feedback."""
+        self._pending_path_low.append((int(origin_idx), float(path_low_ret)))
+
+    def update_matured_path_low(
+        self,
+        current_idx: int,
+        realized_low_returns: ArrayLike,
+        horizon: int,
+        avail_ns: np.ndarray | None = None,
+    ) -> int:
+        """Pop and apply one-sided path-low ACI updates strictly after full path maturity."""
+        h = max(int(horizon), 1)
+        cur = int(current_idx)
+        if avail_ns is not None and 0 <= cur < len(avail_ns) and avail_ns[cur] != NAT_NS:
+            cur_ts = int(avail_ns[cur])
+            if self._last_cutoff_ns != NAT_NS and cur_ts < self._last_cutoff_ns:
+                raise ValueError("available_at cutoff must be non-decreasing")
+            self._last_cutoff_ns = cur_ts
+        low_ret = np.asarray(realized_low_returns, dtype=np.float64).reshape(-1)
+        n_ret = low_ret.size
+
+        updated = 0
+        remaining: deque[tuple[int, float]] = deque()
+        target_low = self.path_low_alpha_target
+        max_alpha_low = min(0.35, self._sym_max)
+
+        while self._pending_path_low:
+            origin_idx, pred_low_ret = self._pending_path_low.popleft()
+            if not is_endpoint_matured(origin_idx, h, cur, avail_ns) or origin_idx >= n_ret:
+                remaining.append((origin_idx, pred_low_ret))
+                continue
+            if avail_ns is not None:
+                if origin_idx + h >= len(avail_ns):
+                    remaining.append((origin_idx, pred_low_ret))
+                    continue
+                cur_ts = int(avail_ns[cur])
+                path_avail = avail_ns[origin_idx : origin_idx + h + 1]
+                if not bool(np.all((path_avail != NAT_NS) & (path_avail <= cur_ts))):
+                    remaining.append((origin_idx, pred_low_ret))
+                    continue
+            y_low_real = float(low_ret[origin_idx])
+            if not math.isfinite(y_low_real):
+                # Drop permanently un-scorable matured spans (e.g., contract-roll segment breaks).
+                continue
+            err_low = 1.0 if y_low_real < pred_low_ret else 0.0
+            if self.damping > 0.0:
+                next_pl = (
+                    (1.0 - self.damping) * self.alpha_path_low
+                    + self.damping * target_low
+                    + self.gamma * (target_low - err_low)
+                )
+            else:
+                next_pl = self.alpha_path_low + self.gamma * (target_low - err_low)
+            self.alpha_path_low = float(np.clip(next_pl, 0.01, max_alpha_low))
+            self.n_path_low_updates += 1
+            updated += 1
+
+        self._pending_path_low = remaining
+        return updated
 
     def update_matured(
         self,

@@ -1019,6 +1019,7 @@ def forecast_wave(
                 "holdout_brier": _clean_float(ho_w.get("brier")),
                 "holdout_frequency_brier": _clean_float(ho_f.get("brier")),
                 "holdout_interval_coverage_80": _clean_float((ho_w.get("interval") or {}).get("coverage")),
+                "holdout_path_low_coverage_90": _clean_float((ho_w.get("interval") or {}).get("path_low_coverage")),
                 "holdout_path_low_coverage_80": _clean_float((ho_w.get("interval") or {}).get("path_low_coverage")),
                 "holdout_barrier_precision": _clean_float(bar_ho.get("high_risk_precision")),
             }

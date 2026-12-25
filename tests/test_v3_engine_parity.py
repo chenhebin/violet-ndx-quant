@@ -192,12 +192,12 @@ def test_v3_01_backtest_vs_scheduled_live_parity_and_len_invariance(tmp_path: Pa
             pl_r = ho_df["path_low_q20_return"].to_numpy(dtype=float)
             pl_p = ho_df["path_low_q20_price"].to_numpy(dtype=float)
             assert np.all((p_arr - 0.5) * q50_arr >= -1e-15)
-            assert np.all(pl_r <= q10_arr + 1e-15)
-            assert np.all(pl_p <= q10_p + 1e-12)
+            assert np.all(pl_r < q10_arr)
+            assert np.all(pl_p < q10_p)
             assert not ho_df["direction_median_conflict"].any()
 
             ho_iv = bt["summary"]["horizons"][str(h)]["holdout"][selected_arm]["interval"]
-            assert ho_iv["path_low_nominal_coverage"] == 0.80
+            assert ho_iv["path_low_nominal_coverage"] == 0.90
             assert 0.0 <= ho_iv["path_low_coverage"] <= 1.0
 
         # Pick epoch-boundary, mid-epoch, and last Holdout rows
@@ -670,7 +670,7 @@ def test_v3_07_spot_ndx_activation_h1_h5_and_pure_nq_isolation(tmp_path: Path) -
         feats_with.loc[valid_both, "overnight_ret_1"].to_numpy(),
     )
 
-    # nq_macro_wave activates overnight_rth _OrthoRszExpert at h=1 and h=5 (using spot_* cols), NOT h=21
+    # nq_macro_wave activates overnight_rth _OrthoRszExpert strictly at h == 1 (using spot_* cols), NOT h=5,21
     pc_with = build_peer_panel_cache(market, horizons=(1, 5, 21), context_dir=ctx_with_ndx)
     for h in (1, 5, 21):
         fitted_macro = fit_wave_arm(
@@ -685,13 +685,12 @@ def test_v3_07_spot_ndx_activation_h1_h5_and_pure_nq_isolation(tmp_path: Path) -
             context_dir=ctx_with_ndx,
         )
         ortho_experts = [e for e in fitted_macro.classifier.experts if isinstance(e, _OrthoRszExpert)]
-        if h in (1, 5):
-            assert len(ortho_experts) == 1, f"Expected 1 overnight_rth _OrthoRszExpert at h={h}"
+        if h == 1:
+            assert len(ortho_experts) == 1, "Expected 1 overnight_rth _OrthoRszExpert at h=1"
             used_col_names = tuple(fitted_macro.columns[i] for i in ortho_experts[0].extra_cols)
-            expected_cols = _H1_SPOT_OVERNIGHT_RTH_COLS if h == 1 else _H5_SPOT_OVERNIGHT_RTH_COLS
-            assert used_col_names == expected_cols
+            assert used_col_names == _H1_SPOT_OVERNIGHT_RTH_COLS
         else:
-            assert len(ortho_experts) == 0, "overnight_rth must NOT activate at h=21"
+            assert len(ortho_experts) == 0, f"overnight_rth must NOT activate at h={h}"
 
     # nq_pure_wave stays 100% pure-NQ: never activates _OrthoRszExpert and is bit-for-bit identical w/ or w/o tv_ndx
     row_idx = len(market) - 1
@@ -755,10 +754,10 @@ def test_v3_08_path_low_drawdown_bound_and_scoring(tmp_path: Path) -> None:
             schedule_anchor=420,
         )
         assert not wf.empty
-        assert (wf["path_low_q20_return"] <= wf["q10_return"] + 1e-15).all()
-        assert (wf["path_low_q20_price"] <= wf["q10_price"] + 1e-12).all()
+        assert (wf["path_low_q20_return"] < wf["q10_return"]).all()
+        assert (wf["path_low_q20_price"] < wf["q10_price"]).all()
 
         summary, _ = _score_arm(wf, market, h)
         assert "interval" in summary
-        assert summary["interval"]["path_low_nominal_coverage"] == 0.80
+        assert summary["interval"]["path_low_nominal_coverage"] == 0.90
         assert 0.0 <= summary["interval"]["path_low_coverage"] <= 1.0

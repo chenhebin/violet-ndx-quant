@@ -1078,7 +1078,8 @@ def test_short_window_meta_fallback_monotonic_actions_and_breakdown_sign() -> No
     cal = fitted.calibrator
     assert clf is not None and cal is not None and clf.meta_model is not None
     meta_cal = clf.meta_model.calibrator
-    assert meta_cal.slope > 0.0
+    assert clf.meta_model.use_edge_fallback is True
+    assert clf.meta_model.q70_conf > clf.meta_model.q50_conf >= 0.53
     assert "intercept_" not in meta_cal.__dict__
     assert "slope_" not in meta_cal.__dict__
 
@@ -1546,10 +1547,10 @@ def test_phase2_m2_support_breach_and_m3_overnight_activation_contract(tmp_path)
         assert bm.target_mode == "support_breach"
 
         ortho_experts = [e for e in fitted.classifier.experts if isinstance(e, _OrthoRszExpert)]
-        if h in (1, 5):
-            assert len(ortho_experts) == 1  # M3 overnight_rth active at h in (1, 5) (Phase-3 absent)
+        if h == 1:
+            assert len(ortho_experts) == 1  # M3 overnight_rth active strictly at h=1 (Phase-3 absent)
         else:
-            assert len(ortho_experts) == 0  # M3 excluded at h=21 per strict positive-gain gate
+            assert len(ortho_experts) == 0  # M3 excluded at h=5,21 per strict positive-gain gate
 
         row_idx = len(market) - 1
         pred_single = predict_wave_arm(fitted, feats.iloc[row_idx], float(market["close"].iloc[row_idx]))
@@ -1700,7 +1701,7 @@ def test_phase2_phase3_optional_micro_dealer_offline_di_plug_and_play(tmp_path) 
         _peer_cache=pc,
         context_dir=ctx_p3,
     )
-    assert sum(isinstance(e, _OrthoRszExpert) for e in fit_h5_p3.classifier.experts) == 2
+    assert sum(isinstance(e, _OrthoRszExpert) for e in fit_h5_p3.classifier.experts) == 1
 
     pred_clean = predict_wave_arm(fit_h1_p3, feats_p3.iloc[cutoff_idx], float(market["close"].iloc[cutoff_idx]))
     pred_mut = predict_wave_arm(fit_h1_p3_mut, feats_p3_mut.iloc[cutoff_idx], float(market["close"].iloc[cutoff_idx]))

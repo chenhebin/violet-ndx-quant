@@ -48,8 +48,7 @@ def _selective_action_zh(
             if item.get("dev_qualified") is not None
             else (bt.get("dev_qualified") if bt else None)
         )
-        eff_is_month = (int(item.get("horizon", 0) or 0) == 21) if is_month is None else bool(is_month)
-        if (dev_qual is False and ho_ver is False) or (eff_is_month and ho_ver is False):
+        if (dev_qual is False) or (ho_ver is False):
             return "★☆☆ 侧重区间（方向仅供参考）"
     if not action:
         return "常规参考"
@@ -159,7 +158,7 @@ def _plain_action_badge(item: dict[str, Any], *, is_month: bool = False) -> tupl
         if item.get("dev_qualified") is not None
         else (bt.get("dev_qualified") if bt else None)
     )
-    if (dev_qual is False and ho_ver is False) or (is_month and ho_ver is False):
+    if (dev_qual is False) or (ho_ver is False):
         return "侧重区间 · 方向参考", "neutral"
     act = item.get("selective_action")
     p_up = float(item.get("p_up") if item.get("p_up") is not None else 0.5)
@@ -1304,7 +1303,7 @@ def render_html_chart(
         elif bv is None:
             bv_note = " · 未启用回测核验"
         elif prec_val is not None:
-            bv_note = f" · 历史报警命中 {prec_val:.0%}"
+            bv_note = f" · 发警报时真破率 {prec_val:.0%}"
         else:
             bv_note = ""
         rail_lbl = "支撑轨" if item.get("barrier_target_mode") == "support_breach" else "破位轨"

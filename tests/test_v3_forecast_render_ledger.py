@@ -22,6 +22,7 @@ from violet_nas_preview_gen.wave.ledger import LEDGER_FILENAME, load_ledger_entr
 from violet_nas_preview_gen.wave.render import (
     _breach_level_zh,
     _plain_action_badge,
+    _selective_action_zh,
     render_html_chart,
     render_markdown,
     render_terminal_summary,
@@ -308,10 +309,10 @@ def test_v3_03_causal_barrier_tiering_and_empirical_alert_precision() -> None:
 
     # h=1: prob 0.22 >= 0.20 -> 风险偏高, prefers holdout_barrier_precision 64%
     assert "22.0% · 风险偏高" in html_text
-    assert "支撑轨 27,100 · 历史报警命中 64%" in html_text
+    assert "支撑轨 27,100 · 发警报时真破率 64%" in html_text
     # h=5: prob 0.22 < 0.35 -> 中等留意, falls back to barrier_cal_precision 58%
     assert "22.0% · 中等留意" in html_text
-    assert "支撑轨 26,600 · 历史报警命中 58%" in html_text
+    assert "支撑轨 26,600 · 发警报时真破率 58%" in html_text
     # h=21: barrier_verified=False -> preserves 近期区分度偏弱
     assert "支撑轨 25,900 · 近期区分度偏弱" in html_text
     # Audit DOM attributes preserved & extended
@@ -361,6 +362,21 @@ def test_v3_04_v3_05_v3_08_conflict_qualification_capping_legend_and_path_low() 
         path_low_q20=None,
     )
     assert _plain_action_badge(month_unver, is_month=True) == ("侧重区间 · 方向参考", "neutral")
+
+    # Dev failure can NEVER be rescued by holdout_verified=True
+    dev_fail_ho_pass = _make_horizon(
+        1,
+        "2026-12-24",
+        p_up=0.68,
+        action="act_long",
+        rank_tier="top30",
+        dev_qualified=False,
+        backtest={"holdout_verified": True, "dev_qualified": False},
+    )
+    assert _plain_action_badge(dev_fail_ho_pass, is_month=False) == ("侧重区间 · 方向参考", "neutral")
+    assert _selective_action_zh("act_long", meta_rank_tier="top30", p_up=0.68, item=dev_fail_ho_pass) == (
+        "★☆☆ 侧重区间（方向仅供参考）"
+    )
 
     qualified_5d = _make_horizon(
         5,
@@ -640,8 +656,8 @@ def test_v3_backtest_compact_fields_and_dev_qualified_propagation(
     assert h5["backtest"]["holdout_path_low_coverage_80"] == pytest.approx(0.83)
 
     html_text = Path(payload["chart_path"]).read_text(encoding="utf-8")
-    assert "历史报警命中 63%" in html_text
-    assert "历史报警命中 72%" in html_text
+    assert "发警报时真破率 63%" in html_text
+    assert "发警报时真破率 72%" in html_text
     assert "侧重区间 · 方向参考" in html_text
 
 

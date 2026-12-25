@@ -1542,8 +1542,8 @@ class TestV3Wave1BIntervalsPathLowAndMetaFilter:
         raw_path_low_oos = iv_model.predict_path_low_return(scale_oos, q10_terminal_return=None, alpha=0.20)
         path_low_oos = iv_model.predict_path_low_return(scale_oos, q10_terminal_return=q10_oos, alpha=0.20)
 
-        # 100% monotonicity: intraday worst path-low bound <= terminal q10 bound and >= -0.95
-        assert np.all(path_low_oos <= q10_oos + 1e-15)
+        # 100% strict inequality: intraday worst path-low bound < terminal q10 bound (zero clamping) and >= -0.95
+        assert np.all(path_low_oos < q10_oos)
         assert np.all(path_low_oos >= -0.95)
 
         raw_low_cov = float(np.mean(y_low_oos >= raw_path_low_oos))
@@ -1632,3 +1632,58 @@ class TestV3Wave1BIntervalsPathLowAndMetaFilter:
         assert act_c[1] == "hedge_downside_risk" and rt_c[1] == "bottom50"
         assert rt_c[2] == "top50"  # tie at mc == 0.55 does NOT earn top30 (strict >)
         assert rt_c[3] == "top30" and act_c[3] == "act_long"
+
+    def test_one_sided_path_low_aci_delayed_feedback_and_90pct_convergence(self) -> None:
+        rng = np.random.default_rng(SEED + 308)
+        horizon = 5
+        n = 500
+        scale = 0.01
+
+        # 1. Strict delayed-feedback causality + NAT/poisoned unmatured low invariance
+        avail = np.arange(n, dtype=np.int64) * 10
+        y_low_base = -np.abs(rng.standard_t(df=5, size=n)) * scale
+        y_low_poison = y_low_base.copy()
+        t_check = 20
+        y_low_poison[t_check - horizon + 1 :] = -999.0
+
+        aci_a = AdaptiveConformalInterval(alpha=0.20, gamma=0.03, mode="symmetric")
+        aci_b = AdaptiveConformalInterval(alpha=0.20, gamma=0.03, mode="symmetric")
+        for t in range(t_check + 1):
+            ua = aci_a.update_matured_path_low(t, y_low_base, horizon, avail_ns=avail)
+            ub = aci_b.update_matured_path_low(t, y_low_poison, horizon, avail_ns=avail)
+            assert ua == ub
+            assert aci_a.alpha_path_low == aci_b.alpha_path_low
+            aci_a.record_path_low_prediction(t, -0.02)
+            aci_b.record_path_low_prediction(t, -0.02)
+        assert aci_a.pending_path_low_count == horizon
+        assert aci_a.path_low_alpha_target == pytest.approx(0.10, abs=1e-12)
+
+        # Drops permanently NaN matured span (e.g., contract-roll break) cleanly without stalling
+        y_low_nan = y_low_base.copy()
+        y_low_nan[0] = np.nan
+        aci_nan = AdaptiveConformalInterval(alpha=0.20, gamma=0.03, mode="symmetric")
+        aci_nan.record_path_low_prediction(0, -0.02)
+        assert aci_nan.update_matured_path_low(horizon, y_low_nan, horizon, avail_ns=avail) == 0
+        assert aci_nan.pending_path_low_count == 0
+
+        # 2. Delayed intermediate bar blocks update until full path matures
+        avail_delay = np.array([10, 20, 999, 40, 50, 60, 70, 80], dtype=np.int64)
+        aci_d = AdaptiveConformalInterval(alpha=0.20, gamma=0.03, mode="symmetric")
+        aci_d.record_path_low_prediction(0, -0.01)
+        assert aci_d.update_matured_path_low(5, np.full(8, -0.02), horizon=3, avail_ns=avail_delay) == 0
+        assert aci_d.pending_path_low_count == 1
+
+        # 3. Online one-sided ACI converges near 90% survival under volatility shift
+        cal_deficits = np.abs(rng.standard_t(df=5, size=400)) * 0.6
+        shifted_deficits = np.abs(rng.standard_t(df=5, size=n)) * 1.15
+        y_low_test = -shifted_deficits * scale
+        aci_conv = AdaptiveConformalInterval(alpha=0.20, gamma=0.025, mode="symmetric", alpha_min=0.04, alpha_max=0.38)
+        survived = np.zeros(n, dtype=bool)
+        for t in range(n):
+            aci_conv.update_matured_path_low(t, y_low_test, horizon)
+            delta = max(0.08, conformal_quantile(cal_deficits, aci_conv.alpha_path_low))
+            pred_low = -delta * scale
+            survived[t] = y_low_test[t] >= pred_low
+            aci_conv.record_path_low_prediction(t, pred_low)
+        settled_surv = float(np.mean(survived[80:]))
+        assert 0.85 <= settled_surv <= 0.95, f"Expected ~90% path-low survival, got {settled_surv:.3f}"

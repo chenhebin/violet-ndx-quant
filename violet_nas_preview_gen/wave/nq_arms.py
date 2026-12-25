@@ -751,6 +751,8 @@ class NqIntervalModel:
     eps_quantile_grid: np.ndarray | None = None
     q20_low_norm: float | None = None
     cal_scores_path_low: np.ndarray | None = None
+    min_wick_norm: float = 0.08
+    cal_scores_wick_deficit: np.ndarray | None = None
 
     def conditional_median_norm(self, p_up: np.ndarray | float) -> np.ndarray:
         """Compute direction-coherent normalized median mu(p) = -Q_eps(1 - p) with mu(0.5) == 0."""
@@ -814,11 +816,23 @@ class NqIntervalModel:
         self,
         scale: np.ndarray | float,
         q10_terminal_return: np.ndarray | float | None = None,
-        alpha: float = 0.20,
+        alpha: float = 0.10,
     ) -> np.ndarray:
-        """Predict one-sided conformal holding-period path-low drawdown bound <= q10_terminal_return."""
+        """Predict one-sided conformal holding-period path-low drawdown bound anchored below q10."""
         scale_arr = np.asarray(scale, dtype=np.float64)
         s = np.where(np.isfinite(scale_arr) & (scale_arr > 0.0), scale_arr, 0.0)
+
+        if (
+            q10_terminal_return is not None
+            and self.cal_scores_wick_deficit is not None
+            and len(self.cal_scores_wick_deficit) > 0
+        ):
+            deficit_q = float(conformal_quantile(self.cal_scores_wick_deficit, alpha))
+            delta_norm = max(float(self.min_wick_norm), deficit_q)
+            q10_arr = np.asarray(q10_terminal_return, dtype=np.float64)
+            s_b, q10_b = np.broadcast_arrays(s, q10_arr)
+            raw_low_ret = np.where(np.isfinite(q10_b), q10_b - delta_norm * s_b, -delta_norm * s_b)
+            return np.maximum(raw_low_ret, -0.95)
 
         if self.q20_low_norm is not None:
             pad_low = (
@@ -1107,8 +1121,8 @@ def _fit_arm_experts(
             z_eval_parts.append(z_rw)
             base_rates.append(w_base_exp)
 
-        # M3: Orthogonalized Overnight/RTH Behavioral Proxy expert (active on h in (1, 5) for nq_macro_wave)
-        if horizon in (1, 5) and len(overnight_idx) > 0:
+        # M3: Orthogonalized Overnight/RTH Behavioral Proxy expert (active strictly on h == 1 for nq_macro_wave)
+        if horizon == 1 and len(overnight_idx) > 0:
             exp_ov, z_ov = _fit_ortho_rsz_expert(
                 x_arm,
                 pure_idx,
@@ -1441,9 +1455,6 @@ def fit_nq_wave_components(
     if horizon == 1:
         ov_cols = _H1_SPOT_OVERNIGHT_RTH_COLS if "spot_overnight_ret_1" in col_idx else _H1_OVERNIGHT_RTH_COLS
         overnight_idx = tuple(col_idx[c] for c in ov_cols if c in col_idx)
-    elif horizon == 5:
-        ov_cols = _H5_SPOT_OVERNIGHT_RTH_COLS if "spot_overnight_ret_1" in col_idx else _H5_OVERNIGHT_RTH_COLS
-        overnight_idx = tuple(col_idx[c] for c in ov_cols if c in col_idx)
     else:
         overnight_idx = ()
     phase3_idx = tuple(col_idx[c] for c in OPTIONAL_MICRO_DEALER_FEATURES if c in col_idx)
@@ -1648,8 +1659,9 @@ def fit_nq_wave_components(
         )
     clf.barrier_model = barrier_model
 
-    # 7. Second-stage selective meta-filter model via chronologically purged two-stage split of cal_dir
-    #    (eliminates in-sample Stage-1 calibrator reuse when fitting Stage-2 meta-confidence).
+    # 7. Pure calibrated probability-edge selective conviction model (0.5 + |p_up - 0.5|).
+    #    Retires the noisy half-split Stage-2 meta calibrator so rankings monotonically track
+    #    calibrated directional edge with zero quantile collapse across all horizons.
     degree_align_col = col_idx.get("degree_alignment")
     vol_ratio_col = col_idx.get("vol_ratio_5_20")
     hedge_thr = barrier_model.elevated_threshold if barrier_model is not None else 0.30
@@ -1663,127 +1675,27 @@ def fit_nq_wave_components(
     )
     meta_model = NqMetaFilterModel(
         calibrator=meta_cal,
-        q50_conf=0.5,
-        q70_conf=0.5,
+        q50_conf=0.53,
+        q70_conf=0.55,
         degree_align_col=degree_align_col,
         vol_ratio_col=vol_ratio_col,
         barrier_hedge_threshold=hedge_thr,
+        use_edge_fallback=True,
     )
-    z_cal_std_dir = z_cal_std[cal_nonflat_mask]
     n_cd = len(cal_dir)
-    split_s2 = n_cd // 2
-    s2_local = np.arange(split_s2, n_cd)
-    s1_local = np.empty(0, dtype=np.int64)
-    if len(s2_local) >= 12 and split_s2 > 0:
-        cal_s2_idx = cal_dir[s2_local]
-        s1_cand_idx = cal_dir[:split_s2]
-        s1_mask = s1_cand_idx + horizon < int(cal_s2_idx[0])
-        if avail_prefix is not None:
-            s2_min_ts = int(np.min(np.minimum(avail_prefix[cal_s2_idx], avail_prefix[cal_s2_idx + horizon])))
-            s1_mask &= (avail_prefix[s1_cand_idx] < s2_min_ts) & (
-                avail_prefix[s1_cand_idx + horizon] < s2_min_ts
-            )
-        s1_local = np.flatnonzero(s1_mask)
-
-    if len(s1_local) >= 12 and len(s2_local) >= 12:
-        s1_prior = regularized_horizon_prior(
-            clf_prior_up,
-            float((np.sum(y_ca[s1_local] > 0.5) + 1.0) / (len(s1_local) + 2.0)),
-            horizon,
-        )
-        proxy_cal = MonotonicShrinkageCalibrator(
-            l2_slope=3.5,
-            l2_intercept=30.0,
-            max_slope=0.45,
-            standardize_logits=True,
-            intercept_max_delta=0.35,
-        ).fit(
-            cal_raw_probs[s1_local],
-            y_ca[s1_local],
-            prior_prob=s1_prior,
-            effective_n=float(len(s1_local)) / float(horizon),
-        )
-        p_s2_base = proxy_cal.predict_proba(cal_raw_probs[s2_local])
-        if horizon == 21:
-            s1_all = np.r_[tr_exp_dir, cal_dir[s1_local]]
-            ps_s1 = x_arm[s1_all, stress_col]
-            ps_s1_fin = np.isfinite(ps_s1)
-            c_idx = s1_all[ps_s1_fin & (ps_s1 < 0.50)]
-            st_idx = s1_all[ps_s1_fin & (ps_s1 >= 0.50)]
-            c_pr = float((np.sum(y[c_idx] > 0.0) + 4.0 * s1_prior) / (len(c_idx) + 4.0)) if len(c_idx) else s1_prior
-            st_pr = (
-                float((np.sum(y[st_idx] > 0.0) + 4.0 * s1_prior) / (len(st_idx) + 4.0))
-                if len(st_idx)
-                else s1_prior
-            )
-            st_pr = min(st_pr, s1_prior)
-            proxy_clf = NqWaveEnsembleClassifier(
-                experts=[],
-                panel_expert=None,
-                prior_up=clf_prior_up,
-                regime_prior=(
-                    float(np.clip(c_pr, 1e-5, 1.0 - 1e-5)),
-                    float(np.clip(st_pr, 1e-5, 1.0 - 1e-5)),
-                    stress_col,
-                ),
-                regime_base_prior=s1_prior,
-            )
-            p_s2_final = proxy_clf.apply_regime_prior(p_s2_base, x_arm[cal_dir[s2_local]])
-        else:
-            p_s2_final = p_s2_base
-        m_s2 = ((p_s2_final >= 0.5) == (y_ca[s2_local] > 0.5)).astype(float)
-        meta_prior = float((np.sum(m_s2) + 2.0 * 0.5) / (len(m_s2) + 2.0))
-        s_meta_s2 = meta_model.score_meta(p_s2_final, z_cal_std_dir[s2_local], x_arm[cal_dir[s2_local]])
-        meta_cal.fit(
-            s_meta_s2,
-            m_s2,
-            prior_prob=meta_prior,
-            effective_n=float(len(s2_local)) / float(horizon),
-        )
-        meta_conf_s2 = meta_cal.predict_proba(s_meta_s2)
-        q50_raw = float(np.quantile(meta_conf_s2, 0.50))
-        q70_raw = float(np.quantile(meta_conf_s2, 0.70))
-        if meta_cal.slope <= 1e-6 or (q70_raw - q50_raw) < 1e-3:
-            p_cal_all = calibrator.predict_proba(cal_raw_probs)
-            if horizon == 21 and n_cd:
-                p_cal_all = clf.apply_regime_prior(p_cal_all, x_arm[cal_dir])
-            edge_conf_all = 0.5 + np.abs(p_cal_all - 0.5)
-            q50_c = max(float(np.quantile(edge_conf_all, 0.50)), 0.53)
-            q70_c = max(float(np.quantile(edge_conf_all, 0.70)), q50_c + 0.01, 0.55)
-            meta_model.use_edge_fallback = True
-            meta_model.q50_conf = q50_c
-            meta_model.q70_conf = q70_c
-        else:
-            meta_model.use_edge_fallback = False
-            meta_model.q50_conf = q50_raw
-            meta_model.q70_conf = max(q70_raw, q50_raw + 0.005)
+    p_cal_all = calibrator.predict_proba(cal_raw_probs) if n_cd else np.empty(0, dtype=float)
+    if horizon == 21 and n_cd:
+        p_cal_all = clf.apply_regime_prior(p_cal_all, x_arm[cal_dir])
+    if p_cal_all.size >= 2:
+        edge_conf_all = 0.5 + np.abs(p_cal_all - 0.5)
+        q50_c = max(float(np.quantile(edge_conf_all, 0.50)), 0.53)
+        q70_c = max(float(np.quantile(edge_conf_all, 0.70)), q50_c + 0.01, 0.55)
     else:
-        # Short calibration window fallback: fixed positive monotone shrinkage around neutral 0.55 prior
-        # without ever fitting Stage-2 weights on Stage-1 in-sample hits.
-        meta_cal.prior_prob = 0.55
-        meta_cal.intercept = float(logit(0.55))
-        meta_cal.slope = 0.25
-        p_cal_fb = calibrator.predict_proba(cal_raw_probs) if n_cd else np.empty(0, dtype=float)
-        if horizon == 21 and n_cd:
-            p_cal_fb = clf.apply_regime_prior(p_cal_fb, x_arm[cal_dir])
-        s_meta_fb = (
-            meta_model.score_meta(p_cal_fb, z_cal_std_dir, x_arm[cal_dir])
-            if n_cd
-            else np.empty(0, dtype=float)
-        )
-        fin_fb = s_meta_fb[np.isfinite(s_meta_fb)]
-        if fin_fb.size >= 2 and float(np.ptp(fin_fb)) > 1e-8:
-            meta_cal.logit_center = float(np.median(fin_fb))
-            meta_cal.logit_scale = float(max(np.std(fin_fb), 0.10))
-            meta_conf_fb = meta_cal.predict_proba(fin_fb)
-            q50_fb = float(np.quantile(meta_conf_fb, 0.50))
-            meta_model.q50_conf = q50_fb
-            meta_model.q70_conf = float(max(np.quantile(meta_conf_fb, 0.70), q50_fb + 0.005))
-        else:
-            meta_cal.logit_center = float(np.median(fin_fb)) if fin_fb.size else 0.0
-            meta_cal.logit_scale = 0.25
-            meta_model.q50_conf = 0.55
-            meta_model.q70_conf = 0.60
+        q50_c = 0.53
+        q70_c = 0.55
+    meta_model.use_edge_fallback = True
+    meta_model.q50_conf = q50_c
+    meta_model.q70_conf = q70_c
     clf.meta_model = meta_model
 
     # 8. Volatility-scaled Split-CQR interval base model (direction-coherent conditional median + path-low bound)
@@ -1822,8 +1734,14 @@ def fit_nq_wave_components(
 
         q20_low_norm: float | None = None
         scores_low: np.ndarray | None = None
+        y_low_arr: np.ndarray | None = None
+        tr_low_mask: np.ndarray | None = None
+        cal_low_mask: np.ndarray | None = None
+        tr_low: np.ndarray | None = None
+        cal_low: np.ndarray | None = None
+        w_low: np.ndarray | None = None
         if market_close is not None and market_low is not None:
-            y_low = compute_holding_period_low_returns(
+            y_low_arr = compute_holding_period_low_returns(
                 market_close,
                 market_low,
                 horizon,
@@ -1831,15 +1749,15 @@ def fit_nq_wave_components(
                 avail_ns=avail_prefix,
                 fit_idx=fit_idx,
             )
-            tr_low_mask = np.isfinite(y_low[tr_iv])
-            cal_low_mask = np.isfinite(y_low[cal_iv])
+            tr_low_mask = np.isfinite(y_low_arr[tr_iv])
+            cal_low_mask = np.isfinite(y_low_arr[cal_iv])
             tr_low = tr_iv[tr_low_mask]
             cal_low = cal_iv[cal_low_mask]
             if len(tr_low) >= 5 and len(cal_low) >= 3:
                 w_low = w_iv[tr_low_mask]
-                z_tr_low = y_low[tr_low] / scale_full[tr_low]
+                z_tr_low = y_low_arr[tr_low] / scale_full[tr_low]
                 q20_low_norm = float(weighted_quantiles(z_tr_low, w_low, probs=(0.20,))[0])
-                scores_low = q20_low_norm - (y_low[cal_low] / scale_full[cal_low])
+                scores_low = q20_low_norm - (y_low_arr[cal_low] / scale_full[cal_low])
 
         iv_model = NqIntervalModel(
             horizon=horizon,
@@ -1868,5 +1786,23 @@ def fit_nq_wave_components(
         mu_cal = iv_model.conditional_median_norm(p_cal_iv)
         z_ca_iv = y[cal_iv] / scale_full[cal_iv]
         iv_model.cal_scores_sym = np.maximum((mu_cal + q10_eps) - z_ca_iv, z_ca_iv - (mu_cal + q90_eps))
+
+        if (
+            y_low_arr is not None
+            and cal_low_mask is not None
+            and tr_low is not None
+            and cal_low is not None
+            and w_low is not None
+            and len(tr_low) >= 5
+            and len(cal_low) >= 3
+        ):
+            wick_tr_norm = np.maximum((y[tr_low] - y_low_arr[tr_low]) / scale_full[tr_low], 0.0)
+            min_wick_norm = float(
+                max(0.08, 0.20 * float(weighted_quantiles(wick_tr_norm, w_low, probs=(0.50,))[0]))
+            )
+            p_cal_low = p_cal_iv[cal_low_mask]
+            q10_cal_low, _, _ = iv_model.predict_interval_returns(scale_full[cal_low], p_up=p_cal_low)
+            iv_model.min_wick_norm = min_wick_norm
+            iv_model.cal_scores_wick_deficit = (q10_cal_low - y_low_arr[cal_low]) / scale_full[cal_low]
 
     return clf, calibrator, cal_prior_up, iv_model
