@@ -24,6 +24,8 @@ from violet_nas_preview_gen.providers import (
     resolve_session_calendar,
 )
 
+from . import backtest as _bt_mod
+from . import features as _feat_mod
 from .backtest import (
     ARM_LABELS_ZH,
     CALIBRATION_SESSIONS,
@@ -41,6 +43,7 @@ from .backtest import (
     wave_code_digest,
 )
 from .features import build_enriched_wave_features, build_wave_features, resolve_wave_context_dir
+from .ledger import reconcile_forward_ledger, record_live_forecast
 from .nq_arms import NQ_WAVE_ARMS, build_peer_panel_cache
 from .parser import DegreeAnalysis, WaveCount, analyze_snapshot
 from .render import render_html_chart, render_markdown
@@ -97,7 +100,7 @@ VOL_STATUS_ZH: dict[str, str] = {
 
 
 def _clean_float(value: Any) -> float | None:
-    if value is None:
+    if value is None or isinstance(value, (bool, np.bool_)):
         return None
     try:
         numeric = float(value)
@@ -393,7 +396,6 @@ def _build_strategy_playbooks(
     """Build concise, mathematically consistent IF-THEN wave strategy playbooks and turning-point checklist."""
     playbooks: dict[str, Any] = {}
     checklist: list[dict[str, Any]] = []
-    seen_chk: set[tuple[str, str]] = set()
 
     scope_names = {"1": "超短(1天)", "5": "短期(1周)", "21": "长期(1个月)"}
     horizon_titles = {"1": "未来 1 天（超短）", "5": "未来 1 周（短期）", "21": "未来 1 个月（大方向）"}
@@ -414,15 +416,37 @@ def _build_strategy_playbooks(
         ext = pri.get("extension_alert") or {}
         close = float(anchor_close)
 
-        # Pick nearest turning-point window inside this horizon (else target_date)
+        # Strictly decouple settlement target_date from optional Fib/Lucas rhythm windows
+        target_dt = str(item["target_date"])
+        settle_tag = {"1": "次日收盘结算", "5": "1周收盘结算", "21": "1个月收盘结算"}[h_str]
         max_days = int(h_str) + (2 if h_str != "21" else 3)
-        wins = [w for w in pri.get("upcoming_time_windows", []) if w["offset_trading_days"] <= max_days]
-        chk_date = wins[0]["date"] if wins else item["target_date"]
-        chk_span = (
-            f"{wins[0]['date']}～{wins[1]['date']}"
-            if len(wins) >= 2 and wins[1]["date"] != wins[0]["date"]
-            else chk_date
-        )
+        raw_wins = [w for w in pri.get("upcoming_time_windows", []) if w["offset_trading_days"] <= max_days]
+        dedup_by_date: dict[str, dict[str, Any]] = {}
+        for w in sorted(raw_wins, key=lambda x: (str(x["date"]), int(x.get("offset_trading_days", 0)))):
+            wd = str(w["date"])
+            if wd not in dedup_by_date:
+                dedup_by_date[wd] = w
+        sorted_unique_wins = [dedup_by_date[d] for d in sorted(dedup_by_date)]
+        wave_wins = [
+            {"date": str(w["date"]), "tag": str(w.get("plain_tag") or w["tag"])}
+            for w in sorted_unique_wins[:2]
+        ]
+        if len(wave_wins) == 0:
+            wave_window_note: str | None = None
+        elif len(wave_wins) == 1:
+            wave_window_note = f"{wave_wins[0]['date']}（{wave_wins[0]['tag']}）"
+        else:
+            d1, d2 = wave_wins[0]["date"], wave_wins[1]["date"]
+            same_yr = d1[:4] == d2[:4]
+            span_str = f"{d1}～{d2[5:]}" if same_yr else f"{d1}～{d2}"
+            t1, t2 = wave_wins[0]["tag"], wave_wins[1]["tag"]
+            if t1.endswith("日变盘") and t2.endswith("日变盘"):
+                tag_str = f"{t1[:-3]}/{t2}"
+            elif t1.endswith("周变盘") and t2.endswith("周变盘"):
+                tag_str = f"{t1[:-3]}/{t2}"
+            else:
+                tag_str = f"{t1} / {t2}"
+            wave_window_note = f"{span_str}（{tag_str}）"
 
         # Safe directional levels strictly ordered relative to close
         up_step = max(q50, close * 1.004)
@@ -551,8 +575,10 @@ def _build_strategy_playbooks(
             "horizon": int(h_str),
             "title": horizon_titles[h_str],
             "scope": scope_names[h_str],
-            "target_date": item["target_date"],
-            "checkpoint_window": chk_span,
+            "target_date": target_dt,
+            "checkpoint_window": target_dt,
+            "wave_time_windows": wave_wins,
+            "wave_window_note": wave_window_note,
             "current_phase_short": f"{pri['phase_zh']}{ch_note}",
             "plan_a_title": plan_a_title,
             "plan_a_bias": plan_a_bias,
@@ -568,41 +594,13 @@ def _build_strategy_playbooks(
             "range_high": _clean_float(q90),
         }
 
-        # One concise merged turning-point row per horizon (chronologically sorted, no repeated text!)
-        date_tag_pairs: list[tuple[str, str]] = []
-        seen_dates: set[str] = set()
-        for w in wins[:2]:
-            wd = str(w["date"])
-            if wd not in seen_dates:
-                seen_dates.add(wd)
-                date_tag_pairs.append((wd, str(w.get("plain_tag") or w["tag"])))
-        target_lbl = "次日验收" if h_str == "1" else ("1周验收" if h_str == "5" else "1个月验收")
-        if not date_tag_pairs:
-            date_tag_pairs.append((str(item["target_date"]), target_lbl))
-        elif len(date_tag_pairs) == 1 and h_str in ("5", "21") and str(item["target_date"]) not in seen_dates:
-            date_tag_pairs.append((str(item["target_date"]), target_lbl))
-        date_tag_pairs.sort(key=lambda pair: pair[0])
-        dates_list = [d for d, _ in date_tag_pairs]
-        tags_list = [t for _, t in date_tag_pairs]
-
-        if len(dates_list) == 1:
-            date_disp = dates_list[0]
-        else:
-            same_yr = dates_list[0][:4] == dates_list[1][:4]
-            d2 = dates_list[1][5:] if same_yr else dates_list[1]
-            date_disp = f"{dates_list[0]}～{d2}"
-        if len(tags_list) == 2 and tags_list[0].endswith("日变盘") and tags_list[1].endswith("日变盘"):
-            tag_disp = f"{tags_list[0][:-3]}/{tags_list[1]}"
-        elif len(tags_list) == 2 and tags_list[0].endswith("周变盘") and tags_list[1].endswith("周变盘"):
-            tag_disp = f"{tags_list[0][:-3]}/{tags_list[1]}"
-        else:
-            tag_disp = " / ".join(tags_list)
-
         checklist.append(
             {
-                "date": date_disp,
-                "sort_date": dates_list[0],
-                "tag": tag_disp,
+                "date": target_dt,
+                "sort_date": target_dt,
+                "tag": settle_tag,
+                "wave_time_windows": wave_wins,
+                "wave_window_note": wave_window_note,
                 "horizon": int(h_str),
                 "scope": scope_names[h_str],
                 "normal_if": normal_cond,
@@ -781,7 +779,8 @@ def forecast_wave(
         context_mode = "offline_pure_nq"
         context_warning = "离线纯量价降级模式：已显式关闭外部期权/宏观风向标，自动切换至纳指纯量价+波浪模型（nq_pure_wave）。"
     else:
-        resolved_ctx = resolve_wave_context_dir(project, context_dir)
+        lock_fn = getattr(_feat_mod, "lock_wave_context_snapshot", resolve_wave_context_dir)
+        resolved_ctx = lock_fn(project, context_dir)
         if as_of == "latest" and market_override is None:
             from ..nq_context import check_context_freshness
 
@@ -802,8 +801,24 @@ def forecast_wave(
         raise ValueError("Latest bar lacks >= 252 continuous verified contract sessions")
     peer_cache = build_peer_panel_cache(market, horizons=WAVE_HORIZONS, context_dir=resolved_ctx)
 
-    # 2. Future CME target trading dates (+1..+25 sessions)
+    # 2. Future CME target trading dates (+1..+25 sessions) and calendar/lag diagnostics
     future_dates, calendar_source = _future_trading_dates(project, effective_date, count=25)
+    calendar_fallback_warning = (
+        "交易日历回退提示：未命中 CME 节假日日历元数据，未来到期日按工作日估算，节假日前后请留意实际结算顺延。"
+        if calendar_source == "business_day_fallback"
+        else None
+    )
+    latest_completed = ((sync_info or {}).get("session_status") or {}).get("latest_completed_session")
+    upstream_lag_warning = (
+        f"刚收盘场次（{latest_completed}）上游行情尚在结算宽限期内未入库，本次预判仍基于上一完结场次（{effective_date}）收盘价。"
+        if (
+            as_of == "latest"
+            and market_override is None
+            and latest_completed
+            and str(latest_completed) > effective_date
+        )
+        else None
+    )
 
     # 3. Cached or fresh 27-year historical accuracy verification
     backtest_result: dict[str, Any] | None = None
@@ -848,44 +863,75 @@ def forecast_wave(
         if offline_context and chosen_arm == "nq_macro_wave":
             chosen_arm = "nq_pure_wave"
 
-        fitted_wave = fit_wave_arm(
-            market,
-            features,
-            h,
-            chosen_arm,
-            training_sessions=training_sessions,
-            calibration_sessions=calibration_sessions,
-            fit_intervals=True,
-            _peer_cache=peer_cache,
-            context_dir=resolved_ctx,
-        )
-        fitted_freq = fit_wave_arm(
-            market,
-            features,
-            h,
-            "frequency",
-            training_sessions=training_sessions,
-            calibration_sessions=calibration_sessions,
-            fit_intervals=False,
-        )
-        live_aci = (
-            warm_nq_aci_for_live_origin(
+        sched_fn = getattr(_bt_mod, "predict_scheduled_wave_horizon", None)
+        if sched_fn is not None:
+            pred_wave = sched_fn(
                 market,
                 features,
                 h,
                 chosen_arm,
                 training_sessions=training_sessions,
                 calibration_sessions=calibration_sessions,
+                fit_intervals=True,
                 peer_cache=peer_cache,
                 context_dir=resolved_ctx,
+                aci_checkpoints=(
+                    backtest_result.get("aci_checkpoints") if backtest_result is not None else None
+                ),
             )
-            if chosen_arm in NQ_WAVE_ARMS
-            else None
-        )
-        pred_wave = predict_wave_arm(fitted_wave, last_feat, anchor_close, aci=live_aci)
-        pred_freq = predict_wave_arm(fitted_freq, last_feat, anchor_close)
+            pred_freq = sched_fn(
+                market,
+                features,
+                h,
+                "frequency",
+                training_sessions=training_sessions,
+                calibration_sessions=calibration_sessions,
+                fit_intervals=False,
+            )
+        else:
+            fitted_wave = fit_wave_arm(
+                market,
+                features,
+                h,
+                chosen_arm,
+                training_sessions=training_sessions,
+                calibration_sessions=calibration_sessions,
+                fit_intervals=True,
+                _peer_cache=peer_cache,
+                context_dir=resolved_ctx,
+            )
+            fitted_freq = fit_wave_arm(
+                market,
+                features,
+                h,
+                "frequency",
+                training_sessions=training_sessions,
+                calibration_sessions=calibration_sessions,
+                fit_intervals=False,
+            )
+            live_aci = (
+                warm_nq_aci_for_live_origin(
+                    market,
+                    features,
+                    h,
+                    chosen_arm,
+                    training_sessions=training_sessions,
+                    calibration_sessions=calibration_sessions,
+                    peer_cache=peer_cache,
+                    context_dir=resolved_ctx,
+                )
+                if chosen_arm in NQ_WAVE_ARMS
+                else None
+            )
+            pred_wave = predict_wave_arm(fitted_wave, last_feat, anchor_close, aci=live_aci)
+            pred_freq = predict_wave_arm(fitted_freq, last_feat, anchor_close)
 
-        sig_zh, sig_tier = _signal_label(pred_wave["p_up"])
+        direction_median_conflict = bool(pred_wave.get("direction_median_conflict", False))
+        sig_zh, sig_tier = (
+            ("方向与中轴分歧，先观望", "neutral")
+            if direction_median_conflict
+            else _signal_label(pred_wave["p_up"])
+        )
         primary_deg, secondary_deg = degree_for_horizon[h]
         active_count = analyses[primary_deg].primary
         if active_count.phase == "unresolved":
@@ -910,6 +956,12 @@ def forecast_wave(
         bt_compact = None
         barrier_verified: bool | None = None
         selective_verified: bool | None = None
+        dev_qualified = (
+            bool(bt_h["dev_qualified"])
+            if (bt_h is not None and bt_h.get("dev_qualified") is not None)
+            else None
+        )
+        bar_ho: dict[str, Any] = {}
         if bt_h is not None:
             ho_w = bt_h["holdout"][chosen_arm]
             ho_u = bt_h["holdout"]["always_up"]
@@ -949,12 +1001,13 @@ def forecast_wave(
         honesty_note = (
             "实话实说：在过去 2 年真题闭卷测试里，这个周期的波浪判断确实比「闭眼一直猜涨」更准、更稳，可以重点参考。"
             if holdout_verified
-            else "实话实说：如果天天都按它猜涨跌，近 2 年整体成绩还没稳定跑赢「闭眼一直猜涨」；所以别把涨跌概率当必中秘籍，重点看它的「八成波动范围」「剧本切换边界」，以及把握较大的少数日子。"
+            else "实话实说：如果天天都按它猜涨跌，近 2 年整体成绩还没稳定跑赢「闭眼一直猜涨」；所以别把涨跌概率当必中秘籍，重点看它的「到期收盘范围」「剧本切换边界」，以及把握较大的少数日子。"
         )
         if bt_h is not None:
             bt_compact = {
                 "selected_arm": chosen_arm,
                 "selected_arm_zh": ARM_LABELS_ZH[chosen_arm],
+                "dev_qualified": dev_qualified,
                 "holdout_verified": holdout_verified,
                 "dev_accuracy": _clean_float(dev_w.get("accuracy")),
                 "dev_down_recall": _clean_float(dev_w.get("down_recall")),
@@ -965,6 +1018,8 @@ def forecast_wave(
                 "holdout_brier": _clean_float(ho_w.get("brier")),
                 "holdout_frequency_brier": _clean_float(ho_f.get("brier")),
                 "holdout_interval_coverage_80": _clean_float((ho_w.get("interval") or {}).get("coverage")),
+                "holdout_path_low_coverage_80": _clean_float((ho_w.get("interval") or {}).get("path_low_coverage")),
+                "holdout_barrier_precision": _clean_float(bar_ho.get("high_risk_precision")),
             }
 
         target_date = future_dates[h - 1]
@@ -976,6 +1031,8 @@ def forecast_wave(
             "anchor_degree_zh": DEGREE_ZH.get(active_count.degree, active_count.degree),
             "model_arm": chosen_arm,
             "model_arm_zh": ARM_LABELS_ZH[chosen_arm],
+            "dev_qualified": dev_qualified,
+            "direction_median_conflict": direction_median_conflict,
             "signal_zh": sig_zh,
             "signal_tier": sig_tier,
             "p_up": _clean_float(pred_wave["p_up"]),
@@ -991,6 +1048,9 @@ def forecast_wave(
             "barrier_stop_return": _clean_float(pred_wave.get("barrier_stop_return")),
             "barrier_stop_price": _clean_float(pred_wave.get("barrier_stop_price")),
             "barrier_target_mode": pred_wave.get("barrier_target_mode"),
+            "barrier_moderate_threshold": _clean_float(pred_wave.get("barrier_moderate_threshold")),
+            "barrier_elevated_threshold": _clean_float(pred_wave.get("barrier_elevated_threshold")),
+            "barrier_cal_precision": _clean_float(pred_wave.get("barrier_cal_precision")),
             "barrier_verified": barrier_verified,
             "selective_verified": selective_verified,
             "q10_price": _clean_float(pred_wave["q10_price"]),
@@ -999,6 +1059,8 @@ def forecast_wave(
             "q10_return": _clean_float(pred_wave["q10_return"]),
             "q50_return": _clean_float(pred_wave["q50_return"]),
             "q90_return": _clean_float(pred_wave["q90_return"]),
+            "path_low_q20_return": _clean_float(pred_wave.get("path_low_q20_return")),
+            "path_low_q20_price": _clean_float(pred_wave.get("path_low_q20_price")),
             "invalidation_raw_price": _clean_float(active_count.invalidation_raw_price),
             "invalidation_reason": active_count.invalidation_reason,
             "target_zone_raw": (
@@ -1068,6 +1130,8 @@ def forecast_wave(
         "latest_volume": _clean_float(latest_vol),
         "volume_warning": volume_warning,
         "calendar_source": calendar_source,
+        "calendar_fallback_warning": calendar_fallback_warning,
+        "upstream_lag_warning": upstream_lag_warning,
         "wave_code_sha256": wave_code_digest(),
         "context_fingerprint": _context_fingerprint(resolved_ctx),
         "context_mode": context_mode,
@@ -1087,6 +1151,14 @@ def forecast_wave(
     playbooks, checklist = _build_strategy_playbooks(anchor_close, horizons_out, degrees_out)
     payload["strategy_playbooks"] = playbooks
     payload["turning_point_checklist"] = checklist
+
+    if as_of == "latest" and market_override is None:
+        ledger_status = record_live_forecast(project, payload)
+    else:
+        ledger_status = {"recorded": False, "reason": "historical_or_override_run"}
+    ledger_summary = reconcile_forward_ledger(project, full_market)
+    payload["ledger_record_status"] = ledger_status
+    payload["forward_ledger_summary"] = ledger_summary
 
     chart_path = out_dir / "chart.html"
     payload["output_dir"] = str(out_dir)

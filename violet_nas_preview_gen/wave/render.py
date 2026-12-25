@@ -109,6 +109,59 @@ def _barrier_alert_suffix(item: dict[str, Any], stop_p: float | None, *, slash: 
     return stop_txt
 
 
+def _breach_level_zh(prob: float | None, item: dict[str, Any] | None = None) -> tuple[str, str]:
+    """Classify barrier breach probability using per-horizon causal thresholds."""
+    if prob is None or isinstance(prob, bool) or not math.isfinite(float(prob)):
+        return "—", "neutral"
+    p_val = float(prob)
+    elev_raw = item.get("barrier_elevated_threshold") if isinstance(item, dict) else None
+    elev_thr = (
+        float(elev_raw)
+        if (elev_raw is not None and not isinstance(elev_raw, bool) and math.isfinite(float(elev_raw)))
+        else 0.30
+    )
+    mod_raw = item.get("barrier_moderate_threshold") if isinstance(item, dict) else None
+    mod_thr = (
+        float(mod_raw)
+        if (mod_raw is not None and not isinstance(mod_raw, bool) and math.isfinite(float(mod_raw)))
+        else min(0.15, elev_thr - 0.03)
+    )
+    if p_val < mod_thr:
+        return "风险较低", "bull"
+    if p_val < elev_thr:
+        return "中等留意", "warn"
+    return "风险偏高", "bear"
+
+
+def _plain_action_badge(item: dict[str, Any], *, is_month: bool = False) -> tuple[str, str]:
+    """Return crisp, non-slangy (label, tone) badge for Inspira UI cards."""
+    if item.get("direction_median_conflict"):
+        return "模型分歧 · 观望为主", "neutral"
+    bt = item.get("backtest") if isinstance(item.get("backtest"), dict) else None
+    ho_ver = bt.get("holdout_verified") if bt else None
+    dev_qual = (
+        item.get("dev_qualified")
+        if item.get("dev_qualified") is not None
+        else (bt.get("dev_qualified") if bt else None)
+    )
+    if (dev_qual is False and ho_ver is False) or (is_month and ho_ver is False):
+        return "侧重区间 · 方向参考", "neutral"
+    act = item.get("selective_action")
+    p_up = float(item.get("p_up") if item.get("p_up") is not None else 0.5)
+    edge = abs(p_up - 0.5)
+    rank = item.get("meta_rank_tier")
+    is_strong = (rank == "top30" and edge >= 0.05) or edge >= 0.08
+    if act == "hedge_downside_risk":
+        return "防范风险 · 宜观望", "warn"
+    if act == "abstain" or edge < 0.03:
+        return "方向均衡 · 观望为主", "neutral"
+    if act == "act_long" or (act is None and p_up >= 0.53):
+        return ("明确偏多 · 顺势参考" if is_strong else "轻度偏多 · 谨慎试探"), "bull"
+    if act == "act_short" or (act is None and p_up <= 0.47):
+        return ("明确偏空 · 防守为主" if is_strong else "轻度偏空 · 轻仓防守"), "bear"
+    return "方向均衡 · 观望为主", "neutral"
+
+
 def _channel_position_plain(pos: float | None, direction: int) -> str:
     if pos is None or not math.isfinite(pos):
         return "轨道中间附近"
@@ -156,8 +209,18 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
             f"⚠️  [离线降级告警] {payload['context_warning']}",
             "-" * 78,
         ]
+    if payload.get("upstream_lag_warning"):
+        lines += [
+            f"⚠️  [行情结算延迟] {payload['upstream_lag_warning']}",
+            "-" * 78,
+        ]
+    if payload.get("calendar_fallback_warning"):
+        lines += [
+            f"⚠️  [交易日历回退] {payload['calendar_fallback_warning']}",
+            "-" * 78,
+        ]
     lines += [
-        "用法：到了变盘窗对照特征 — 符合就按剧本A；没达标立刻切剧本B；夹中间继续观望。",
+        "用法：到了到期结算日对照价位 — 符合就按剧本A；没达标立刻切剧本B；夹中间继续观望。",
         "",
     ]
     for row in checklist:
@@ -166,6 +229,12 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
         pb = playbooks.get(h_str, {})
         short_lbl = {"1": "未来1天", "5": "未来1周", "21": "未来1月"}[h_str]
         rng = f"{_fmt_price(item['q10_price'])}～{_fmt_price(item['q90_price'])}"
+        plow = item.get("path_low_q20_price")
+        plow_part = (
+            f"｜盘中防插针下沿 {_fmt_price(float(plow))}"
+            if (plow is not None and not isinstance(plow, bool) and math.isfinite(float(plow)))
+            else ""
+        )
         act_zh = _selective_action_zh(
             item.get("selective_action"),
             meta_rank_tier=item.get("meta_rank_tier"),
@@ -181,9 +250,11 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
             adv_parts.append(f"路径破位警报率：{_fmt_pct(breach_p)}{_barrier_alert_suffix(item, stop_p, slash=True)}")
         div_note = pb.get("divergence_note") or item.get("divergence_note")
         lines += [
-            f"【{short_lbl}｜变盘窗 {row['date']}（{row['tag']}）｜八成区间 {rng}】",
+            f"【{short_lbl}｜到期结算 {row['date']}（{row['tag']}）｜到期收盘区间 {rng}{plow_part}】",
             f"  📌 {' ｜ '.join(adv_parts)}",
         ]
+        if row.get("wave_window_note"):
+            lines.append(f"  🕒 波浪变盘窗：{row['wave_window_note']}（仅观察节奏拐点）")
         if div_note:
             lines.append(f"  ⚡ 量价与数浪分歧：{div_note}")
         lines += [
@@ -221,9 +292,19 @@ def render_markdown(payload: dict[str, Any]) -> str:
             f"> ⚠️ **离线降级告警**：{payload['context_warning']}",
             "",
         ]
+    if payload.get("upstream_lag_warning"):
+        lines += [
+            f"> ⚠️ **行情结算延迟**：{payload['upstream_lag_warning']}",
+            "",
+        ]
+    if payload.get("calendar_fallback_warning"):
+        lines += [
+            f"> ⚠️ **交易日历提示**：{payload['calendar_fallback_warning']}",
+            "",
+        ]
     lines += [
         f"- **基准收盘**：`{close}` ｜ **防见顶陷阱雷达**：**{_radar_badge(radar['stage'])}**（{radar['stage_zh']}）",
-        "- **判断铁律**：不赌单边预测。到了变盘时间——**符合正常特征 → 按剧本 A**；**没达标/破线 → 剧本 A 不成立，立刻切剧本 B**；**夹在中间两边都没碰 → 继续观望不动**。",
+        "- **判断铁律**：不赌单边预测。到了到期结算日——**符合正常特征 → 按剧本 A**；**没达标/破线 → 剧本 A 不成立，立刻切剧本 B**；**夹在中间两边都没碰 → 继续观望不动**。",
     ]
     sync_note = (payload.get("sync_info") or {}).get("status_note_zh")
     if sync_note:
@@ -235,9 +316,9 @@ def render_markdown(payload: dict[str, Any]) -> str:
     if checklist:
         lines += [
             "",
-            "## 一、变盘时间验收表（到了那天直接对照切策略）",
+            "## 一、到期结算与策略验收表（到了那天直接对照切策略）",
             "",
-            "| 周期 / 变盘时间窗 | 当前浪位与八成区间 | 今日出手建议与路径破位警报 | 符合这些特征 = 正常（按剧本 A） | 没达标 / 反着走 = 不成立（立刻切剧本 B） |",
+            "| 周期 / 到期结算日 | 当前浪位与到期收盘区间 | 今日出手建议与路径破位警报 | 符合这些特征 = 正常（按剧本 A） | 没达标 / 反着走 = 不成立（立刻切剧本 B） |",
             "|---|---|---|---|---|",
         ]
         for row in checklist:
@@ -246,6 +327,13 @@ def render_markdown(payload: dict[str, Any]) -> str:
             pb = playbooks.get(h_str, {})
             lbl = {"1": "未来 1 天", "5": "未来 1 周", "21": "未来 1 个月"}[h_str]
             rng = f"{_fmt_price(item['q10_price'])}～{_fmt_price(item['q90_price'])}"
+            plow = item.get("path_low_q20_price")
+            plow_md = (
+                f"<br>盘中防插针下沿：`{_fmt_price(float(plow))}`"
+                if (plow is not None and not isinstance(plow, bool) and math.isfinite(float(plow)))
+                else ""
+            )
+            win_md = f"<br>波浪变盘窗：`{row['wave_window_note']}`" if row.get("wave_window_note") else ""
             act_zh = _selective_action_zh(
                 item.get("selective_action"),
                 meta_rank_tier=item.get("meta_rank_tier"),
@@ -263,8 +351,8 @@ def render_markdown(payload: dict[str, Any]) -> str:
             if div_note:
                 adv_cell_parts.append(f"⚡ **分歧提醒**：{div_note}")
             lines.append(
-                f"| **{lbl}**<br>`{row['date']}`<br>（{row['tag']}） | "
-                f"{pb.get('current_phase_short', '')}<br>区间：`{rng}` | "
+                f"| **{lbl}**<br>到期结算 `{row['date']}`（{row['tag']}）{win_md} | "
+                f"{pb.get('current_phase_short', '')}<br>到期收盘区间：`{rng}`{plow_md} | "
                 f"{'<br>'.join(adv_cell_parts)} | "
                 f"**{pb.get('plan_a_title', '剧本 A')}**：{row['normal_if']} | "
                 f"{row['switch_if']} |"
@@ -288,7 +376,7 @@ def render_markdown(payload: dict[str, Any]) -> str:
         lines += [
             "## 附：历史参考准度（近 2 年闭卷实测，完整 27 年细表另存）",
             "",
-            "| 周期 | 近2年全天猜对率 | 最有把握时猜对率（≥58%） | 八成区间真实兜住率 |",
+            "| 周期 | 近2年全天猜对率 | 最有把握时猜对率（≥58%） | 到期收盘区间兜住率 |",
             "|---|---:|---:|---:|",
         ]
         for h_str, lbl in (("1", "未来 1 天"), ("5", "未来 1 周"), ("21", "未来 1 个月")):
@@ -1010,6 +1098,7 @@ def render_html_chart(
             "q10": item.get("q10_price"),
             "q50": item.get("q50_price"),
             "q90": item.get("q90_price"),
+            "path_low_q20": item.get("path_low_q20_price"),
             "p_up": item.get("p_up"),
             "p_down": item.get("p_down"),
             "action_zh": _selective_action_zh(
@@ -1104,26 +1193,6 @@ def render_html_chart(
 
         bt_study_id = _Path(str(payload["backtest_report_path"])).parent.name
 
-    def _plain_action_badge(item: dict[str, Any], *, is_month: bool = False) -> tuple[str, str]:
-        """Return crisp, non-slangy (label, tone) badge for Inspira UI cards."""
-        bt = item.get("backtest")
-        if is_month and isinstance(bt, dict) and bt.get("holdout_verified") is False:
-            return "侧重区间 · 方向参考", "neutral"
-        act = item.get("selective_action")
-        p_up = float(item.get("p_up") if item.get("p_up") is not None else 0.5)
-        edge = abs(p_up - 0.5)
-        rank = item.get("meta_rank_tier")
-        is_strong = (rank == "top30" and edge >= 0.05) or edge >= 0.08
-        if act == "hedge_downside_risk":
-            return "防范风险 · 宜观望", "warn"
-        if act == "abstain" or edge < 0.03:
-            return "方向均衡 · 观望为主", "neutral"
-        if act == "act_long" or (act is None and p_up >= 0.53):
-            return ("明确偏多 · 顺势参考" if is_strong else "轻度偏多 · 谨慎试探"), "bull"
-        if act == "act_short" or (act is None and p_up <= 0.47):
-            return ("明确偏空 · 防守为主" if is_strong else "轻度偏空 · 轻仓防守"), "bear"
-        return "方向均衡 · 观望为主", "neutral"
-
     def _plain_direction_word(item: dict[str, Any]) -> tuple[str, str]:
         p_up = float(item.get("p_up") if item.get("p_up") is not None else 0.5)
         edge = abs(p_up - 0.5)
@@ -1132,15 +1201,6 @@ def render_html_chart(
         if p_up > 0.5:
             return ("明确看涨" if edge >= 0.08 else ("偏看涨" if edge >= 0.05 else "轻度偏涨")), "bull"
         return ("明确看跌" if edge >= 0.08 else ("偏看跌" if edge >= 0.05 else "轻度偏跌")), "bear"
-
-    def _breach_level_zh(prob: float | None) -> tuple[str, str]:
-        if prob is None or not math.isfinite(prob):
-            return "—", "neutral"
-        if prob < 0.15:
-            return "风险较低", "bull"
-        if prob < 0.30:
-            return "中等留意", "warn"
-        return "风险偏高", "bear"
 
     def _concise_phase(raw_phase: str) -> str:
         text = str(raw_phase or "").strip()
@@ -1211,13 +1271,24 @@ def render_html_chart(
 
         breach_p = item.get("p_downside_breach")
         stop_p = item.get("barrier_stop_price")
-        risk_lbl, risk_tone = _breach_level_zh(breach_p)
+        risk_lbl, risk_tone = _breach_level_zh(breach_p, item)
         bv = item.get("barrier_verified")
-        bv_note = (
-            " · 近期区分度偏弱"
-            if bv is False
-            else (" · 未启用回测核验" if bv is None else "")
-        )
+        bt_d = item.get("backtest") if isinstance(item.get("backtest"), dict) else None
+        ho_prec = bt_d.get("holdout_barrier_precision") if bt_d else None
+        cal_prec = item.get("barrier_cal_precision")
+        prec_val: float | None = None
+        for cand in (ho_prec, cal_prec):
+            if cand is not None and not isinstance(cand, bool) and math.isfinite(float(cand)):
+                prec_val = float(cand)
+                break
+        if bv is False:
+            bv_note = " · 近期区分度偏弱"
+        elif bv is None:
+            bv_note = " · 未启用回测核验"
+        elif prec_val is not None:
+            bv_note = f" · 历史报警命中 {prec_val:.0%}"
+        else:
+            bv_note = ""
         rail_lbl = "支撑轨" if item.get("barrier_target_mode") == "support_breach" else "破位轨"
         stop_sub = (
             f"{rail_lbl} {stop_p:,.0f}{bv_note}"
@@ -1225,6 +1296,12 @@ def render_html_chart(
             else (bv_note.lstrip(" ·") or "暂无参考轨")
         )
         breach_val = f"{_fmt_pct(breach_p)} · {risk_lbl}" if (breach_p is not None and math.isfinite(breach_p)) else "—"
+
+        plow_raw = item.get("path_low_q20_price")
+        if plow_raw is not None and not isinstance(plow_raw, bool) and math.isfinite(float(plow_raw)):
+            range_sub = f"中轴 {item['q50_price']:,.0f} ｜ 盘中防插针 {float(plow_raw):,.0f}"
+        else:
+            range_sub = f"区间中轴 {item['q50_price']:,.0f}"
 
         inv_val = item.get("invalidation_raw_price")
         far_inv = (
@@ -1262,10 +1339,10 @@ def render_html_chart(
             f'<div class="prob-bar"><div class="prob-up" style="width:{up_pct:.1f}%"></div><div class="prob-dn" style="width:{dn_pct:.1f}%"></div></div>'
             f'</div>'
             f'<div class="metric-grid">'
-            f'<div class="metric-tile" title="基于历史统计校准的常规波动上下沿，大多数正常行情落在此区间内">'
-            f'<div class="metric-label">预计波动范围</div>'
+            f'<div class="metric-tile" title="仅针对截至日收盘价的常规波动上下沿；持有期间盘中最低点请参考盘中防插针下沿">'
+            f'<div class="metric-label">到期收盘范围</div>'
             f'<div class="metric-val mono">{item["q10_price"]:,.0f} ～ {item["q90_price"]:,.0f}</div>'
-            f'<div class="metric-sub">区间中轴 {item["q50_price"]:,.0f}</div>'
+            f'<div class="metric-sub">{html.escape(range_sub)}</div>'
             f'</div>'
             f'<div class="metric-tile">'
             f'<div class="metric-label">短期破位风险</div>'
@@ -1309,10 +1386,17 @@ def render_html_chart(
         main_s, alt_s = _compact_action_pair(pb, it_row, r)
         div_short = _concise_divergence(it_row)
         div_tag_html = f'<div class="tbl-div">⚡ {html.escape(div_short)}</div>' if div_short else ""
+        wave_win_note = r.get("wave_window_note")
+        wave_hint_html = (
+            f'<div class="wave-win-hint">波浪变盘窗：{html.escape(str(wave_win_note))}（仅观察节奏拐点）</div>'
+            if wave_win_note
+            else ""
+        )
         chk_rows_html += (
             f"<tr>"
             f"<td class='mono time-col'><div>{html.escape(r['date'])}</div>"
-            f"<div class='time-sub'>{html.escape(r['scope'])} · <span class='node-tag'>{html.escape(r['tag'])}</span></div></td>"
+            f"<div class='time-sub'>{html.escape(r['scope'])} · <span class='node-tag'>{html.escape(r['tag'])}</span></div>"
+            f"{wave_hint_html}</td>"
             f"<td class='phase-col'>{html.escape(phase_s)}</td>"
             f"<td class='ok'>{html.escape(main_s)}{div_tag_html}</td>"
             f"<td class='sw'>{html.escape(alt_s)}</td>"
@@ -1322,12 +1406,102 @@ def render_html_chart(
     checklist_block = (
         f'<section class="glass-panel">'
         f'<div class="sec-head"><div><h2>关键节点与应对方案</h2>'
-        f'<p>到达观察窗口直接对照价位：符合主方案顺势持有；触及切换条件及时转向；介于两者之间耐心观望。</p></div></div>'
+        f'<p>到达到期结算日直接对照价位：符合主方案顺势持有；触及切换条件及时转向；介于两者之间耐心观望。</p></div></div>'
         f'<div class="tbl-wrap"><table class="chk-tbl"><thead><tr>'
-        f'<th>观察窗口与节点</th><th>当前波段</th><th>顺势主方案</th><th>反向切换条件</th>'
+        f'<th>到期结算日与周期</th><th>当前波段</th><th>顺势主方案</th><th>反向切换条件</th>'
         f'</tr></thead><tbody>{chk_rows_html}</tbody></table></div>'
         f'</section>'
         if chk_rows_html
+        else ""
+    )
+
+    # Single-HTML live forward-ledger tracking pill & compact 3-card panel (V3-10)
+    ledger_sum = payload.get("forward_ledger_summary")
+    has_ledger = isinstance(ledger_sum, dict)
+    ledger_origins_cnt = int(ledger_sum.get("total_origins") or 0) if has_ledger else 0
+    ledger_matured_cnt = int(ledger_sum.get("total_matured_predictions") or 0) if has_ledger else 0
+    ledger_pending_cnt = int(ledger_sum.get("total_pending_predictions") or 0) if has_ledger else 0
+    ledger_pill_html = (
+        f'<span class="shimmer-pill" data-role="ledger-pill">'
+        f'<span class="dot-tone tone-bg-info"></span>'
+        f'实盘账本：已封存 {ledger_origins_cnt} 期 · 到期 {ledger_matured_cnt} 笔'
+        f'</span>'
+        if has_ledger
+        else ""
+    )
+
+    forward_ledger_block = ""
+    if has_ledger:
+        first_d = ledger_sum.get("first_origin_date")
+        last_d = ledger_sum.get("last_origin_date")
+        span_txt = (
+            f"覆盖 {first_d}～{last_d} · 待结算 {ledger_pending_cnt} 笔"
+            if (first_d and last_d)
+            else f"已封存 {ledger_origins_cnt} 期 · 待结算 {ledger_pending_cnt} 笔"
+        )
+        by_h = ledger_sum.get("by_horizon") if isinstance(ledger_sum.get("by_horizon"), dict) else {}
+        ledger_cards: list[str] = []
+        for h_k, h_title in (("1", "未来 1 天"), ("5", "未来 1 周"), ("21", "未来 1 个月")):
+            hs = by_h.get(h_k) if isinstance(by_h.get(h_k), dict) else {}
+            m_n = int(hs.get("matured_n") or 0)
+            p_n = int(hs.get("pending_n") or 0)
+            if m_n == 0:
+                body_html = (
+                    f'<div class="ledger-pending">待到期结算 · 已封存 {p_n} 笔</div>'
+                )
+            else:
+                acc_v = hs.get("accuracy")
+                gain_v = hs.get("gain_vs_always_up")
+                if acc_v is not None and not isinstance(acc_v, bool) and math.isfinite(float(acc_v)):
+                    acc_s = _fmt_pct(float(acc_v))
+                    if gain_v is not None and not isinstance(gain_v, bool) and math.isfinite(float(gain_v)):
+                        acc_s += f"（较常涨 {float(gain_v):+.1%}）"
+                else:
+                    acc_s = "平盘未计"
+                cov_s = _fmt_pct(hs.get("close_interval_coverage"))
+                pl_cov = hs.get("path_low_coverage")
+                pl_row = (
+                    f'<div class="ledger-stat-row"><span>盘中未破防插针位</span><b class="mono">{_fmt_pct(float(pl_cov))}</b></div>'
+                    if (pl_cov is not None and not isinstance(pl_cov, bool) and math.isfinite(float(pl_cov)))
+                    else ""
+                )
+                b_fired = int(hs.get("barrier_alerts_fired") or 0)
+                b_prec = hs.get("barrier_alert_precision")
+                if b_fired > 0 and b_prec is not None and not isinstance(b_prec, bool) and math.isfinite(float(b_prec)):
+                    bar_s = f"{_fmt_pct(float(b_prec))}（{b_fired} 次触发）"
+                else:
+                    bar_s = "0 次触发"
+                body_html = (
+                    f'<div class="ledger-matured-sub">已到期 {m_n} 笔（待结算 {p_n} 笔）</div>'
+                    f'<div class="ledger-stats">'
+                    f'<div class="ledger-stat-row"><span>方向胜率</span><b class="mono">{html.escape(acc_s)}</b></div>'
+                    f'<div class="ledger-stat-row"><span>收盘落入范围</span><b class="mono">{html.escape(cov_s)}</b></div>'
+                    f'{pl_row}'
+                    f'<div class="ledger-stat-row"><span>破位警报命中</span><b class="mono">{html.escape(bar_s)}</b></div>'
+                    f'</div>'
+                )
+            ledger_cards.append(
+                f'<div class="ledger-card" data-ledger-horizon="{h_k}">'
+                f'<div class="ledger-card-head">{html.escape(h_title)}</div>'
+                f'{body_html}'
+                f'</div>'
+            )
+        forward_ledger_block = (
+            f'<section class="glass-panel" data-role="forward-ledger-panel" aria-label="实盘前向跟踪账本">'
+            f'<div class="sec-head"><div><h2>实盘前向跟踪账本</h2>'
+            f'<p>永久哈希链封存首次预判，收盘数据成熟后自动核对胜率与区间覆盖 · {html.escape(span_txt)}</p></div></div>'
+            f'<div class="ledger-grid">{"".join(ledger_cards)}</div>'
+            f'</section>'
+        )
+
+    upstream_lag_banner = (
+        f'<div class="alert-strip" data-role="upstream-lag-warning"><b>行情结算延迟提示：</b>{html.escape(str(payload["upstream_lag_warning"]))}</div>'
+        if payload.get("upstream_lag_warning")
+        else ""
+    )
+    calendar_fallback_banner = (
+        f'<div class="alert-strip" data-role="calendar-fallback-warning"><b>交易日历提示：</b>{html.escape(str(payload["calendar_fallback_warning"]))}</div>'
+        if payload.get("calendar_fallback_warning")
         else ""
     )
 
@@ -1363,10 +1537,15 @@ def render_html_chart(
             f'data-q10="{_attr_num(it.get("q10_price"))}" '
             f'data-q50="{_attr_num(it.get("q50_price"))}" '
             f'data-q90="{_attr_num(it.get("q90_price"))}" '
+            f'data-path-low-q20="{_attr_num(it.get("path_low_q20_price"))}" '
             f'data-breach-prob="{_attr_num(it.get("p_downside_breach"))}" '
             f'data-stop-price="{_attr_num(it.get("barrier_stop_price"))}" '
             f'data-barrier-mode="{html.escape(str(it.get("barrier_target_mode") or ""))}" '
             f'data-barrier-verified="{html.escape(str(it.get("barrier_verified")))}" '
+            f'data-barrier-elevated-threshold="{_attr_num(it.get("barrier_elevated_threshold"))}" '
+            f'data-barrier-cal-precision="{_attr_num(it.get("barrier_cal_precision"))}" '
+            f'data-dev-qualified="{html.escape(str(it.get("dev_qualified")))}" '
+            f'data-direction-median-conflict="{html.escape(str(bool(it.get("direction_median_conflict", False))))}" '
             f'data-invalidation-price="{_attr_num(it.get("invalidation_raw_price"))}" '
             f'data-wave-phase="{html.escape(str(deg_pri.get("phase") or ""))}" '
             f'data-wave-dir="{html.escape(str(deg_pri.get("direction") or ""))}" '
@@ -1417,7 +1596,9 @@ def render_html_chart(
         f'data-market-sha256="{html.escape(str(payload.get("market_sha256") or ""))}" '
         f'data-context-fingerprint="{html.escape(str(payload.get("context_fingerprint") or ""))}" '
         f'data-context-mode="{html.escape(str(payload.get("context_mode") or ""))}" '
-        f'data-backtest-study-id="{html.escape(bt_study_id)}">'
+        f'data-backtest-study-id="{html.escape(bt_study_id)}" '
+        f'data-ledger-origins="{html.escape(str(ledger_origins_cnt) if has_ledger else "")}" '
+        f'data-ledger-matured="{html.escape(str(ledger_matured_cnt) if has_ledger else "")}">'
         f'<div class="audit-meta-grid">'
         f'<div><span>Forecast ID</span><b class="mono">{html.escape(str(payload.get("id") or ""))}</b></div>'
         f'<div><span>合约 / 时点</span><b class="mono">{html.escape(contract_txt)} · {eff}</b></div>'
@@ -1837,6 +2018,14 @@ def render_html_chart(
   .chk-tbl tr:last-child td {{ border-bottom: none; }}
   .time-col {{ white-space: nowrap; color: #fde047; font-weight: 600; }}
   .time-sub {{ font-family: inherit; font-weight: 400; font-size: 11.5px; color: var(--muted); margin-top: 3px; }}
+  .wave-win-hint {{
+    font-family: inherit;
+    font-weight: 400;
+    font-size: 11px;
+    color: var(--dim);
+    margin-top: 4px;
+    white-space: normal;
+  }}
   .node-tag {{
     display: inline-block;
     padding: 0 6px;
@@ -1896,6 +2085,52 @@ def render_html_chart(
   .chart-stack {{ display: flex; flex-direction: column; gap: 14px; }}
   .panel {{ position: relative; }}
   .panel.is-hidden {{ display: none; }}
+  /* Forward-Ledger Compact 3-Card Grid */
+  .ledger-grid {{
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }}
+  .ledger-card {{
+    background: rgba(15, 23, 42, 0.58);
+    border: 1px solid rgba(148, 163, 184, 0.12);
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }}
+  .ledger-card-head {{
+    font-size: 13px;
+    font-weight: 700;
+    color: #f8fafc;
+  }}
+  .ledger-pending {{
+    font-size: 12px;
+    color: var(--dim);
+    padding: 6px 0 2px;
+  }}
+  .ledger-matured-sub {{
+    font-size: 11.5px;
+    color: var(--muted);
+  }}
+  .ledger-stats {{
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }}
+  .ledger-stat-row {{
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }}
+  .ledger-stat-row b {{
+    color: #e2e8f0;
+    font-weight: 600;
+  }}
   /* Quiet Footer Audit Drawer */
   .audit-drawer {{
     margin-top: 18px;
@@ -1990,6 +2225,7 @@ def render_html_chart(
   }}
   @media (max-width: 920px) {{
     .bento-grid {{ grid-template-columns: 1fr; }}
+    .ledger-grid {{ grid-template-columns: 1fr; }}
   }}
 </style>
 </head>
@@ -2003,10 +2239,13 @@ def render_html_chart(
     <div class="hdr-pills">
       {sync_status_badge}
       <span class="shimmer-pill"><span class="dot-tone tone-bg-{radar_tone}"></span>过热反转：{html.escape(radar_short)}</span>
+      {ledger_pill_html}
     </div>
   </header>
 
   {radar_banner}
+  {upstream_lag_banner}
+  {calendar_fallback_banner}
   {(f'<div class="alert-strip"><b>离线降级模式：</b>{html.escape(payload["context_warning"])}</div>' if payload.get("context_warning") else "")}
 
   <section class="bento-grid" aria-label="多周期预判卡片">{cards_html}</section>
@@ -2017,7 +2256,7 @@ def render_html_chart(
     <div class="sec-head">
       <div>
         <h2>走势结构与目标路径图</h2>
-        <p>悬停历史 K 线查看当日价格；悬停右侧预测区查看各周期预计波动范围与防守参考位。</p>
+        <p>悬停历史 K 线查看当日价格；悬停右侧预测区查看各周期到期收盘范围与防守参考位。</p>
       </div>
       <div class="tabs" role="tablist" aria-label="图表视图切换">
         <button class="tab-btn active" type="button" data-tab="all">全部展开</button>
@@ -2028,8 +2267,8 @@ def render_html_chart(
     <div class="legend-bar">
       <span><i class="dot" style="background:#facc15"></i>波浪结构（0→5）</span>
       <span><i class="dot" style="background:#38bdf8"></i>平行通道（锚点蓝圈）</span>
-      <span><i class="dot" style="background:#22d3ee"></i>预计波动范围与中轴</span>
-      <span><i class="dot" style="background:#fb923c"></i>青实线主看 / 橙虚线备选</span>
+      <span><i class="dot" style="background:#22d3ee"></i>到期收盘范围与中轴</span>
+      <span><i class="dot" style="background:#fb923c"></i>青/橙线：波浪情景示意线（非逐日预测）</span>
       <span><i class="dot" style="background:#f59e0b"></i>短期支撑防守轨</span>
       <span><i class="dot" style="background:#94a3b8"></i>波浪结构失效位</span>
       <span><i class="dot" style="background:#fbbf24"></i>关键时间窗口</span>
@@ -2039,6 +2278,8 @@ def render_html_chart(
       <div class="panel" data-panel="weekly">{weekly_svg}</div>
     </div>
   </section>
+
+  {forward_ledger_block}
 
   {audit_footer_html}
 </div>
@@ -2122,8 +2363,11 @@ def render_html_chart(
         xh.setAttribute('visibility', 'visible');
         let htmlTip = '<b>' + best.label + '（' + best.date + '）</b>' +
           '<br>方向倾向：涨 ' + fmtPct(best.p_up) + ' / 跌 ' + fmtPct(best.p_down) +
-          '<br>预计波动范围：' + fmtP(best.q10) + ' ～ ' + fmtP(best.q90) +
+          '<br>到期收盘范围：' + fmtP(best.q10) + ' ～ ' + fmtP(best.q90) +
           '<br>区间中轴：' + fmtP(best.q50);
+        if (best.path_low_q20 !== null && best.path_low_q20 !== undefined && isFinite(best.path_low_q20)) {{
+          htmlTip += '<br>盘中防插针下沿：' + fmtP(best.path_low_q20);
+        }}
         if (best.primary_end !== null && best.primary_end !== undefined) {{
           htmlTip += '<br>顺势主看：' + fmtP(best.primary_end) + ' ｜ 反向备选：' + fmtP(best.alt_end);
         }}
