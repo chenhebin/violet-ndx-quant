@@ -126,6 +126,8 @@ def test_god_modules_decomposed_within_cohesive_line_budgets() -> None:
         "wave/scoring.py": 600,
         "wave/svg_chart.py": 750,
         "wave/html_assets.py": 750,
+        "wave/sim_render.py": 100,
+        "sim/workbench.py": 350,
         "providers/transport.py": 300,
         "tradingview.py": 250,
         "wave/backtest.py": 1850,
@@ -188,7 +190,23 @@ def test_hexagonal_sim_package_isolation_and_stance_parity() -> None:
             sim_violations.append(f"{py_file.relative_to(PKG_ROOT).as_posix()}: {bad}")
     assert sim_violations == [], f"sim/ must remain 100% decoupled from wave/ and cli: {sim_violations}"
 
-    # 2. Core wave prediction/backtest modules must NEVER import sim/
+    # 2. Pure sim domain modules must NEVER import sim.html_report or sim.workbench
+    pure_sim_files = ("ports.py", "policies.py", "execution.py", "metrics.py", "paper_ledger.py", "study_runner.py")
+    sim_ui_violations: list[str] = []
+    for fname in pure_sim_files:
+        imported = _iter_imported_modules(PKG_ROOT / "sim" / fname)
+        bad = sorted(
+            m
+            for m in imported
+            if m in {"violet_nas_preview_gen.sim.html_report", "violet_nas_preview_gen.sim.workbench"}
+            or m.startswith("violet_nas_preview_gen.sim.html_report.")
+            or m.startswith("violet_nas_preview_gen.sim.workbench.")
+        )
+        if bad:
+            sim_ui_violations.append(f"sim/{fname}: {bad}")
+    assert sim_ui_violations == [], f"Pure sim domain modules must not import sim UI/workbench: {sim_ui_violations}"
+
+    # 3. Core wave prediction/backtest modules must NEVER import sim/
     # (Only top-level orchestrators wave/forecast.py and wave/sim_render.py may bridge sim/)
     wave_prediction_files = (
         "constants.py",

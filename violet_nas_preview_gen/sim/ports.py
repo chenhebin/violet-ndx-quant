@@ -28,39 +28,39 @@ STRATEGY_ORDER: tuple[str, ...] = (
 STRATEGY_META: dict[str, dict[str, Any]] = {
     STRATEGY_A_LONG_SHIELD: {
         "id": STRATEGY_A_LONG_SHIELD,
-        "label_zh": "策略 A · 顺势防雷多头 ★",
-        "short_zh": "策略A·顺势防雷",
+        "label_zh": "方案 A · 顺势跟涨+破位防雷 ★",
+        "short_zh": "方案A·顺势防雷",
         "featured": True,
         "allow_short": False,
         "color": "#34d399",
-        "description_zh": "契合纳指长期慢牛正漂移：仅做多 [0, 1x]，依 1 周概率顺势持仓，遇 1 日高危破位警报降半仓防雷，硬止损严置于盘中防插针下沿外侧。",
+        "description_zh": "只买涨不买跌：平时顺着 1 周看涨信号拿仓位，遇到 1 日大跌警报就减到半仓躲大坑，止损线放在盘中防插针位外侧防被白白扫损。",
     },
     STRATEGY_B_VOL_CTA: {
         "id": STRATEGY_B_VOL_CTA,
-        "label_zh": "策略 B · 波动率目标 CTA",
-        "short_zh": "策略B·波动率CTA",
+        "label_zh": "方案 B · 按波动大小自动控仓",
+        "short_zh": "方案B·按波动控仓",
         "featured": False,
         "allow_short": True,
         "color": "#38bdf8",
-        "description_zh": "机构非对称波动率目标 [-0.5x, +1.0x]：15% 目标年化波动率缩放 + 15% 免调仓缓冲带抑制换手损耗。",
+        "description_zh": "行情平稳时多拿、上蹿下跳时自动缩仓，明确看跌时可轻仓做空对冲，小幅波动忍住不动省手续费。",
     },
     STRATEGY_C_CARD_DISCIPLINE: {
         "id": STRATEGY_C_CARD_DISCIPLINE,
-        "label_zh": "策略 C · 卡片档位纪律",
-        "short_zh": "策略C·卡片纪律",
+        "label_zh": "方案 C · 照着预测卡片档位做",
+        "short_zh": "方案C·照卡片做",
         "featured": False,
         "allow_short": False,
         "color": "#fbbf24",
-        "description_zh": "1:1 机械执行预测卡片底部「仓位与止损参考」离散档位（主力满仓 / 轻仓试多 / 半仓防雷 / 观望底仓 / 空仓防守）。",
+        "description_zh": "一比一照着预测卡片底部的「仓位与止损参考」执行（满仓 / 轻仓试多 / 半仓防雷 / 观望底仓 / 空仓休息）。",
     },
     STRATEGY_BENCHMARK_BH: {
         "id": STRATEGY_BENCHMARK_BH,
-        "label_zh": "基准 · 1x 买入持有",
-        "short_zh": "基准·买入持有",
+        "label_zh": "对照基准 · 一直满仓死拿不动",
+        "short_zh": "对照·一直死拿",
         "featured": False,
         "allow_short": False,
         "color": "#94a3b8",
-        "description_zh": "首日开盘建仓 1.0x 长期持有（同等扣除首日建仓滑点手续费与每季度真实展期换月摩擦）。",
+        "description_zh": "第一天开盘全仓买进后一直死拿不动（同样实扣买进费用和每季度期货换合约成本，用来检验模型到底有没有帮上忙）。",
     },
 }
 
@@ -98,8 +98,8 @@ class InstrumentProfile:
 
 QQQ_NORMALIZED_1X = InstrumentProfile(
     key="qqq_1x",
-    label_zh="归一化 1x 净值 ($100k)",
-    short_zh="归一化 1x",
+    label_zh="普通1倍买指数 ($100k 无杠杆)",
+    short_zh="普通1倍买指数",
     mode="normalized",
     initial_capital=DEFAULT_INITIAL_CAPITAL,
     point_value=1.0,
@@ -119,7 +119,7 @@ QQQ_NORMALIZED_1X = InstrumentProfile(
 
 MNQ_MICRO_FUTURES = InstrumentProfile(
     key="mnq_futures",
-    label_zh="MNQ 微型期货 ($2/点)",
+    label_zh="微型纳指期货 MNQ ($2/点)",
     short_zh="MNQ 微型期货",
     mode="futures_contracts",
     initial_capital=DEFAULT_INITIAL_CAPITAL,

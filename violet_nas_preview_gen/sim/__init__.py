@@ -10,9 +10,16 @@ Architecture boundary:
 from __future__ import annotations
 
 from .execution import NextOpenBarSimVenue
+from .html_report import (
+    render_embedded_sim_iframe_host,
+    render_sim_header_pill,
+    render_sim_workbench_section,
+    render_standalone_sim_html,
+)
 from .metrics import (
     compute_yearly_attribution,
     downsample_strategy_curves,
+    evaluate_custom_range_from_summary,
     evaluate_simulation_grid,
     simulate_policy_series,
     summarize_fills,
@@ -67,6 +74,10 @@ from .study_runner import (
     run_historical_simulation,
     sim_code_digest,
 )
+from .workbench import (
+    generate_sim_workbench,
+    prune_wave_sims,
+)
 
 __all__ = [
     "AccountState",
@@ -108,10 +119,17 @@ __all__ = [
     "compute_yearly_attribution",
     "derive_card_stance_code",
     "downsample_strategy_curves",
+    "evaluate_custom_range_from_summary",
     "evaluate_simulation_grid",
+    "generate_sim_workbench",
     "load_paper_ledger_entries",
+    "prune_wave_sims",
     "reconcile_and_stage_paper_portfolio",
+    "render_embedded_sim_iframe_host",
+    "render_sim_header_pill",
     "render_sim_terminal_report",
+    "render_sim_workbench_section",
+    "render_standalone_sim_html",
     "resolve_study_directory",
     "run_historical_simulation",
     "sim_code_digest",

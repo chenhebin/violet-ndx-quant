@@ -161,10 +161,15 @@ class LongOnlyRiskManagedPolicy:
         w_final = max(0.0, min(float(profile.max_long_weight), float(w_final)))
         stop_ret, stop_px = _long_anti_wick_stop(signal) if w_final > 0.0 else (None, None)
 
-        extra = f"（{' / '.join(tags)}）" if tags else ""
-        reason_zh = f"{stance}：1周看涨概率 {p_up:.1%}，目标仓位 {w_final:.0%}{extra}"
+        extra = f"（同时留意：{' / '.join(tags)}）" if tags else ""
+        stop_clause = (
+            f"，万一盘中猛跌破 {stop_px:,.0f} 保命线就先止损离场。"
+            if stop_px is not None
+            else "，暂时空仓观望不冒风险。"
+        )
+        reason_zh = f"未来 1 周看涨概率 {p_up:.1%}{extra}，明天开盘建议把仓位调到 {w_final:.0%}{stop_clause}"
         if deadband_held:
-            reason_zh = f"{stance}：变动小于12%缓冲带，维持 {w_final:.0%} 仓位"
+            reason_zh = f"未来 1 周看涨概率 {p_up:.1%}，因仓位变化不到 12% 没必要频繁折腾交手续费，继续保持 {w_final:.0%} 仓位{stop_clause}"
 
         return TargetOrder(
             signal_date=signal.date,

@@ -279,13 +279,18 @@ def parser():
     wb.add_argument("--keep-studies", type=int, default=10, help="Number of recent wave-studies folders to retain (0 disables pruning)")
     _add_provider_flags(wb)
     wb.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON summary")
-    ws = sub.add_parser("wave-sim", help="Run dual-track ($100k 1x & MNQ futures) profitability simulation on sealed wave study")
+    ws = sub.add_parser("wave-sim", help="Generate standalone Virtual Account & Profitability Workbench HTML (sim.html)")
+    ws.add_argument("--as-of", default="latest", help="Cutoff date YYYY-MM-DD or latest")
+    ws.add_argument("--start-date", default=None, help="Optional custom range start date YYYY-MM-DD for profit calculation")
+    ws.add_argument("--end-date", default=None, help="Optional custom range end date YYYY-MM-DD for profit calculation")
     ws.add_argument("--study", type=Path, default=None, help="Explicit wave-studies/<id> directory (defaults to latest)")
     ws.add_argument("--initial-capital", type=float, default=100_000.0, help="Starting account equity in USD")
-    ws.add_argument("--profile", choices=("qqq_1x", "mnq_futures", "both"), default="both", help="Account profile to display")
+    ws.add_argument("--profile", choices=("qqq_1x", "mnq_futures", "both"), default="both", help="Account profile to display in terminal")
     ws.add_argument("--cost-mult", type=float, choices=(1.0, 2.0, 3.0), default=1.0, help="Transaction friction stress multiplier")
     ws.add_argument("--no-cache", action="store_true", help="Recompute instead of reusing sim-summary.json")
-    ws.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON simulation payload")
+    ws.add_argument("--keep-sims", type=int, default=60, help="Number of recent wave-sims HTML folders to retain")
+    ws.add_argument("--open", dest="open_sim", action="store_true", help="Open generated standalone sim.html in browser")
+    ws.add_argument("--json", dest="as_json", action="store_true", help="Print JSON simulation payload")
     return command
 
 
@@ -422,28 +427,66 @@ def main():
                 print(f"回测报告已保存至：{result['report_path']}")
             return
         elif args.command == "wave-sim":
-            from .sim import render_sim_terminal_report, run_historical_simulation
+            import webbrowser
+            from .sim import evaluate_custom_range_from_summary, generate_sim_workbench, render_sim_terminal_report
+            from .sim.html_report import format_sim_terminal_line
+            from .sim.study_runner import render_custom_range_terminal_report
 
             market_df = pd.read_parquet(load_market(project)).reset_index(drop=True)
-            sim_res = run_historical_simulation(
+            sim_bundle = generate_sim_workbench(
                 project,
-                market_df,
+                market_df if args.as_of != "latest" else None,
+                as_of=args.as_of,
                 study_dir=args.study,
                 initial_capital=args.initial_capital,
                 use_cache=not args.no_cache,
+                allow_persist_ledger=(args.as_of == "latest"),
+                promote_latest=(args.as_of == "latest"),
+                retain_sims=args.keep_sims,
             )
-            if sim_res is None:
-                raise ValueError("No sealed wave backtest study found; run 'violet-nas wave-backtest' first")
-            if args.as_json:
-                print(json.dumps(sim_res, ensure_ascii=False, indent=2, allow_nan=False))
-            else:
-                p_keys = ("qqq_1x", "mnq_futures") if args.profile == "both" else (args.profile,)
-                print(
-                    "\n\n".join(
-                        render_sim_terminal_report(sim_res, profile_key=pk, cost_multiplier=args.cost_mult)
-                        for pk in p_keys
+            if args.open_sim and sim_bundle.get("sim_html_path"):
+                webbrowser.open(Path(sim_bundle["sim_html_path"]).resolve().as_uri())
+            sim_res = sim_bundle.get("simulation_summary")
+            p_keys = ("qqq_1x", "mnq_futures") if args.profile == "both" else (args.profile,)
+            custom_slices = (
+                {
+                    pk: evaluate_custom_range_from_summary(
+                        sim_res,
+                        args.start_date or str(sim_res.get("data_start") or ""),
+                        args.end_date or str(sim_res.get("data_end") or ""),
+                        profile_key=pk,
+                        cost_multiplier=args.cost_mult,
+                        initial_capital=args.initial_capital,
                     )
-                )
+                    for pk in p_keys
+                }
+                if (sim_res is not None and (args.start_date or args.end_date))
+                else None
+            )
+            if args.as_json:
+                out_json = {k: v for k, v in sim_bundle.items() if k != "sim_html"}
+                if custom_slices is not None:
+                    out_json["custom_range"] = custom_slices
+                print(json.dumps(out_json, ensure_ascii=False, indent=2, allow_nan=False))
+            else:
+                if sim_res is not None:
+                    if custom_slices is not None:
+                        print(
+                            "\n\n".join(
+                                render_custom_range_terminal_report(custom_slices[pk], sim_res) for pk in p_keys
+                            )
+                        )
+                    else:
+                        print(
+                            "\n\n".join(
+                                render_sim_terminal_report(sim_res, profile_key=pk, cost_multiplier=args.cost_mult)
+                                for pk in p_keys
+                            )
+                        )
+                order_line = format_sim_terminal_line(None, sim_bundle.get("paper_portfolio"))
+                if order_line:
+                    print(f"\n{order_line}")
+                print(f"虚拟工作台与模拟盈利报告（独立单文件 HTML）：{sim_bundle['sim_html_path']}")
             return
         else:
             result = predict_or_train(

@@ -19,11 +19,7 @@ from violet_nas_preview_gen.market import (
 )
 from violet_nas_preview_gen.project import Project, digest, now, write_json
 from violet_nas_preview_gen.providers import ContextDataProvider, MarketDataProvider, ProviderBundle
-from violet_nas_preview_gen.sim import (
-    build_signal_snapshot_from_forecast_payload,
-    reconcile_and_stage_paper_portfolio,
-    run_historical_simulation,
-)
+from violet_nas_preview_gen.sim import generate_sim_workbench, prune_wave_sims
 
 from . import backtest as _bt_mod
 from . import features as _feat_mod
@@ -405,13 +401,21 @@ def _deliver_forecast_artifacts(
     sim_study_dir = (
         Path(str(payload["backtest_report_path"])).parent if payload.get("backtest_report_path") else None
     )
-    payload["simulation_summary"] = (
-        run_historical_simulation(project, market, study_dir=sim_study_dir) if sim_study_dir is not None else None
+    sim_bundle = generate_sim_workbench(
+        project,
+        market,
+        as_of=effective_date,
+        study_dir=sim_study_dir,
+        forecast_payload=payload,
+        include_historical_sim=(sim_study_dir is not None),
+        allow_persist_ledger=is_live_run,
+        promote_latest=is_live_run,
+        retain_sims=retain_forecasts,
     )
-    sim_signal = build_signal_snapshot_from_forecast_payload(payload, market)
-    payload["paper_portfolio"] = reconcile_and_stage_paper_portfolio(
-        project, market, sim_signal, allow_persist=is_live_run
-    )
+    payload["sim_id"] = sim_bundle["sim_id"]
+    payload["sim_html_path"] = sim_bundle["sim_html_path"]
+    payload["simulation_summary"] = sim_bundle["simulation_summary"]
+    payload["paper_portfolio"] = sim_bundle["paper_portfolio"]
 
     chart_path = out_dir / "chart.html"
     payload["output_dir"] = str(out_dir)
@@ -420,7 +424,10 @@ def _deliver_forecast_artifacts(
     payload["json_path"] = None
 
     weekly_df = engine.weekly.completed_weeks_frame(include_live=True)
-    chart_path.write_text(render_html_chart(payload, market, weekly_df), encoding="utf-8")
+    chart_path.write_text(
+        render_html_chart(payload, market, weekly_df, embedded_sim_html=sim_bundle["sim_html"]),
+        encoding="utf-8",
+    )
 
     if write_sidecar_files:
         report_path = out_dir / "report.md"
@@ -443,6 +450,7 @@ def _deliver_forecast_artifacts(
     if as_of == "latest" and market_override is None:
         _promote_wave_symlink(project.artifacts / "wave-forecasts", run_id)
     prune_wave_forecasts(project, keep=retain_forecasts, protect_ids={run_id})
+    prune_wave_sims(project, keep=retain_forecasts, protect_ids={str(sim_bundle["sim_id"])})
     prune_wave_studies(project, keep=retain_studies)
     return payload
 

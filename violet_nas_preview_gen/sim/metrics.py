@@ -437,6 +437,7 @@ def evaluate_simulation_grid(
     init_cap = float(initial_capital)
 
     profiles_payload: dict[str, Any] = {}
+    daily_dates: list[str] = []
     data_start = ""
     data_end = ""
     dev_sessions = 0
@@ -450,6 +451,8 @@ def evaluate_simulation_grid(
             else raw_profile
         )
         by_cost: dict[str, Any] = {}
+        daily_by_cost: dict[str, dict[str, Any]] = {}
+        daily_activity_meta: dict[str, dict[str, Any]] = {}
 
         for cm in cost_multipliers:
             cm_val = float(cm)
@@ -505,18 +508,70 @@ def evaluate_simulation_grid(
                         holdout_sessions = split_sessions
 
                 max_pts = 320 if split_name == "full" else 260
+                # Omit redundant downsampled curves on 2.0x/3.0x when exact daily_series is stored, keeping JSON lean
+                keep_curves = (cm_key == "1.0") or (split_name == "holdout")
                 splits_payload[split_name] = {
                     "start_date": split_start,
                     "end_date": split_end,
                     "sessions": int(split_sessions),
                     "strategies": strategies_metrics,
                     "yearly": compute_yearly_attribution(fills_by_strategy),
-                    "curves": downsample_strategy_curves(
-                        fills_by_strategy,
-                        initial_capital=prof.initial_capital,
-                        max_points=max_pts,
+                    "curves": (
+                        downsample_strategy_curves(
+                            fills_by_strategy,
+                            initial_capital=prof.initial_capital,
+                            max_points=max_pts,
+                        )
+                        if keep_curves
+                        else {"dates": [], "strategies": {}}
                     ),
                 }
+
+                if split_name == "full":
+                    full_bh = fills_by_strategy[STRATEGY_BENCHMARK_BH]
+                    if full_bh and not daily_dates:
+                        daily_dates.append(str(full_bh[0].signal_date))
+                        daily_dates.extend(str(f.exec_date) for f in full_bh)
+                    daily_by_cost[cm_key] = {}
+                    for sid in STRATEGY_ORDER:
+                        s_fills = fills_by_strategy[sid]
+                        eq_arr: list[float] = [_safe_float(prof.initial_capital, ndigits=1)]
+                        cost_bps_arr: list[float] = [0.0]
+                        cum_cbps = 0.0
+                        prev_eq = float(prof.initial_capital)
+                        for f in s_fills:
+                            cur_eq = float(f.state_after.equity_usd)
+                            eq_arr.append(_safe_float(cur_eq, ndigits=1))
+                            if prev_eq > 0.0:
+                                cum_cbps += (float(f.total_cost_usd) / prev_eq) * 10_000.0
+                            cost_bps_arr.append(_safe_float(cum_cbps, ndigits=2))
+                            prev_eq = cur_eq
+                        daily_by_cost[cm_key][sid] = {
+                            "eq": eq_arr,
+                            "cost_bps_cum": cost_bps_arr,
+                        }
+                        if cm_key == "1.0" and sid not in daily_activity_meta:
+                            turn_arr: list[float] = [0.0]
+                            exp_arr: list[float] = [0.0]
+                            stop_idxs: list[int] = []
+                            gap_idxs: list[int] = []
+                            cum_t = 0.0
+                            cum_e = 0.0
+                            for k_idx, f in enumerate(s_fills, start=1):
+                                cum_t += float(f.turnover_weight)
+                                cum_e += abs(float(f.open_target_weight))
+                                turn_arr.append(_safe_float(cum_t, ndigits=3))
+                                exp_arr.append(_safe_float(cum_e, ndigits=3))
+                                if f.stop_triggered:
+                                    stop_idxs.append(k_idx)
+                                if f.gap_stop:
+                                    gap_idxs.append(k_idx)
+                            daily_activity_meta[sid] = {
+                                "turn_cum": turn_arr,
+                                "exp_cum": exp_arr,
+                                "stop_idxs": stop_idxs,
+                                "gap_idxs": gap_idxs,
+                            }
 
             metadata_captured = True
             by_cost[cm_key] = {
@@ -527,6 +582,10 @@ def evaluate_simulation_grid(
         profiles_payload[prof.key] = {
             "profile": prof.to_dict(),
             "by_cost": by_cost,
+            "daily_series": {
+                "by_cost": daily_by_cost,
+                "activity": daily_activity_meta,
+            },
         }
 
     return {
@@ -540,13 +599,191 @@ def evaluate_simulation_grid(
         "featured_strategy_id": STRATEGY_A_LONG_SHIELD,
         "strategy_order": list(STRATEGY_ORDER),
         "strategy_meta": {k: dict(v) for k, v in STRATEGY_META.items()},
+        "daily_dates": daily_dates,
         "profiles": profiles_payload,
+    }
+
+
+def evaluate_custom_range_from_summary(
+    sim_summary: Mapping[str, Any],
+    start_date: str,
+    end_date: str,
+    *,
+    profile_key: str = "qqq_1x",
+    cost_multiplier: float = 1.0,
+    initial_capital: float | None = None,
+) -> dict[str, Any]:
+    """Compute exact daily-resolution profit & risk metrics over any `[start_date, end_date]` window."""
+    dates = [str(d) for d in (sim_summary.get("daily_dates") or [])]
+    if len(dates) < 2:
+        raise ValueError("Simulation summary lacks daily_dates for custom range calculation")
+
+    s_req = str(start_date or dates[0]).strip()
+    e_req = str(end_date or dates[-1]).strip()
+    if s_req > e_req:
+        raise ValueError(f"开始日期 ({s_req}) 不能晚于结束日期 ({e_req})")
+
+    # Snap start_idx to first date >= s_req (or clamp), end_idx to last date <= e_req
+    start_idx = next((i for i, d in enumerate(dates) if d >= s_req), len(dates) - 1)
+    end_candidates = [i for i, d in enumerate(dates) if d <= e_req]
+    end_idx = end_candidates[-1] if end_candidates else 0
+    if end_idx <= start_idx:
+        raise ValueError(f"所选区间 {s_req} ～ {e_req} 内不足 1 个完整交易日（可用范围 {dates[0]} ～ {dates[-1]}）")
+
+    cap = float(
+        initial_capital
+        if (initial_capital is not None and initial_capital > 0)
+        else (sim_summary.get("initial_capital_usd") or DEFAULT_INITIAL_CAPITAL)
+    )
+    prof_block = ((sim_summary.get("profiles") or {}).get(profile_key)) or {}
+    d_series = prof_block.get("daily_series") or {}
+    cost_key = f"{float(cost_multiplier):.1f}"
+    cost_map = (d_series.get("by_cost") or {}).get(cost_key) or {}
+    act_map = d_series.get("activity") or {}
+    order = list(sim_summary.get("strategy_order") or STRATEGY_ORDER)
+
+    sessions = end_idx - start_idx
+    slice_dates = dates[start_idx : end_idx + 1]
+    raw_metrics: dict[str, dict[str, Any]] = {}
+    slice_curves: dict[str, dict[str, list[float]]] = {}
+
+    for sid in order:
+        s_block = cost_map.get(sid) or {}
+        eq_full = s_block.get("eq") or []
+        cbps_full = s_block.get("cost_bps_cum") or []
+        if len(eq_full) <= end_idx or float(eq_full[start_idx]) <= 0.0:
+            continue
+        base_eq = float(eq_full[start_idx])
+        rebased_eq = [cap * (float(eq_full[i]) / base_eq) for i in range(start_idx, end_idx + 1)]
+
+        # Reconstruct exact daily net returns & dollar costs on rebased capital
+        daily_rets: list[float] = []
+        tot_cost_usd = 0.0
+        peak = cap
+        max_dd = 0.0
+        cur_uw = 0
+        max_uw = 0
+        dd_curve: list[float] = [0.0]
+        gross_win = 0.0
+        gross_loss = 0.0
+        wins = 0
+
+        for step_i in range(1, len(rebased_eq)):
+            prev_v = rebased_eq[step_i - 1]
+            cur_v = rebased_eq[step_i]
+            r_day = (cur_v / prev_v - 1.0) if prev_v > 0.0 else 0.0
+            daily_rets.append(r_day)
+            pnl_day = cur_v - prev_v
+            if pnl_day > 0.0:
+                wins += 1
+                gross_win += pnl_day
+            elif pnl_day < 0.0:
+                gross_loss += abs(pnl_day)
+
+            g_idx = start_idx + step_i
+            if len(cbps_full) > g_idx:
+                d_cbps = max(0.0, float(cbps_full[g_idx]) - float(cbps_full[g_idx - 1]))
+                tot_cost_usd += prev_v * (d_cbps * 1e-4)
+
+            if cur_v >= peak - 1e-9:
+                peak = max(peak, cur_v)
+                dd_v = 0.0
+                cur_uw = 0
+            else:
+                dd_v = (cur_v / peak - 1.0) if peak > 0.0 else 0.0
+                cur_uw += 1
+                if cur_uw > max_uw:
+                    max_uw = cur_uw
+            if dd_v < max_dd:
+                max_dd = dd_v
+            dd_curve.append(_safe_float(dd_v, ndigits=4))
+
+        end_eq = rebased_eq[-1]
+        net_profit = end_eq - cap
+        tot_ret = (end_eq / cap - 1.0) if cap > 0.0 else 0.0
+        cagr = ((end_eq / cap) ** (252.0 / sessions) - 1.0) if (cap > 0.0 and end_eq > 0.0 and sessions > 0) else 0.0
+
+        n_r = len(daily_rets)
+        mean_r = sum(daily_rets) / n_r if n_r > 0 else 0.0
+        var_r = sum((r - mean_r) ** 2 for r in daily_rets) / max(n_r - 1, 1) if n_r > 1 else 0.0
+        std_r = math.sqrt(var_r)
+        sharpe = (mean_r / std_r * math.sqrt(252.0)) if std_r > 1e-12 else 0.0
+        down_sq = sum((min(0.0, r)) ** 2 for r in daily_rets) / max(n_r, 1)
+        down_dev = math.sqrt(down_sq)
+        sortino = (mean_r * math.sqrt(252.0) / down_dev) if down_dev > 1e-12 else 0.0
+        calmar = (cagr / abs(max_dd)) if abs(max_dd) > 1e-9 else 0.0
+        pf = (gross_win / gross_loss) if gross_loss > 1e-9 else (99.0 if gross_win > 0.0 else 0.0)
+        win_rate = (wins / n_r) if n_r > 0 else 0.0
+
+        act_s = act_map.get(sid) or {}
+        turn_cum = act_s.get("turn_cum") or []
+        exp_cum = act_s.get("exp_cum") or []
+        stop_idxs = act_s.get("stop_idxs") or []
+        gap_idxs = act_s.get("gap_idxs") or []
+
+        ann_turn = (
+            ((float(turn_cum[end_idx]) - float(turn_cum[start_idx])) / sessions) * 252.0
+            if len(turn_cum) > end_idx and sessions > 0
+            else 0.0
+        )
+        avg_exp = (
+            (float(exp_cum[end_idx]) - float(exp_cum[start_idx])) / sessions
+            if len(exp_cum) > end_idx and sessions > 0
+            else 0.0
+        )
+        stops_n = sum(1 for k in stop_idxs if start_idx < int(k) <= end_idx)
+        gaps_n = sum(1 for k in gap_idxs if start_idx < int(k) <= end_idx)
+
+        raw_metrics[sid] = {
+            "ending_equity_usd": _safe_float(end_eq, ndigits=2),
+            "net_profit_usd": _safe_float(net_profit, ndigits=2),
+            "total_return": _safe_float(tot_ret, ndigits=6),
+            "cagr": _safe_float(cagr, ndigits=6),
+            "active_cagr_vs_bh": 0.0,
+            "sharpe": _safe_float(sharpe, ndigits=4),
+            "sortino": _safe_float(sortino, ndigits=4),
+            "max_drawdown": _safe_float(max_dd, ndigits=6),
+            "calmar": _safe_float(calmar, ndigits=4),
+            "max_underwater_days": int(max_uw),
+            "annual_turnover": _safe_float(ann_turn, ndigits=4),
+            "total_costs_usd": _safe_float(tot_cost_usd, ndigits=2),
+            "cost_drag_pct": _safe_float(tot_cost_usd / cap if cap > 0 else 0.0, ndigits=6),
+            "profit_factor": _safe_float(pf, ndigits=4),
+            "win_rate": _safe_float(win_rate, ndigits=4),
+            "stop_triggers": int(stops_n),
+            "gap_stops": int(gaps_n),
+            "avg_exposure": _safe_float(avg_exp, ndigits=4),
+        }
+        slice_curves[sid] = {
+            "equity": [_safe_float(v, ndigits=1) for v in rebased_eq],
+            "drawdown": dd_curve,
+        }
+
+    bh_cagr = float((raw_metrics.get(STRATEGY_BENCHMARK_BH) or {}).get("cagr") or 0.0)
+    for sid, m in raw_metrics.items():
+        m["active_cagr_vs_bh"] = _safe_float(float(m["cagr"]) - bh_cagr, ndigits=6)
+
+    return {
+        "requested_start": s_req,
+        "requested_end": e_req,
+        "start_date": slice_dates[0],
+        "end_date": slice_dates[-1],
+        "sessions": int(sessions),
+        "initial_capital_usd": _safe_float(cap, ndigits=2),
+        "profile_key": profile_key,
+        "cost_multiplier": float(cost_multiplier),
+        "strategies": raw_metrics,
+        "curves": {
+            "dates": slice_dates,
+            "strategies": slice_curves,
+        },
     }
 
 
 __all__ = [
     "compute_yearly_attribution",
     "downsample_strategy_curves",
+    "evaluate_custom_range_from_summary",
     "evaluate_simulation_grid",
     "simulate_policy_series",
     "summarize_fills",

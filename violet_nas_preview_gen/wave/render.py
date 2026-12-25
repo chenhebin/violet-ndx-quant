@@ -12,12 +12,11 @@ import pandas as pd
 
 from .html_assets import render_workbench_page
 from .sim_render import (
-    SIM_WORKBENCH_CSS,
-    SIM_WORKBENCH_JS,
+    SIM_EMBED_HOST_CSS,
+    SIM_EMBED_PARENT_RESIZE_JS,
+    build_embedded_sim_blocks,
     compact_sim_summary_for_audit,
     format_sim_terminal_line,
-    render_sim_header_pill,
-    render_sim_workbench_section,
 )
 from .policy import (
     _barrier_alert_suffix,
@@ -130,6 +129,8 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
     if payload.get("report_path"):
         lines.append(f"简报：{payload['report_path']}")
     lines.append(f"预测报告（单文件 HTML）：{payload.get('chart_path', '')}")
+    if payload.get("sim_html_path"):
+        lines.append(f"虚拟工作台（独立 HTML）：{payload['sim_html_path']}")
     if payload.get("backtest_report_path"):
         lines.append(f"27年成绩单：{payload['backtest_report_path']}")
     lines.append("=" * 78)
@@ -796,6 +797,8 @@ def render_html_chart(
     payload: dict[str, Any],
     daily_bars: pd.DataFrame,
     weekly_bars: pd.DataFrame,
+    *,
+    embedded_sim_html: str | None = None,
 ) -> str:
     """Render self-contained offline dual-panel HTML/SVG interactive Elliott Wave workbench."""
     anchor_close = float(payload["anchor_close"])
@@ -840,9 +843,7 @@ def render_html_chart(
         )
 
     checklist_block = _render_checklist_panel(payload, playbooks, checklist, anchor_close)
-    sim_sum, paper_port = payload.get("simulation_summary"), payload.get("paper_portfolio")
-    sim_pill_html = render_sim_header_pill(sim_sum, paper_port)
-    sim_workbench_block = render_sim_workbench_section(sim_sum, paper_port)
+    sim_pill_html, sim_workbench_block = build_embedded_sim_blocks(payload, anchor_close, embedded_sim_html)
     ledger_pill_html, forward_ledger_block, has_ledger, ledger_origins_cnt, ledger_matured_cnt = (
         _render_forward_ledger_panel(payload)
     )
@@ -885,8 +886,8 @@ def render_html_chart(
         meta_json=meta_json,
         sim_pill_html=sim_pill_html,
         sim_workbench_block=sim_workbench_block,
-        extra_css=SIM_WORKBENCH_CSS if sim_workbench_block else "",
-        extra_js=SIM_WORKBENCH_JS if sim_workbench_block else "",
+        extra_css=SIM_EMBED_HOST_CSS if sim_workbench_block else "",
+        extra_js=SIM_EMBED_PARENT_RESIZE_JS if sim_workbench_block else "",
     )
 
 

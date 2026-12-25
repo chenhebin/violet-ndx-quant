@@ -415,6 +415,12 @@ def test_full_workbench_contains_all_roles_controls_and_valid_svg() -> None:
     required_roles = (
         "sim-workbench",
         "sim-controls",
+        "sim-custom-range-bar",
+        "sim-start-date",
+        "sim-end-date",
+        "sim-custom-capital",
+        "sim-apply-range",
+        "sim-range-profit-strip",
         "sim-order-beam",
         "sim-kpi-grid",
         "sim-dual-chart",
@@ -434,7 +440,10 @@ def test_full_workbench_contains_all_roles_controls_and_valid_svg() -> None:
         'data-sim-split="holdout"',
         'data-sim-split="development"',
         'data-sim-split="full"',
+        'data-sim-split="custom"',
         'data-sim-split="paper"',
+        'data-sim-quick="1m"',
+        'data-sim-quick="ytd"',
         'data-sim-log-toggle="1"',
         'data-sim-cost="1.0"',
         'data-sim-cost="2.0"',
@@ -442,10 +451,10 @@ def test_full_workbench_contains_all_roles_controls_and_valid_svg() -> None:
     ):
         assert attr in rendered, f"Missing control attribute {attr}"
 
-    # Methodology footnote and key regime labels
-    assert "次日开盘价因果撮合 · 剔除季度展期基差跳空 · 18年开发期与近2年闭卷期严格隔离 · 模拟测算仅供参考，不构成投资建议" in rendered
+    # Methodology footnote and key regime labels (plain-Chinese copy)
+    assert "算账铁律（绝不注水）：一律按今天收盘出信号、明天开盘价才成交" in rendered
     assert "2022 暴力加息熊市" in rendered
-    assert "2025 闭卷焦点" in rendered
+    assert "2025 真题第1年" in rendered
 
     # Server-rendered initial dual-deck SVG checks
     svg_match = re.search(r'<svg\s+id="sim-equity-svg"[^>]*>.*?</svg>', rendered, flags=re.DOTALL)
@@ -552,18 +561,25 @@ def test_partial_empty_dicts_do_not_crash() -> None:
 def test_end_to_end_forecast_wave_embeds_sim_workbench_and_respects_live_vs_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import html as html_mod
     from pathlib import Path
+    import re
     from test_wave_engine import synthetic_ohlcv
     from violet_nas_preview_gen import cli as cli_mod
     from violet_nas_preview_gen.project import Project
-    from violet_nas_preview_gen.sim import PAPER_PORTFOLIO_FILENAME, load_paper_ledger_entries
+    from violet_nas_preview_gen.sim import (
+        PAPER_PORTFOLIO_FILENAME,
+        generate_sim_workbench,
+        load_paper_ledger_entries,
+        prune_wave_sims,
+    )
     from violet_nas_preview_gen.wave import forecast as forecast_mod
     from violet_nas_preview_gen.wave.forecast import forecast_wave
 
     proj = Project(tmp_path / "proj_sim_e2e")
     mkt = synthetic_ohlcv(520, seed=77)
 
-    # 1. Override / historical run: embeds workbench & preview order, zero paper ledger file created, single chart.html
+    # 1. Override / historical run: Command 2 invokes Command 1 -> writes HTML 1 (sim.html) & embeds it inside HTML 2 (chart.html)!
     res_hist = forecast_wave(
         proj,
         as_of=str(mkt["date"].iloc[-2]),
@@ -580,15 +596,45 @@ def test_end_to_end_forecast_wave_embeds_sim_workbench_and_respects_live_vs_over
     assert res_hist["paper_portfolio"]["schema"] == "violet-nas-paper-portfolio-v1"
     assert not (proj.data / PAPER_PORTFOLIO_FILENAME).exists()
 
+    # HTML 1 (standalone sim.html) exists as a single file in artifacts/wave-sims/<sim_id>/sim.html
+    sim_html_path = Path(res_hist["sim_html_path"])
+    assert sim_html_path.is_file()
+    assert [p.name for p in sim_html_path.parent.iterdir()] == ["sim.html"]
+    standalone_sim_html = sim_html_path.read_text(encoding="utf-8")
+    assert 'data-role="sim-standalone-header"' in standalone_sim_html
+    assert '<svg id="sim-equity-svg"' in standalone_sim_html
+    assert "<script src" not in standalone_sim_html and "<link " not in standalone_sim_html and "https://" not in standalone_sim_html
+
+    # HTML 2 (chart.html) exists as a single file in artifacts/wave-forecasts/<id>/chart.html and embeds HTML 1 verbatim!
     out_files = [p.name for p in Path(res_hist["output_dir"]).iterdir()]
     assert out_files == ["chart.html"]
     chart_text = Path(res_hist["chart_path"]).read_text(encoding="utf-8")
     assert 'data-role="sim-workbench"' in chart_text
+    assert 'data-role="sim-embed-frame"' in chart_text
+    assert 'data-role="sim-standalone-link"' in chart_text
     assert 'data-role="sim-pill"' in chart_text
-    assert '<svg id="sim-equity-svg"' in chart_text
     assert "<script src" not in chart_text and "<link " not in chart_text and "https://" not in chart_text
 
-    # 2. Live run across 2 consecutive days: stages day T-1 order, then settles day T-1 at day T Open & stages day T!
+    srcdoc_match = re.search(r'id="sim-workbench-iframe"[^>]*srcdoc="([^"]+)"', chart_text)
+    assert srcdoc_match is not None
+    embedded_html1 = html_mod.unescape(srcdoc_match.group(1))
+    assert embedded_html1 == standalone_sim_html
+
+    # Cross-reference protection: prune_wave_sims(keep=1) must NEVER delete a sim_id embedded in retained chart.html
+    extra_sim = generate_sim_workbench(
+        proj,
+        mkt,
+        as_of=str(mkt["date"].iloc[-1]),
+        include_historical_sim=False,
+        allow_persist_ledger=False,
+        promote_latest=False,
+        retain_sims=60,
+    )
+    assert Path(extra_sim["sim_html_path"]).is_file()
+    prune_wave_sims(proj, keep=1)
+    assert sim_html_path.is_file(), "Cross-referenced sim.html linked by chart.html must be protected from pruning"
+
+    # 2. Live run across 2 consecutive days + standalone Command 1 (`generate_sim_workbench`) check!
     mkt_d1 = mkt.iloc[:-1].reset_index(drop=True)
     state = {"df": mkt_d1, "today": str(mkt_d1["date"].iloc[-1])}
     market_path = tmp_path / "live_sim_market.parquet"
@@ -614,9 +660,15 @@ def test_end_to_end_forecast_wave_embeds_sim_workbench_and_respects_live_vs_over
     assert (proj.data / PAPER_PORTFOLIO_FILENAME).is_file()
     assert res_live1["paper_portfolio"]["pending_order_sealed"] is True
     assert res_live1["paper_portfolio"]["settled_fills_count"] == 0
+    assert (proj.artifacts / "wave-sims" / "latest" / "sim.html").is_file()
     assert len(load_paper_ledger_entries(proj, verify_integrity=True)) == 1
 
-    # Advance market by 1 session -> automatically settles day T-1 fill and stages day T order!
+    # Running standalone Command 1 (`generate_sim_workbench`) on same day recovers signal from latest chart.html idempotently!
+    standalone_cmd1 = generate_sim_workbench(proj, as_of="latest", include_historical_sim=False)
+    assert Path(standalone_cmd1["sim_html_path"]).is_file()
+    assert len(load_paper_ledger_entries(proj, verify_integrity=True)) == 1
+
+    # Advance market by 1 session -> Command 2 invokes Command 1, settles day T-1 fill, stages day T, and embeds HTML 1 in HTML 2!
     state["df"] = mkt
     state["today"] = str(mkt["date"].iloc[-1])
     res_live2 = forecast_wave(
@@ -631,5 +683,7 @@ def test_end_to_end_forecast_wave_embeds_sim_workbench_and_respects_live_vs_over
     assert res_live2["paper_portfolio"]["settled_fills_count"] == 1
     assert res_live2["paper_portfolio"]["has_settled_fills"] is True
     assert len(load_paper_ledger_entries(proj, verify_integrity=True)) == 3
-    live2_html = Path(res_live2["chart_path"]).read_text(encoding="utf-8")
-    assert "已核销成交 1 笔" in live2_html
+    live2_sim_html = Path(res_live2["sim_html_path"]).read_text(encoding="utf-8")
+    live2_chart_html = Path(res_live2["chart_path"]).read_text(encoding="utf-8")
+    assert "已核销成交 1 笔" in live2_sim_html
+    assert "已核销成交 1 笔" in live2_chart_html

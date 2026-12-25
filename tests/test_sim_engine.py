@@ -709,3 +709,34 @@ def test_empty_fills_summary_and_helpers() -> None:
         "dates": [],
         "strategies": {STRATEGY_A_LONG_SHIELD: {"equity": [], "drawdown": [], "exposure": []}},
     }
+
+
+def test_custom_date_range_and_capital_profit_evaluation() -> None:
+    from violet_nas_preview_gen.sim import evaluate_custom_range_from_summary
+
+    signals, bars = _generate_synthetic_series(n_dev=60, n_holdout=60)
+    grid = evaluate_simulation_grid(signals, bars, study_id="range-test")
+    dates = grid["daily_dates"]
+    assert len(dates) >= 20
+
+    # 1. Exact range slice with custom $50,000 capital scales linearly to 0.5x of $100,000 capital
+    s_dt, e_dt = dates[3], dates[-2]
+    res_100k = evaluate_custom_range_from_summary(
+        grid, s_dt, e_dt, profile_key="qqq_1x", cost_multiplier=1.0, initial_capital=100_000.0
+    )
+    res_50k = evaluate_custom_range_from_summary(
+        grid, s_dt, e_dt, profile_key="qqq_1x", cost_multiplier=1.0, initial_capital=50_000.0
+    )
+    assert res_100k["start_date"] == s_dt and res_100k["end_date"] == e_dt
+    assert res_100k["sessions"] == (len(dates) - 2) - 3
+    for sid in STRATEGY_ORDER:
+        m100 = res_100k["strategies"][sid]
+        m50 = res_50k["strategies"][sid]
+        assert m50["total_return"] == pytest.approx(m100["total_return"], abs=1e-6)
+        assert m50["net_profit_usd"] == pytest.approx(m100["net_profit_usd"] * 0.5, abs=0.05)
+        assert m50["ending_equity_usd"] == pytest.approx(m100["ending_equity_usd"] * 0.5, abs=0.05)
+        assert m50["max_drawdown"] == pytest.approx(m100["max_drawdown"], abs=1e-6)
+
+    # 2. Reversed date order raises clear plain-Chinese error
+    with pytest.raises(ValueError, match="开始日期"):
+        evaluate_custom_range_from_summary(grid, e_dt, s_dt)

@@ -505,21 +505,21 @@ def render_sim_terminal_report(
     splits = (((prof_block.get("by_cost") or {}).get(cost_key)) or {}).get("splits") or {}
 
     lines = [
-        f"=== 纳指 100 模拟盈利能力测算报告 (Study: {sim_summary.get('study_id')}) ===",
-        f"账户口径：{prof_info.get('label_zh', profile_key)} ｜ 初始本金：${float(sim_summary.get('initial_capital_usd', 100000.0)):,.0f} ｜ 摩擦倍数：{cost_key}x",
-        "撮合规范：T 日收盘信号 -> T+1 开盘价成交 ｜ 剔除季度展期基差跳空 ｜ 18年开发期与近2年闭卷期独立建账",
+        f"=== 纳指 100 模拟账本：拿 $100,000 照着做能赚多少？ (研究 ID: {sim_summary.get('study_id')}) ===",
+        f"怎么买：{prof_info.get('label_zh', profile_key)} ｜ 起步本金：${float(sim_summary.get('initial_capital_usd', 100000.0)):,.0f} ｜ 扣费标准：{cost_key}倍真实手续费滑点",
+        "算账规矩：今天收盘出信号 -> 明天开盘价才成交 ｜ 已剔除期货换合约假跳空 ｜ 前18年老账与近2年真题分开独立算",
         "",
     ]
     for sp_key, sp_title in (
-        ("holdout", "近 2 年严格闭卷期 (Holdout · 样本外真实验证)"),
-        ("development", "18 年历史开发期 (Development · 含 2008/2020/2022)"),
-        ("full", "20 年全周期复利穿越 (Full Horizon)"),
+        ("holdout", "近 2 年真题实测（最真实 · 之前从未偷看过答案）"),
+        ("development", "前 18 年历史老账（含 2008 金融危机 / 2020 熔断 / 2022 熊市）"),
+        ("full", "20 年完整长跑总账"),
     ):
         sp = splits.get(sp_key)
         if not sp:
             continue
         lines.append(f"【{sp_title}】 {sp.get('start_date')} → {sp.get('end_date')} ({sp.get('sessions')} 交易日)")
-        lines.append("  策略名称                     期末净值        年化CAGR   夏普Sharpe  最大回撤   最长水下   累计摩擦成本")
+        lines.append("  操作方案                     最后剩多少钱    平均每年赚   稳当分(夏普) 最多回吐   最久多久回本  一共扣掉费用")
         strats = sp.get("strategies") or {}
         for sid in sim_summary.get("strategy_order") or STRATEGY_ORDER:
             m = strats.get(sid)
@@ -537,3 +537,32 @@ def render_sim_terminal_report(
             )
         lines.append("")
     return "\n".join(lines).rstrip()
+
+
+def render_custom_range_terminal_report(custom_slice: Mapping[str, Any], sim_summary: Mapping[str, Any]) -> str:
+    """Format a plain-Chinese custom date-range profit report for CLI output."""
+    p_key = str(custom_slice.get("profile_key") or "qqq_1x")
+    prof_lbl = ((((sim_summary.get("profiles") or {}).get(p_key)) or {}).get("profile") or {}).get("label_zh", p_key)
+    cap = float(custom_slice.get("initial_capital_usd") or 100000.0)
+    lines = [
+        f"=== 自定义时间区间利润测算：{custom_slice['start_date']} → {custom_slice['end_date']}（共 {custom_slice['sessions']} 个交易日） ===",
+        f"买法：{prof_lbl} ｜ 投入本金：${cap:,.0f} ｜ 扣费标准：{float(custom_slice.get('cost_multiplier', 1.0)):.1f}倍",
+        "  操作方案                     期末总金额      区间净赚亏       区间总涨跌   稳当分(夏普) 最多回吐   共扣费用",
+    ]
+    meta = sim_summary.get("strategy_meta") or STRATEGY_META
+    strats = custom_slice.get("strategies") or {}
+    for sid in sim_summary.get("strategy_order") or STRATEGY_ORDER:
+        m = strats.get(sid)
+        if not m:
+            continue
+        lbl = (meta.get(sid) or {}).get("label_zh", sid)
+        lines.append(
+            f"  {lbl:<24} "
+            f"${float(m['ending_equity_usd']):>11,.0f}   "
+            f"{float(m['net_profit_usd']):>+11,.0f}   "
+            f"{float(m['total_return']) * 100:>+8.2f}%    "
+            f"{float(m['sharpe']):>6.2f}     "
+            f"{float(m['max_drawdown']) * 100:>7.2f}%   "
+            f"${float(m['total_costs_usd']):>7,.0f}"
+        )
+    return "\n".join(lines)
