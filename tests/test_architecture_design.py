@@ -167,3 +167,102 @@ def test_facade_reexports_and_wave_code_digest_coverage() -> None:
     for rel in ("constants.py", "policy.py", "playbook.py", "artifacts.py", "scoring.py", "backtest.py", "forecast.py"):
         assert rel in backtest._MODEL_FILES
     assert "providers/transport.py" in backtest._PARENT_MODEL_FILES
+
+
+def test_hexagonal_sim_package_isolation_and_stance_parity() -> None:
+    from violet_nas_preview_gen import sim
+
+    # 1. sim/*.py must NEVER import wave.* or cli
+    sim_violations: list[str] = []
+    for py_file in sorted((PKG_ROOT / "sim").glob("*.py")):
+        imported = _iter_imported_modules(py_file)
+        bad = sorted(
+            m
+            for m in imported
+            if m == "violet_nas_preview_gen.wave"
+            or m.startswith("violet_nas_preview_gen.wave.")
+            or m == "violet_nas_preview_gen.cli"
+            or m.startswith("violet_nas_preview_gen.cli.")
+        )
+        if bad:
+            sim_violations.append(f"{py_file.relative_to(PKG_ROOT).as_posix()}: {bad}")
+    assert sim_violations == [], f"sim/ must remain 100% decoupled from wave/ and cli: {sim_violations}"
+
+    # 2. Core wave prediction/backtest modules must NEVER import sim/
+    # (Only top-level orchestrators wave/forecast.py and wave/sim_render.py may bridge sim/)
+    wave_prediction_files = (
+        "constants.py",
+        "swings.py",
+        "rules.py",
+        "parser.py",
+        "features.py",
+        "nq_arms.py",
+        "policy.py",
+        "playbook.py",
+        "artifacts.py",
+        "scoring.py",
+        "backtest.py",
+        "ledger.py",
+        "svg_chart.py",
+        "html_assets.py",
+    )
+    wave_violations: list[str] = []
+    for fname in wave_prediction_files:
+        py_file = PKG_ROOT / "wave" / fname
+        imported = _iter_imported_modules(py_file)
+        bad = sorted(
+            m
+            for m in imported
+            if m == "violet_nas_preview_gen.sim" or m.startswith("violet_nas_preview_gen.sim.")
+        )
+        if bad:
+            wave_violations.append(f"wave/{fname}: {bad}")
+    assert wave_violations == [], f"Wave prediction modules must never import sim/: {wave_violations}"
+
+    # 3. Verify exact 1:1 stance_code parity between sim.derive_card_stance_code and wave.policy
+    for p_up in (0.38, 0.45, 0.49, 0.51, 0.55, 0.61):
+        for act in (None, "act_long", "act_short", "hedge_downside_risk", "abstain"):
+            for rank in (None, "top30", "mid40"):
+                for p_br in (0.08, 0.22, 0.36):
+                    for h1_br in (0.10, 0.35):
+                        for conflict in (False, True):
+                            for dev_q in (True, False):
+                                item = {
+                                    "horizon": 5,
+                                    "p_up": p_up,
+                                    "selective_action": act,
+                                    "meta_rank_tier": rank,
+                                    "p_downside_breach": p_br,
+                                    "barrier_moderate_threshold": 0.15,
+                                    "barrier_elevated_threshold": 0.30,
+                                    "direction_median_conflict": conflict,
+                                    "dev_qualified": dev_q,
+                                    "q10_price": 27500.0,
+                                    "q90_price": 28800.0,
+                                    "path_low_q20_price": 27100.0,
+                                }
+                                h1_item = {
+                                    "p_downside_breach": h1_br,
+                                    "barrier_moderate_threshold": 0.15,
+                                    "barrier_elevated_threshold": 0.30,
+                                }
+                                expected = policy.build_horizon_execution_guidance(
+                                    item, h1_item=h1_item, radar_stage=1, is_month=False
+                                )["stance_code"]
+                                actual = sim.derive_card_stance_code(
+                                    p_up=p_up,
+                                    selective_action=act,
+                                    meta_rank_tier=rank,
+                                    p_breach=p_br,
+                                    moderate_thr=0.15,
+                                    elevated_thr=0.30,
+                                    h1_p_breach=h1_br,
+                                    h1_moderate_thr=0.15,
+                                    h1_elevated_thr=0.30,
+                                    dev_qualified=dev_q,
+                                    holdout_verified=None,
+                                    conflict=conflict,
+                                    radar_stage=1,
+                                    is_month=False,
+                                )
+                                assert actual == expected

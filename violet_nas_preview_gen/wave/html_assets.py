@@ -655,9 +655,13 @@ def render_workbench_page(
     forward_ledger_block: str,
     audit_footer_html: str,
     meta_json: str,
+    sim_pill_html: str = "",
+    sim_workbench_block: str = "",
+    extra_css: str = "",
+    extra_js: str = "",
 ) -> str:
     """Assemble the complete offline single-file HTML/SVG workbench document."""
-    script_body = WORKBENCH_JS_TEMPLATE.replace("__META_JSON__", meta_json)
+    script_body = WORKBENCH_JS_TEMPLATE.replace("__META_JSON__", meta_json) + extra_js
     return (
         f'<!DOCTYPE html>\n'
         f'<html lang="zh-CN">\n'
@@ -665,7 +669,7 @@ def render_workbench_page(
         f'<meta charset="utf-8">\n'
         f'<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f'<title>纳指 100（NQ1!）行情预判 — {effective_date_escaped}</title>\n'
-        f'<style>{WORKBENCH_CSS}</style>\n'
+        f'<style>{WORKBENCH_CSS}{extra_css}</style>\n'
         f'</head>\n'
         f'<body>\n'
         f'<div class="wrap">\n'
@@ -677,6 +681,7 @@ def render_workbench_page(
         f'    <div class="hdr-pills">\n'
         f'      {sync_status_badge}\n'
         f'      <span class="shimmer-pill"><span class="dot-tone tone-bg-{radar_tone}"></span>过热反转：{html.escape(radar_short)}</span>\n'
+        f'      {sim_pill_html}\n'
         f'      {ledger_pill_html}\n'
         f'    </div>\n'
         f'  </header>\n'
@@ -709,6 +714,7 @@ def render_workbench_page(
         f'      <div class="panel" data-panel="weekly">{weekly_svg}</div>\n'
         f'    </div>\n'
         f'  </section>\n'
+        f'  {sim_workbench_block}\n'
         f'  {forward_ledger_block}\n'
         f'  {audit_footer_html}\n'
         f'</div>\n'

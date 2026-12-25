@@ -11,6 +11,14 @@ from typing import Any
 import pandas as pd
 
 from .html_assets import render_workbench_page
+from .sim_render import (
+    SIM_WORKBENCH_CSS,
+    SIM_WORKBENCH_JS,
+    compact_sim_summary_for_audit,
+    format_sim_terminal_line,
+    render_sim_header_pill,
+    render_sim_workbench_section,
+)
 from .policy import (
     _barrier_alert_suffix,
     _breach_level_zh,
@@ -116,6 +124,9 @@ def render_terminal_summary(payload: dict[str, Any]) -> str:
 
     if payload.get("volume_warning"):
         lines.append(f"小注：{payload['volume_warning']}")
+    sim_line = format_sim_terminal_line(payload.get("simulation_summary"), payload.get("paper_portfolio"))
+    if sim_line:
+        lines.append(sim_line)
     if payload.get("report_path"):
         lines.append(f"简报：{payload['report_path']}")
     lines.append(f"预测报告（单文件 HTML）：{payload.get('chart_path', '')}")
@@ -730,7 +741,9 @@ def _render_audit_drawer(
             f"</tr>"
         )
 
-    audit_payload_json = json.dumps(payload, ensure_ascii=False, allow_nan=False).replace("</", "<\\/")
+    audit_payload_json = json.dumps(
+        compact_sim_summary_for_audit(payload), ensure_ascii=False, allow_nan=False
+    ).replace("</", "<\\/")
     sync_note = (payload.get("sync_info") or {}).get("status_note_zh")
     contract_txt = str(payload.get("contract") or "NQ1!")
     eff = html.escape(payload["effective_date"])
@@ -827,6 +840,9 @@ def render_html_chart(
         )
 
     checklist_block = _render_checklist_panel(payload, playbooks, checklist, anchor_close)
+    sim_sum, paper_port = payload.get("simulation_summary"), payload.get("paper_portfolio")
+    sim_pill_html = render_sim_header_pill(sim_sum, paper_port)
+    sim_workbench_block = render_sim_workbench_section(sim_sum, paper_port)
     ledger_pill_html, forward_ledger_block, has_ledger, ledger_origins_cnt, ledger_matured_cnt = (
         _render_forward_ledger_panel(payload)
     )
@@ -867,6 +883,10 @@ def render_html_chart(
         forward_ledger_block=forward_ledger_block,
         audit_footer_html=audit_footer_html,
         meta_json=meta_json,
+        sim_pill_html=sim_pill_html,
+        sim_workbench_block=sim_workbench_block,
+        extra_css=SIM_WORKBENCH_CSS if sim_workbench_block else "",
+        extra_js=SIM_WORKBENCH_JS if sim_workbench_block else "",
     )
 
 

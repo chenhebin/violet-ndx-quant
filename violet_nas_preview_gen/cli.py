@@ -279,6 +279,13 @@ def parser():
     wb.add_argument("--keep-studies", type=int, default=10, help="Number of recent wave-studies folders to retain (0 disables pruning)")
     _add_provider_flags(wb)
     wb.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON summary")
+    ws = sub.add_parser("wave-sim", help="Run dual-track ($100k 1x & MNQ futures) profitability simulation on sealed wave study")
+    ws.add_argument("--study", type=Path, default=None, help="Explicit wave-studies/<id> directory (defaults to latest)")
+    ws.add_argument("--initial-capital", type=float, default=100_000.0, help="Starting account equity in USD")
+    ws.add_argument("--profile", choices=("qqq_1x", "mnq_futures", "both"), default="both", help="Account profile to display")
+    ws.add_argument("--cost-mult", type=float, choices=(1.0, 2.0, 3.0), default=1.0, help="Transaction friction stress multiplier")
+    ws.add_argument("--no-cache", action="store_true", help="Recompute instead of reusing sim-summary.json")
+    ws.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON simulation payload")
     return command
 
 
@@ -413,6 +420,30 @@ def main():
             else:
                 print(render_backtest_markdown(result["summary"], result["event_stats"]))
                 print(f"回测报告已保存至：{result['report_path']}")
+            return
+        elif args.command == "wave-sim":
+            from .sim import render_sim_terminal_report, run_historical_simulation
+
+            market_df = pd.read_parquet(load_market(project)).reset_index(drop=True)
+            sim_res = run_historical_simulation(
+                project,
+                market_df,
+                study_dir=args.study,
+                initial_capital=args.initial_capital,
+                use_cache=not args.no_cache,
+            )
+            if sim_res is None:
+                raise ValueError("No sealed wave backtest study found; run 'violet-nas wave-backtest' first")
+            if args.as_json:
+                print(json.dumps(sim_res, ensure_ascii=False, indent=2, allow_nan=False))
+            else:
+                p_keys = ("qqq_1x", "mnq_futures") if args.profile == "both" else (args.profile,)
+                print(
+                    "\n\n".join(
+                        render_sim_terminal_report(sim_res, profile_key=pk, cost_multiplier=args.cost_mult)
+                        for pk in p_keys
+                    )
+                )
             return
         else:
             result = predict_or_train(

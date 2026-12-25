@@ -547,3 +547,89 @@ def test_partial_empty_dicts_do_not_crash() -> None:
     assert 'data-role="sim-workbench"' in render_sim_workbench_section({"profiles": {"qqq_1x": {}}}, {"tracks": {}})
     pill = render_sim_header_pill({}, None)
     assert pill == "" or 'data-role="sim-pill"' in pill
+
+
+def test_end_to_end_forecast_wave_embeds_sim_workbench_and_respects_live_vs_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+    from test_wave_engine import synthetic_ohlcv
+    from violet_nas_preview_gen import cli as cli_mod
+    from violet_nas_preview_gen.project import Project
+    from violet_nas_preview_gen.sim import PAPER_PORTFOLIO_FILENAME, load_paper_ledger_entries
+    from violet_nas_preview_gen.wave import forecast as forecast_mod
+    from violet_nas_preview_gen.wave.forecast import forecast_wave
+
+    proj = Project(tmp_path / "proj_sim_e2e")
+    mkt = synthetic_ohlcv(520, seed=77)
+
+    # 1. Override / historical run: embeds workbench & preview order, zero paper ledger file created, single chart.html
+    res_hist = forecast_wave(
+        proj,
+        as_of=str(mkt["date"].iloc[-2]),
+        market_override=mkt,
+        sync_first=False,
+        offline_context=True,
+        run_backtest=True,
+        training_sessions=70,
+        calibration_sessions=25,
+        holdout_sessions=30,
+    )
+    assert res_hist["simulation_summary"] is not None
+    assert res_hist["simulation_summary"]["schema"] == "violet-nas-sim-v1"
+    assert res_hist["paper_portfolio"]["schema"] == "violet-nas-paper-portfolio-v1"
+    assert not (proj.data / PAPER_PORTFOLIO_FILENAME).exists()
+
+    out_files = [p.name for p in Path(res_hist["output_dir"]).iterdir()]
+    assert out_files == ["chart.html"]
+    chart_text = Path(res_hist["chart_path"]).read_text(encoding="utf-8")
+    assert 'data-role="sim-workbench"' in chart_text
+    assert 'data-role="sim-pill"' in chart_text
+    assert '<svg id="sim-equity-svg"' in chart_text
+    assert "<script src" not in chart_text and "<link " not in chart_text and "https://" not in chart_text
+
+    # 2. Live run across 2 consecutive days: stages day T-1 order, then settles day T-1 at day T Open & stages day T!
+    mkt_d1 = mkt.iloc[:-1].reset_index(drop=True)
+    state = {"df": mkt_d1, "today": str(mkt_d1["date"].iloc[-1])}
+    market_path = tmp_path / "live_sim_market.parquet"
+
+    def _load_market(_proj: Project) -> Path:
+        state["df"].to_parquet(market_path, index=False)
+        return market_path
+
+    monkeypatch.setattr(cli_mod, "load_market", _load_market)
+    monkeypatch.setattr(forecast_mod, "exchange_today", lambda: state["today"])
+    monkeypatch.setattr(forecast_mod, "check_market_staleness", lambda *_a, **_kw: None)
+    monkeypatch.setattr(forecast_mod, "pre_forecast_sync", lambda *_a, **_kw: {"status_note_zh": "同步正常"})
+
+    res_live1 = forecast_wave(
+        proj,
+        as_of="latest",
+        sync_first=False,
+        offline_context=True,
+        run_backtest=False,
+        training_sessions=70,
+        calibration_sessions=25,
+    )
+    assert (proj.data / PAPER_PORTFOLIO_FILENAME).is_file()
+    assert res_live1["paper_portfolio"]["pending_order_sealed"] is True
+    assert res_live1["paper_portfolio"]["settled_fills_count"] == 0
+    assert len(load_paper_ledger_entries(proj, verify_integrity=True)) == 1
+
+    # Advance market by 1 session -> automatically settles day T-1 fill and stages day T order!
+    state["df"] = mkt
+    state["today"] = str(mkt["date"].iloc[-1])
+    res_live2 = forecast_wave(
+        proj,
+        as_of="latest",
+        sync_first=False,
+        offline_context=True,
+        run_backtest=False,
+        training_sessions=70,
+        calibration_sessions=25,
+    )
+    assert res_live2["paper_portfolio"]["settled_fills_count"] == 1
+    assert res_live2["paper_portfolio"]["has_settled_fills"] is True
+    assert len(load_paper_ledger_entries(proj, verify_integrity=True)) == 3
+    live2_html = Path(res_live2["chart_path"]).read_text(encoding="utf-8")
+    assert "已核销成交 1 笔" in live2_html

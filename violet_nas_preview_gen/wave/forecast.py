@@ -19,6 +19,11 @@ from violet_nas_preview_gen.market import (
 )
 from violet_nas_preview_gen.project import Project, digest, now, write_json
 from violet_nas_preview_gen.providers import ContextDataProvider, MarketDataProvider, ProviderBundle
+from violet_nas_preview_gen.sim import (
+    build_signal_snapshot_from_forecast_payload,
+    reconcile_and_stage_paper_portfolio,
+    run_historical_simulation,
+)
 
 from . import backtest as _bt_mod
 from . import features as _feat_mod
@@ -395,6 +400,18 @@ def _deliver_forecast_artifacts(
     ledger_summary = reconcile_forward_ledger(project, market, as_of_date=effective_date)
     payload["ledger_record_status"] = ledger_status
     payload["forward_ledger_summary"] = ledger_summary
+
+    is_live_run = as_of == "latest" and market_override is None
+    sim_study_dir = (
+        Path(str(payload["backtest_report_path"])).parent if payload.get("backtest_report_path") else None
+    )
+    payload["simulation_summary"] = (
+        run_historical_simulation(project, market, study_dir=sim_study_dir) if sim_study_dir is not None else None
+    )
+    sim_signal = build_signal_snapshot_from_forecast_payload(payload, market)
+    payload["paper_portfolio"] = reconcile_and_stage_paper_portfolio(
+        project, market, sim_signal, allow_persist=is_live_run
+    )
 
     chart_path = out_dir / "chart.html"
     payload["output_dir"] = str(out_dir)

@@ -3024,9 +3024,70 @@ SIM_WORKBENCH_JS: str = """
 """
 
 
+def compact_sim_summary_for_audit(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow payload copy omitting bulky nested curve arrays duplicated in #sim-workbench-data."""
+    sim = payload.get("simulation_summary")
+    if not isinstance(sim, dict) or not isinstance(sim.get("profiles"), dict):
+        return payload
+    compact_profiles: dict[str, Any] = {}
+    for p_key, p_val in sim["profiles"].items():
+        if not isinstance(p_val, dict):
+            compact_profiles[p_key] = p_val
+            continue
+        by_cost_out: dict[str, Any] = {}
+        for c_key, c_val in (p_val.get("by_cost") or {}).items():
+            if not isinstance(c_val, dict):
+                by_cost_out[c_key] = c_val
+                continue
+            splits_out: dict[str, Any] = {}
+            for s_key, s_val in (c_val.get("splits") or {}).items():
+                if isinstance(s_val, dict):
+                    splits_out[s_key] = {k: v for k, v in s_val.items() if k != "curves"}
+                else:
+                    splits_out[s_key] = s_val
+            by_cost_out[c_key] = {**c_val, "splits": splits_out}
+        compact_profiles[p_key] = {**p_val, "by_cost": by_cost_out}
+    return {**payload, "simulation_summary": {**sim, "profiles": compact_profiles}}
+
+
+def format_sim_terminal_line(
+    sim_summary: dict[str, Any] | None,
+    paper_portfolio: dict[str, Any] | None,
+) -> str:
+    """Format a concise 1-line terminal summary of virtual portfolio & 2y Holdout simulated PnL."""
+    parts: list[str] = []
+    if isinstance(sim_summary, dict):
+        ho = (
+            ((((sim_summary.get("profiles") or {}).get("qqq_1x") or {}).get("by_cost") or {}).get("1.0") or {})
+            .get("splits", {})
+            .get("holdout", {})
+            .get("strategies", {})
+        )
+        feat_id = str(sim_summary.get("featured_strategy_id") or "long_only_risk_managed")
+        st = ho.get(feat_id)
+        bh = ho.get("benchmark_bh")
+        if isinstance(st, dict) and isinstance(bh, dict):
+            parts.append(
+                f"近2年闭卷模拟($100k): 策略A ${float(st.get('ending_equity_usd', 100000)):,.0f} "
+                f"(Sharpe {float(st.get('sharpe', 0)):.2f}, 回撤 {float(st.get('max_drawdown', 0))*100:.1f}%) "
+                f"vs 买入持有(Sharpe {float(bh.get('sharpe', 0)):.2f}, 回撤 {float(bh.get('max_drawdown', 0))*100:.1f}%)"
+            )
+    if isinstance(paper_portfolio, dict):
+        q_trk = (paper_portfolio.get("tracks") or {}).get("qqq_1x") or {}
+        po = q_trk.get("pending_order")
+        if isinstance(po, dict):
+            stop_s = f", 止损 {float(po['stop_price_raw']):,.0f}" if po.get("stop_price_raw") else ""
+            parts.append(
+                f"次日虚拟计划: {po.get('stance_label_zh', '观望')} (目标仓位 {float(po.get('target_weight', 0))*100:.0f}%{stop_s})"
+            )
+    return ("💰 " + " ｜ ".join(parts)) if parts else ""
+
+
 __all__ = [
     "SIM_WORKBENCH_CSS",
     "SIM_WORKBENCH_JS",
+    "compact_sim_summary_for_audit",
+    "format_sim_terminal_line",
     "render_sim_header_pill",
     "render_sim_workbench_section",
 ]
